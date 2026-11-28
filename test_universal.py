@@ -903,6 +903,32 @@ class UniversalTest(unittest.TestCase):
         self.assertNotIn('device.ios.install.start',s.agent_tools())
         self.assertIn('device.ios.install.status',{x['name'] for x in s.capability_catalog()['capabilities']})
 
+    def test_apple_profile_preserves_exact_team_app_and_device(self):
+        import datetime,time
+        now=datetime.datetime.now(datetime.timezone.utc)
+        valid={'TeamIdentifier':[s.FIFA_APPLE_TEAM],'Entitlements':{'application-identifier':s.FIFA_APPLE_TEAM+'.'+s.FIFA_DIAGNOSTIC_BUNDLE},'ProvisionedDevices':['a'*40],'ExpirationDate':now+datetime.timedelta(days=6),'DeveloperCertificates':[b'fixture']}
+        self.assertGreater(s.ios_apple_validate_profile(valid,'a'*40),time.time())
+        for delta in [{'TeamIdentifier':['OTHERTEAM1']},{'Entitlements':{'application-identifier':'wrong'}},{'ProvisionedDevices':['b'*40]},{'ExpirationDate':now-datetime.timedelta(days=1)},{'DeveloperCertificates':[]}]:
+            with self.assertRaises(ValueError):s.ios_apple_validate_profile({**valid,**delta},'a'*40)
+        cmd=s.ios_apple_export_args({'cider':'/usr/local/bin/cider-fifa'},{'udid':'a'*40},Path('input.ipa'),Path('output.ipa'))
+        self.assertNotIn('--install',cmd)
+        self.assertIn(s.FIFA_DIAGNOSTIC_BUNDLE,cmd)
+        self.assertNotIn('--password',cmd)
+        self.assertIn('--output',cmd)
+        self.assertIn('device.ios.install.refresh',{x['name'] for x in s.capability_catalog()['capabilities']})
+
+    def test_apple_refresh_requires_success_and_reuses_exact_input(self):
+        import time
+        s.create_project('fifa16')
+        with patch.object(s,'ios_install_policy',return_value=({}, {'cider':'fixture'},None)):
+            with self.assertRaises(ValueError):s.ios_install_refresh('fifa16')
+            record=s.broker_request({'kind':'ios_install','project':'fifa16','path':'HarnessOutputs/FIFA16_Offline_Test130.ipa','sha256':'a'*64})
+            record.update(status='succeeded',provider='apple',profile_expires_at=time.time()+172800,finished_at=time.time());s.broker_save(record)
+            self.assertEqual(s.ios_install_refresh('fifa16')['status'],'not_due')
+            with patch.object(s,'ios_install_start',return_value={'status':'running'}) as start:
+                self.assertEqual(s.ios_install_refresh('fifa16',True)['status'],'running')
+                start.assert_called_once_with('fifa16',record['path'],record['sha256'])
+
     def test_ios_install_status_persists_real_stage(self):
         record=s.broker_request({'kind':'ios_install','project':'fifa16','path':'HarnessOutputs/FIFA16_Offline_Test130.ipa','sha256':'a'*64})
         s.ios_install_progress(record,'installing',37)
