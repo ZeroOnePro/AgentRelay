@@ -1,0 +1,16 @@
+[package]
+name = "harness-ios-provisioner"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+isideload = { git = "https://github.com/nab138/isideload", rev = "326e56229d0727cb6e7b34c8cf03e37e2cd3e17d", default-features = false, features = ["keyring-storage", "tokio-mt"] }
+tokio = { version = "1.49", features = ["macros", "rt-multi-thread"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+x509-cert = "0.2.5"
+rpassword = "7.4"
+rootcause = "0.12"
+
+plist = "1.8"
+sha2 = "0.11"
+hex = "0.4"
