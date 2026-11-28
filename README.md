@@ -4,7 +4,7 @@
 
 ChatGPT에서 개발 목표와 수용 조건을 전달하면 WSL의 로컬 코딩 모델이 소스 분석, 제한된 수정, 빌드, 테스트 및 실패 분석을 반복한다. GPT는 설계와 어려운 문제에 대한 판단, 최종 리뷰를 담당한다. MCP는 개발 환경에 연결되는 안정적인 인터페이스이며, 자체 모델 추론은 선택 사항이다.
 
-> v0.11.2 소스 기준. 실제 배포 버전은 server_info로 확인한다. Codex와의 동등 성능, 로컬 모델 실기기 벤치마크 및 브라우저 상호작용 E2E는 아직 별도 검증 대상이다.
+> v0.11.10 소스 기준. 실제 배포 버전은 server_info로 확인한다. Codex와의 동등 성능, 로컬 모델 실기기 벤치마크 및 브라우저 상호작용 E2E는 아직 별도 검증 대상이다.
 
 ## 1. 시스템 구조
 
@@ -353,3 +353,12 @@ Local operator only: `local-preflight.py --prepare-fifa-apple-provider` builds t
 **v0.11.8:** the Cider setup rewrites three inaccessible PlumeImpactor dependency URLs to public upstream repositories, retaining the exact original commit objects and validating the pinned manifests. Cargo uses Git CLI fetching. No Apple authentication is attempted during compilation. Full Rust build remains a local-network verification step.
 
 **v0.11.9:** interactive FIFA provider approvals read the controlling terminal, accept only the exact keyword (including complete terminal bracketed-paste wrappers), and allow three attempts. Cargo target outputs remain in a private local cache across failed approvals; source revision and dependency pins are still rechecked on every build, and the executable hash is rechecked after approval.
+
+
+### v0.11.10 — verified runtime reuse and recovery
+
+- Browser runtime detection recognizes Chromium already staged in an approved `PLAYWRIGHT_BROWSERS_PATH` runtime. `web.runtime_check` separately reports Python and Java Playwright prerequisites. `web.e2e` uses Python Playwright if installed; otherwise it can reuse one coherent, locally approved Java Playwright Gradle cache, including Gson and OpenTest4J. No download, arbitrary host mount, or disabled Chromium sandbox. Both adapters restrict navigation to the isolated loopback origin and block service workers.
+- Agent observation compaction preserves the leading file identity and SHA256 as well as the tail; the guarded patch policy is unchanged.
+- `workflow.retry(workflow_id)` explicitly starts a fresh sandbox DAG from a failed/interrupted workflow's original validated plan and records its parent. All steps rerun in fresh snapshots. No automatic replay on restart.
+- For FIFA16, prefer the installed Windows **Sideloadly** workflow instead of Cider Apple authentication. `device.ios.sideloadly.prepare(project, path, expected_sha256)` checks only an exact exported FIFA IPA under the approved Desktop/HarnessOutputs root, including its SHA256 and IPA structure, and reports the approved USB device state. It does not install, sign, access Apple credentials, or automate the GUI. Use the existing account and bundle identity in Sideloadly and enable its vendor-managed automatic refresh for the installed app. A new IPA still requires a Sideloadly installation and independent device evidence. Existing explicitly locally authorized signing capabilities retain their prior behavior.
+- Acceptance: 140 repository regression tests passed in the exact staged source. The exact candidate E2E runner passed fill, value assertion, click, text assertion and visibility assertion against a synthetic loopback fixture using BudgeBook's existing Java Playwright/Chromium runtime. No financial data or real provider session was used. Actual host reboot, aggregate cgroup quotas and an automatic ChatGPT session callback remain outside the verified scope.

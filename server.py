@@ -213,7 +213,7 @@ def deployment_activity():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.9', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.10', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -419,6 +419,45 @@ def update_task(task_id: str, expected_revision: int, step: int, status: str, jo
         return task
 
 
+# Run this resolver inside the isolated job, never against the host filesystem.
+BROWSER_DISCOVERY = """from pathlib import Path
+def discover_chromium():
+ import os,re,shutil
+ for name in ('chromium','chromium-browser','google-chrome'):
+  exe=shutil.which(name)
+  if exe:return exe
+ value=os.environ.get('PLAYWRIGHT_BROWSERS_PATH','')
+ root=Path(value)
+ if not value or root.parent!=Path('/toolchains') or not root.is_dir():return None
+ candidates=[]
+ for item in root.glob('chromium-*'):
+  match=re.fullmatch(r'chromium-([0-9]+)',item.name)
+  exe=item/'chrome-linux64'/'chrome'
+  if match and exe.is_file() and os.access(exe,os.X_OK):
+   candidates.append((int(match.group(1)),str(exe)))
+ return max(candidates)[1] if candidates else None
+
+def discover_java_playwright():
+ import shutil
+ if not shutil.which('java'):return None
+ root=Path('/toolchains/dependency-cache/modules-2/files-2.1')
+ def versions(group,module):
+  found={}
+  for jar in sorted((root/group/module).glob('*/*/*.jar')):
+   version=jar.parent.parent.name
+   if jar.name!=module+'-'+version+'.jar' or not jar.is_file():continue
+   if version in found:return {}
+   found[version]=str(jar)
+  return found
+ modules=[versions('com.microsoft.playwright',m) for m in ('playwright','driver','driver-bundle')]
+ common=set(modules[0]).intersection(*modules[1:])
+ gson=versions('com.google.code.gson','gson')
+ assertions=versions('org.opentest4j','opentest4j')
+ if len(common)!=1 or len(gson)!=1 or len(assertions)!=1:return None
+ version=next(iter(common))
+ return [m[version] for m in modules]+list(gson.values())+list(assertions.values())
+"""
+
 def run_web_check(project: str, argv: list[str], port: int, path: str = '/', expected_text: str = '', browser: bool = False, cwd: str = '.', timeout_seconds: int = 90):
     """Start an app and verify loopback HTTP (or headless browser DOM) in one isolated job."""
     if type(port) is not int or not 1024<=port<=65535 or not path.startswith('/') or path.startswith('//') or any(c in path for c in '\r\n\0') or len(path)>1000:
@@ -427,7 +466,7 @@ def run_web_check(project: str, argv: list[str], port: int, path: str = '/', exp
     if len(expected_text)>2000:raise ValueError('Expected text too large')
     # The app, HTTP probe and optional browser all share the isolated network namespace.
     # No host port mapping, external URL, or weakened browser sandbox.
-    runner="""import json,os,shutil,subprocess,sys,tempfile,time,urllib.request
+    runner=BROWSER_DISCOVERY+"""import json,os,shutil,subprocess,sys,tempfile,time,urllib.request
 a=json.loads(sys.argv[1]);url='http://127.0.0.1:'+str(a['port'])+a['path']
 class NoRedirect(urllib.request.HTTPRedirectHandler):
  def redirect_request(self,*args,**kwargs):raise RuntimeError('Redirect not allowed')
@@ -450,7 +489,7 @@ with tempfile.TemporaryDirectory() as d:
    assert 200<=status<300,status
    print('HTTP PASS',status,len(body),flush=True)
    if a['browser']:
-    exe=next((shutil.which(x) for x in ('chromium','chromium-browser','google-chrome') if shutil.which(x)),None)
+    exe=discover_chromium()
     if not exe:raise RuntimeError('Headless Chromium not installed in sandbox')
     cmd=[exe,'--headless','--disable-gpu','--no-first-run','--user-data-dir='+os.path.join(d,'browser'),'--dump-dom',url]
     result=subprocess.run(cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=max(3,a['timeout']-40),check=True)
@@ -473,6 +512,42 @@ with tempfile.TemporaryDirectory() as d:
 
 
 
+JAVA_E2E_SOURCE = """import com.microsoft.playwright.*;
+import com.microsoft.playwright.options.*;
+import com.google.gson.*;
+import static com.microsoft.playwright.assertions.PlaywrightAssertions.assertThat;
+class HarnessBrowser {
+ public static void main(String[] args) {
+  JsonObject a=JsonParser.parseString(args[0]).getAsJsonObject();
+  String origin="http://127.0.0.1:"+a.get("port").getAsInt();
+  try (Playwright pw=Playwright.create();
+       Browser browser=pw.chromium().launch(new BrowserType.LaunchOptions().setHeadless(true).setChromiumSandbox(true));
+       BrowserContext context=browser.newContext(new Browser.NewContextOptions().setServiceWorkers(ServiceWorkerPolicy.BLOCK))) {
+   context.route("**/*",route->{String u=route.request().url();if(u.equals(origin)||u.startsWith(origin+"/"))route.resume();else route.abort();});
+   Page page=context.newPage();page.setDefaultTimeout(5000);
+   page.navigate(origin+a.get("path").getAsString(),new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+   int i=0;
+   for(JsonElement item:a.getAsJsonArray("steps")) {
+    JsonObject step=item.getAsJsonObject();
+    String action=step.get("action").getAsString(),value=step.has("value")?step.get("value").getAsString():"";
+    Locator node=page.locator(step.get("selector").getAsString());
+    switch(action) {
+     case "click":node.click();break;
+     case "fill":node.fill(value);break;
+     case "assert_text":assertThat(node).containsText(value);break;
+     case "assert_visible":assertThat(node).isVisible();break;
+     case "assert_value":assertThat(node).hasValue(value);break;
+     default:throw new IllegalArgumentException("Unsupported action");
+    }
+    if(!page.url().equals(origin)&&!page.url().startsWith(origin+"/"))throw new IllegalStateException("Page left loopback origin");
+    System.out.println("BROWSER STEP PASS "+(++i)+" "+action);
+   }
+   System.out.println("BROWSER E2E PASS "+i+" (Java Playwright)");
+  }
+ }
+}"""
+
+
 def web_e2e(project: str,argv: list[str],port: int,steps: list[dict],path: str='/',cwd: str='.',timeout_seconds: int=120):
     """Execute bounded Playwright interactions against an isolated loopback app; no host browser or network."""
     validate_job_request(project,argv,timeout_seconds,1,cwd)
@@ -489,8 +564,7 @@ def web_e2e(project: str,argv: list[str],port: int,steps: list[dict],path: str='
             raise ValueError('Unsupported E2E action or arguments')
         if action.startswith('assert_'):checks+=1
     if not checks:raise ValueError('At least one independent browser assertion required')
-    runner="""import json,os,shutil,subprocess,sys,tempfile,time,urllib.request
-from playwright.sync_api import sync_playwright,expect
+    runner=BROWSER_DISCOVERY+'JAVA_E2E_SOURCE='+repr(JAVA_E2E_SOURCE)+'\n'+"""import importlib.util,json,os,shutil,subprocess,sys,tempfile,time,urllib.request
 a=json.loads(sys.argv[1]);origin='http://127.0.0.1:'+str(a['port']);url=origin+a['path']
 class NoRedirect(urllib.request.HTTPRedirectHandler):
  def redirect_request(self,*args,**kwargs):raise RuntimeError('Redirect forbidden')
@@ -509,27 +583,36 @@ with tempfile.TemporaryDirectory() as d:
     except OSError:
      if time.monotonic()>=end:raise
      time.sleep(.2)
-   with sync_playwright() as p:
-    executable=next((shutil.which(x) for x in ('chromium','chromium-browser','google-chrome') if shutil.which(x)),None)
-    opts={'headless':True,'chromium_sandbox':True}
-    if executable:opts['executable_path']=executable
-    browser=p.chromium.launch(**opts)
-    try:
-     context=browser.new_context(service_workers='block')
-     context.route('**/*',lambda route:route.continue_() if route.request.url==origin or route.request.url.startswith(origin+'/') else route.abort())
-     page=context.new_page();page.set_default_timeout(5000)
-     page.goto(url,wait_until='domcontentloaded')
-     for i,step in enumerate(a['steps'],1):
-      node=page.locator(step['selector']);action=step['action']
-      if action=='click':node.click()
-      elif action=='fill':node.fill(step['value'])
-      elif action=='assert_text':expect(node).to_contain_text(step['value'])
-      elif action=='assert_visible':expect(node).to_be_visible()
-      elif action=='assert_value':expect(node).to_have_value(step['value'])
-      if page.url!=origin and not page.url.startswith(origin+'/'):raise RuntimeError('Page left loopback origin')
-      print('BROWSER STEP PASS',i,action,flush=True)
-     print('BROWSER E2E PASS',len(a['steps']),flush=True)
-    finally:browser.close()
+   if importlib.util.find_spec('playwright'):
+    from playwright.sync_api import sync_playwright,expect
+    with sync_playwright() as p:
+     executable=next((shutil.which(x) for x in ('chromium','chromium-browser','google-chrome') if shutil.which(x)),None)
+     opts={'headless':True,'chromium_sandbox':True}
+     if executable:opts['executable_path']=executable
+     browser=p.chromium.launch(**opts)
+     try:
+      context=browser.new_context(service_workers='block')
+      context.route('**/*',lambda route:route.continue_() if route.request.url==origin or route.request.url.startswith(origin+'/') else route.abort())
+      page=context.new_page();page.set_default_timeout(5000)
+      page.goto(url,wait_until='domcontentloaded')
+      for i,step in enumerate(a['steps'],1):
+       node=page.locator(step['selector']);action=step['action']
+       if action=='click':node.click()
+       elif action=='fill':node.fill(step['value'])
+       elif action=='assert_text':expect(node).to_contain_text(step['value'])
+       elif action=='assert_visible':expect(node).to_be_visible()
+       elif action=='assert_value':expect(node).to_have_value(step['value'])
+       if page.url!=origin and not page.url.startswith(origin+'/'):raise RuntimeError('Page left loopback origin')
+       print('BROWSER STEP PASS',i,action,flush=True)
+      print('BROWSER E2E PASS',len(a['steps']),flush=True)
+     finally:browser.close()
+   else:
+    cp=discover_java_playwright()
+    if not cp:raise RuntimeError('Neither Python Playwright nor a coherent approved Java Playwright cache is available')
+    source=os.path.join(d,'HarnessBrowser.java')
+    with open(source,'w') as f:f.write(JAVA_E2E_SOURCE)
+    subprocess.run([shutil.which('java'),'--class-path',os.pathsep.join(cp),source,sys.argv[1]],
+                   env={**os.environ,'PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD':'1'},timeout=max(5,a['timeout']-40),check=True)
   finally:
    if app.poll() is None:
     app.terminate()
@@ -1906,14 +1989,29 @@ def workflow_worker(workflow_id):
 
 
 def workflow_start(project: str,goal: str,steps: list[dict]):
+    return workflow_create(project,goal,steps)
+
+
+def workflow_retry(workflow_id: str):
+    """Explicitly rerun an interrupted or failed sandbox-only DAG, keeping prior evidence."""
+    previous=workflow_get(workflow_id)
+    if previous['status'] not in ('interrupted','failed'):raise ValueError('Only interrupted or failed workflows may be retried')
+    steps=[{key:step[key] for key in ('id','commands','depends_on','cwd','timeout_seconds','weight')} for step in previous['steps']]
+    return workflow_create(previous['project'],previous['goal'],steps,retry_of=workflow_id)
+
+
+def workflow_create(project,goal,steps,retry_of=None):
     if not isinstance(goal,str) or not goal.strip() or len(goal)>2000:raise ValueError('Invalid workflow goal')
     plan=workflow_plan(project,steps)
     with LOCK,deployment_admission():
         if len(WORKFLOW_THREADS)>=WORKFLOW_LIMIT:raise ValueError('Workflow concurrency limit reached')
+        if retry_of and any(workflow_get(w).get('retry_of')==retry_of for w in WORKFLOW_THREADS):
+            raise ValueError('Workflow retry already active')
         if (STATE/'deployment-drain.json').exists():raise ValueError('Deployment draining')
         if len(list((STATE/'workflows').glob('*.json')))>=256:raise ValueError('Workflow retention limit reached')
         record={'id':uuid.uuid4().hex,'project':project,'goal':goal,'created_at':time.time(),'status':'running','steps':plan,
                 'cancel_requested':False,'model_reasoning':False,'snapshot_policy':'independent step snapshots; dependent files need one pipeline'}
+        if retry_of:record['retry_of']=retry_of
         workflow_save(record)
         thread=threading.Thread(target=workflow_worker,args=(record['id'],),daemon=True,name='workflow-'+record['id'][:8])
         WORKFLOW_THREADS[record['id']]=thread;thread.start()
@@ -2860,8 +2958,8 @@ def context_pack(project: str,query: str,limit: int=5,semantic: bool=False):
 
 def runtime_check_browser(project: str):
     """Probe actual sandbox browser prerequisites without changing the machine."""
-    return run_command(project,['python3','-c',
-        "import importlib.util,shutil,json; print(json.dumps({'playwright':bool(importlib.util.find_spec('playwright')),'chromium':next((shutil.which(x) for x in ('chromium','chromium-browser','google-chrome') if shutil.which(x)),None)}))"],30)
+    return run_command(project,['python3','-c',BROWSER_DISCOVERY+
+        "import importlib.util,json; print(json.dumps({'playwright':bool(importlib.util.find_spec('playwright')),'java_playwright':bool(discover_java_playwright()),'chromium':discover_chromium()}))"],30)
 
 def agent_report(agent_id: str):
     """Compact supervisor handoff; full journal stays in agent.status."""
@@ -2999,6 +3097,15 @@ def agent_dispatch(r,name,args,cfg,read_only=False):
     result=agent_record_result(r,name,invoke_capability(name,args))
     return agent_observation(name,result)
 
+def compact_agent_observation(value,limit):
+    # Source and job observations begin with identity/hash metadata. Preserve it
+    # along with the tail; tail-only clipping loses the required patch precondition.
+    if len(value)<=limit:return value
+    marker=' ... [observation clipped] ... '
+    head=min(900,(limit-len(marker))//2)
+    return value[:head]+marker+value[-(limit-head-len(marker)):]
+
+
 def agent_messages(r,goal,history,read_only=False):
     system=('You are a scoped software development agent. Return JSON only: '
             'All responses contain action, name, arguments, summary. For a tool: '
@@ -3025,12 +3132,12 @@ def agent_messages(r,goal,history,read_only=False):
     if r.get('parent_agent'):payload['prior_attempt_id']=r['parent_agent']
     # Conservative byte cap (not a tokenizer); use provider telemetry for actual token counts.
     cap=max(4000,min(24000,(r.get('num_ctx',8192)-4096)*2))
-    payload['recent']=[{'decision':x['decision'][:600],'result':x['result'][-min(6000,cap//2):]} for x in payload['recent']]
+    payload['recent']=[{'decision':x['decision'][:600],'result':compact_agent_observation(x['result'],min(6000,cap//2))} for x in payload['recent']]
     while len(json.dumps(payload,ensure_ascii=False).encode())>cap and len(payload['recent'])>1:payload['recent'].pop(0)
     if len(json.dumps(payload,ensure_ascii=False).encode())>cap:payload.pop('earlier_failures',None)
     if len(json.dumps(payload,ensure_ascii=False).encode())>cap:payload.pop('delegated_evidence',None)
     if len(json.dumps(payload,ensure_ascii=False).encode())>cap and payload['recent']:
-        payload['recent'][-1]['result']=payload['recent'][-1]['result'][-1000:]
+        payload['recent'][-1]['result']=compact_agent_observation(payload['recent'][-1]['result'],1000)
     return [{'role':'system','content':system},{'role':'user','content':json.dumps(payload,ensure_ascii=False)}]
 
 def agent_delegate(r,goal,cfg):
@@ -4012,6 +4119,27 @@ def ios_install_status(request_id: str):
         record.update(status='interrupted',percent=None,reason='Server restarted; never automatically retry installation')
     return record
 
+def ios_sideloadly_prepare(project: str,path: str,expected_sha256: str):
+    """Verify an exact exported FIFA IPA for external Sideloadly; never sign or install."""
+    if project!='fifa16' or not re.fullmatch(r'HarnessOutputs/FIFA16_Offline_Test[0-9]+[A-Za-z0-9_.-]*\.ipa',path) or not re.fullmatch(r'[a-f0-9]{64}',expected_sha256):
+        raise ValueError('Only an exact FIFA HarnessOutputs IPA is permitted')
+    parts=broker_path_parts(path)
+    with broker_host_dir(project,'desktop',parts[:-1]) as fd,broker_open_read(fd,parts[-1]) as source:
+        before=os.fstat(source.fileno())
+        sha=hashlib.file_digest(source,'sha256').hexdigest()
+        if sha!=expected_sha256:raise ValueError('Source hash changed')
+        source.seek(0)
+        ios_install_ipa_info(source)
+        after=os.fstat(source.fileno())
+        if (before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=(after.st_size,after.st_mtime_ns,after.st_ctime_ns):
+            raise ValueError('IPA changed during verification')
+    device=ios_status(project)
+    audit('ios_sideloadly_prepare',project=project,path=path,sha256=sha,status=device['status'])
+    return {'status':'awaiting_external_install','provider':'sideloadly','path':path,'sha256':sha,'bytes':before.st_size,
+            'device_status':device['status'],'installed':False,
+            'note':'Use Windows Sideloadly with the existing Apple account and bundle identity. Enable automatic refresh if desired. New IPA installation and device-side verification are separate; no credentials or GUI automation are requested.'}
+
+
 def ios_install_readiness(project: str):
     """Report local signing setup readiness without returning certificate or device identifiers."""
     if project!='fifa16':raise ValueError('Only FIFA installation is supported')
@@ -4121,7 +4249,7 @@ def capability_registry():
         'agent.start':agent_start,'agent.status':agent_status,'agent.cancel':agent_cancel,'agent.report':agent_report,'agent.resume':agent_resume,'supervisor.route':supervisor_route,'supervisor.submit':supervisor_submit,'supervisor.inbox':supervisor_inbox,'supervisor.handoff':supervisor_handoff,'supervisor.verify':supervisor_verify,'supervisor.resolve':supervisor_resolve,'supervisor.metrics':supervisor_metrics,'context.search':context_search,'context.memory':context_memory,'context.pack':context_pack,'model.status':model_status,'model.rollback':model_rollback,'model.evaluate':model_evaluate,'model.runtime':model_runtime,
         'dependency.request':request_dependency_bundle,'dependency.status':get_dependency_bundle_status,
         'dependency.run':run_with_dependencies,
-        'workflow.start':workflow_start,'workflow.status':workflow_get,'workflow.list':workflow_list,'workflow.cancel':workflow_cancel,
+        'workflow.start':workflow_start,'workflow.retry':workflow_retry,'workflow.status':workflow_get,'workflow.list':workflow_list,'workflow.cancel':workflow_cancel,
         'task.create':create_task,'task.status':get_task,'task.update':update_task,
         'web.check':run_web_check,'web.e2e':web_e2e,'web.runtime_check':runtime_check_browser,'deployment.request':request_deployment,'deployment.status':get_deployment_status,'deployment.auto_status':deployment_auto_status,'deployment.activity':deployment_activity,
         'job.run':run_command,'job.pipeline':run_pipeline,'job.batch':run_batch,'job.status':get_job_status,'job.logs':get_job_logs,
@@ -4132,7 +4260,7 @@ def capability_registry():
         'artifact.inspect':inspect_artifact,'artifact.export':export_artifact,
         'broker.status':broker_status,'broker.request_status':broker_status_request,'host.list':host_list,'host.inspect':host_inspect,'host.read':host_read,'host.create':host_create,'host.import':host_import,'host.export':host_export,'job.run_with_host_inputs':run_with_host_inputs,'host.request':host_request,'host.replace_request':host_replace_request,'git.conflicts':git_conflicts,'git.resolve_request':git_resolve_request,'git.remote.refs':git_remote_refs,'git.remote.fetch':git_remote_fetch,'git.remote.request':git_remote_request,
         'docker.request':request_docker_build,'docker.status':get_docker_build_status,
-        'device.ios.status':ios_status,'device.ios.syslog':ios_syslog,'device.ios.crashes':ios_crashes,'device.ios.documents':ios_documents,'device.ios.install.start':ios_install_start,'device.ios.install.status':ios_install_status,'device.ios.install.readiness':ios_install_readiness,'device.ios.install.refresh':ios_install_refresh,'gradle.cache.status':gradle_cache_status,'gradle.cache.request':gradle_cache_request,
+        'device.ios.status':ios_status,'device.ios.syslog':ios_syslog,'device.ios.crashes':ios_crashes,'device.ios.documents':ios_documents,'device.ios.sideloadly.prepare':ios_sideloadly_prepare,'device.ios.install.start':ios_install_start,'device.ios.install.status':ios_install_status,'device.ios.install.readiness':ios_install_readiness,'device.ios.install.refresh':ios_install_refresh,'gradle.cache.status':gradle_cache_status,'gradle.cache.request':gradle_cache_request,
         'terminal.run':run_terminal,'terminal.write':terminal_write,'terminal.resize':terminal_resize
     }
 

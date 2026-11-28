@@ -968,3 +968,73 @@ class UniversalTest(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main()
+
+
+class RuntimeRegression01110(unittest.TestCase):
+    def test_agent_observation_retains_patch_identity(self):
+        value=str({'path':'app.py','sha256':'a'*64,'text':'x'*9000,'next_offset':2500})
+        for limit in (1000, 4000):
+            out=s.compact_agent_observation(value,limit)
+            self.assertLessEqual(len(out),limit)
+            self.assertIn('a'*64,out)
+            self.assertIn('app.py',out)
+            self.assertIn('next_offset',out)
+        r={'project':'Demo','jobs':[],'num_ctx':8192}
+        payload=json.loads(s.agent_messages(r,'goal',[{'decision':'file.read','result':value}])[1]['content'])
+        self.assertIn('a'*64,payload['recent'][0]['result'])
+
+    def test_browser_probe_uses_shared_discovery(self):
+        with patch.object(s,'run_command') as run:
+            s.runtime_check_browser('Demo')
+            runner=run.call_args.args[1][2]
+            compile(runner,'browser-probe','exec')
+            self.assertIn('PLAYWRIGHT_BROWSERS_PATH',runner)
+            self.assertIn('discover_chromium()',runner)
+            self.assertIn("root.parent!=Path('/toolchains')",runner)
+
+
+
+    def test_workflow_retry_requires_terminal_failure_and_preserves_plan(self):
+        old={'status':'interrupted','project':'Demo','goal':'verify','steps':[{'id':'a','commands':[['python3','-V']],'depends_on':[],'cwd':'.','timeout_seconds':20,'weight':1,'status':'interrupted','job_id':'old'}]}
+        with patch.object(s,'workflow_get',return_value=old),patch.object(s,'workflow_create',return_value={'id':'new'}) as create:
+            self.assertEqual(s.workflow_retry('old'),{'id':'new'})
+            args=create.call_args
+            self.assertEqual(args.kwargs['retry_of'],'old')
+            self.assertNotIn('job_id',args.args[2][0])
+            self.assertNotIn('status',args.args[2][0])
+            self.assertEqual(args.args[2][0]['commands'],[['python3','-V']])
+            old['status']='running'
+            with self.assertRaises(ValueError):s.workflow_retry('old')
+            self.assertEqual(create.call_count,1)
+
+    def test_sideloadly_prepare_no_implicit_signing(self):
+        import contextlib,hashlib,io,os,plistlib,zipfile
+        with tempfile.TemporaryDirectory() as tmp:
+            ipa=Path(tmp)/'trial.ipa'
+            with zipfile.ZipFile(ipa,'w') as z:
+                z.writestr('Payload/fifa.app/Info.plist',plistlib.dumps({'CFBundleExecutable':'fifa'}))
+            expected=hashlib.sha256(ipa.read_bytes()).hexdigest()
+            def open_ipa(*args):
+                return ipa.open('rb')
+            with patch.object(s,'broker_host_dir',return_value=contextlib.nullcontext(1)),patch.object(s,'broker_open_read',side_effect=open_ipa),patch.object(s,'ios_status',return_value={'status':'ready'}),patch.object(s,'audit'),patch.object(s,'ios_install_start') as install:
+                path='HarnessOutputs/FIFA16_Offline_Test130.ipa'
+                out=s.ios_sideloadly_prepare('fifa16',path,expected)
+                self.assertEqual(out['status'],'awaiting_external_install')
+                self.assertEqual(out['sha256'],expected)
+                self.assertFalse(out['installed'])
+                self.assertEqual(out['provider'],'sideloadly')
+                with self.assertRaises(ValueError):s.ios_sideloadly_prepare('fifa16',path,'0'*64)
+                with self.assertRaises(ValueError):s.ios_sideloadly_prepare('fifa16','../other.ipa',expected)
+                install.assert_not_called()
+
+
+    def test_java_browser_adapter_is_bounded_and_compiles(self):
+        with patch.object(s,'validate_job_request'),patch.object(s,'_enqueue') as enqueue:
+            s.web_e2e('Demo',['python3','-V'],8765,[{'action':'assert_visible','selector':'#out'}])
+            runner=enqueue.call_args.args[1][2]
+            compile(runner,'browser-e2e','exec')
+            self.assertLessEqual(len(runner),8192)
+            self.assertIn('discover_java_playwright()',runner)
+            self.assertIn('setChromiumSandbox(true)',runner)
+            self.assertIn('ServiceWorkerPolicy.BLOCK',runner)
+            self.assertNotIn('--no-sandbox',runner)
