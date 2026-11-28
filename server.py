@@ -1016,7 +1016,7 @@ def execute_local_docker_build(request_id,approve):
                 raise ValueError('Staged context changed after review; no build executed')
             record.update(status='running',started_at=time.time(),context_sha256=fingerprint,file_count=count,tag=tag)
             write_build_record(folder,record)
-            cmd=[docker,'--host','unix://'+str(socket),'--config',str(isolated_config),'build','--network',network,'--pull=false','--file',str(local_file),'--tag',tag,str(stage)]
+            cmd=[docker,'--host','unix://'+str(socket),'--config',str(isolated_config),'build','--progress=plain','--network',network,'--pull=false','--file',str(local_file),'--tag',tag,str(stage)]
             proc=None
             try:
                 with (folder/'output.log').open('wb') as log:
@@ -1030,6 +1030,9 @@ def execute_local_docker_build(request_id,approve):
                         time.sleep(.25)
                     rc=proc.wait()
                     record.update(status=reason or ('succeeded' if rc==0 else 'failed'),exit_code=rc)
+                    record['log_bytes']=(folder/'output.log').stat().st_size
+                    if record['status']!='succeeded' and not record['log_bytes']:
+                        log.write(('Docker exited without emitting output; exit_code='+str(rc)+'\n').encode());log.flush()
             except BaseException as exc:
                 if proc is not None: stop_process(proc)
                 record.update(status='failed',error=type(exc).__name__)

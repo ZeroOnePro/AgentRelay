@@ -90,7 +90,10 @@ async def check_docker(call,project,root,folder):
         status=await call('get_docker_build_status',{'request_id':rid})
         assert result['status']==status['request']['status'],status
         if result['status']!='succeeded':
-            print(status['output'][-3000:])
+            print('Docker result: '+json.dumps({k:result.get(k) for k in ('id','status','exit_code','log_bytes','error')},ensure_ascii=False))
+            local=server.get_docker_build_status(rid,limit=65536)
+            output=local['output'] or status['output']
+            print(output[-8000:] if output else 'Docker produced no stdout/stderr; inspect daemon journal for this build.')
             return False
         print('PASS real Docker image build:',result['tag'])
         print('The uniquely tagged test image remains local; remove it if desired:',result['tag'])
