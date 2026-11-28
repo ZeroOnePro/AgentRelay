@@ -746,6 +746,36 @@ def patch_fifa_cider_source(root):
     src=src.replace(old,'let team_id = resolve_team_id(&session, &account, Some("5Y369ZA474"), false)?;')
     path.write_text(src)
 
+
+# Keep the upstream Cider revision and the three exact dependency commits.
+# The old PlumeImpactor remotes return 404; the same Git objects exist in
+# their upstream public repositories. Do not substitute newer versions.
+FIFA_CIDER_DEPENDENCIES={
+    'Cargo.toml':('79694f99aa2b05f72c3acfadc6a18c02cbbd20e2',(
+        ('https://github.com/PlumeImpactor/plume-idevice','5e350a','https://github.com/jkcoxson/idevice','5e350ab4eaac8a18aa65bfd3893604575d4ce865'),
+    )),
+    'crates/plume_core/Cargo.toml':('8a2164be328f93a6d55f593edec1cbd28b7b6ffd',(
+        ('https://github.com/PlumeImpactor/plume-apple-platform-rs','428b42f','https://github.com/indygreg/apple-platform-rs','428b42f059bbf0b17104f9ad448b5dab3ef79f53'),
+        ('https://github.com/PlumeImpactor/omnisette','c5c4cf2','https://github.com/SideStore/apple-private-apis','c5c4cf29a4d0baea632bf50efbc161eb88df57b9'),
+    )),
+}
+
+def repair_fifa_cider_dependencies(root):
+    edits=[]
+    for name,(pin,replacements) in FIFA_CIDER_DEPENDENCIES.items():
+        path=root/name;raw=path.read_bytes()
+        if hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()!=pin:raise ValueError('Unexpected upstream dependency manifest: '+name)
+        src=raw.decode()
+        for old,rev,new,full in replacements:
+            before='git = "'+old+'", rev = "'+rev+'"'
+            after='git = "'+new+'", rev = "'+full+'"'
+            if src.count(before)!=1 or not full.startswith(rev):raise ValueError('Unexpected dependency pin: '+name)
+            src=src.replace(before,after)
+        edits.append((path,src))
+    for path,src in edits:path.write_text(src)
+    print('Repaired three unavailable dependency remotes; original commit identities preserved.')
+
+
 def prepare_fifa_apple_provider():
     import server
     if not sys.stdin.isatty() or not sys.stdout.isatty():raise ValueError('Local interactive terminal required')
@@ -756,12 +786,13 @@ def prepare_fifa_apple_provider():
     if input('Type BUILD to authorize local network build: ').strip()!='BUILD':raise ValueError('Provider build not authorized')
     with tempfile.TemporaryDirectory(prefix='cider-fifa-build-') as tmp:
         root=Path(tmp)/'source';root.mkdir()
-        env={**os.environ,'GIT_TERMINAL_PROMPT':'0','GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':'/dev/null'}
+        env={**os.environ,'GIT_TERMINAL_PROMPT':'0','GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':'/dev/null','CARGO_NET_GIT_FETCH_WITH_CLI':'true'}
         subprocess.run([git,'init','-q',str(root)],check=True,env=env)
         subprocess.run([git,'-C',str(root),'fetch','--depth','1','https://github.com/Battzz/cider-cli.git',server.FIFA_CIDER_REV],check=True,env=env)
         subprocess.run([git,'-C',str(root),'checkout','--detach','FETCH_HEAD'],check=True,env=env)
         if subprocess.check_output([git,'-C',str(root),'rev-parse','HEAD'],text=True,env=env).strip()!=server.FIFA_CIDER_REV:raise ValueError('Provider revision differs')
         patch_fifa_cider_source(root)
+        repair_fifa_cider_dependencies(root)
         if not (root/'Cargo.lock').exists():
             subprocess.run([cargo,'generate-lockfile'],cwd=root,env=env,check=True)
         print('Resolved Cargo.lock SHA256: '+sha(root/'Cargo.lock'))
