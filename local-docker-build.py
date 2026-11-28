@@ -10,9 +10,14 @@ def approve(summary):
     print("The local Docker daemon is trusted. Base image pulls and remote ADD may use network even with RUN network disabled.")
     print("No host mounts, secrets, privileged containers or Docker credentials are supplied by this helper.")
     token="BUILD "+summary["id"][:12]
-    with open("/dev/tty","r+",encoding="utf-8") as tty:
-        tty.write("To approve this exact staged context, type "+token+": ");tty.flush()
-        return tty.readline().strip()==token
+    try:
+        with open("/dev/tty","r",encoding="utf-8") as reader, open("/dev/tty","w",encoding="utf-8") as writer:
+            writer.write("To approve this exact staged context, type "+token+": ")
+            writer.flush()
+            return reader.readline().strip()==token
+    except OSError as exc:
+        print("Interactive approval unavailable: "+str(exc),file=sys.stderr)
+        return False
 
 if __name__=="__main__":
     if len(sys.argv)!=2:

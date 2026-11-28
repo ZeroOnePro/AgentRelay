@@ -37,4 +37,67 @@ class LocalOpsTest(unittest.TestCase):
             self.assertEqual(git('for-each-ref','--format=%(refname)','refs/heads/harness'),'refs/heads/harness/keep')
             self.assertEqual((root/'base.txt').read_text(),'staged user change')
 
+
+    def test_docker_approval_real_controlling_tty(self):
+        import errno
+        import os
+        import pty
+        import select
+        import signal
+        import sys
+        import time
+        helper=str(Path(__file__).with_name('local-docker-build.py').resolve())
+        code="import runpy,sys; approve=runpy.run_path(sys.argv[1])['approve']; sys.exit(0 if approve({'id':'0123456789abcdef'}) else 3)"
+        for answer,expected in [('BUILD 0123456789ab',0),('NO',3)]:
+            with self.subTest(answer=answer):
+                pid,fd=pty.fork()
+                if pid==0:
+                    os.execv(sys.executable,[sys.executable,'-u','-c',code,helper])
+                output=b''
+                reaped=False
+                sent=False
+                try:
+                    deadline=time.monotonic()+8
+                    while time.monotonic()<deadline:
+                        ready,_,_=select.select([fd],[],[],.1)
+                        if ready:
+                            try: chunk=os.read(fd,4096)
+                            except OSError as exc:
+                                if exc.errno==errno.EIO:break
+                                raise
+                            if not chunk:break
+                            output+=chunk
+                            if not sent and b'type BUILD 0123456789ab: ' in output:
+                                os.write(fd,(answer+'\n').encode())
+                                sent=True
+                        ended,status=os.waitpid(pid,os.WNOHANG)
+                        if ended:
+                            reaped=True
+                            break
+                    if not reaped:
+                        while time.monotonic()<deadline:
+                            ended,status=os.waitpid(pid,os.WNOHANG)
+                            if ended:
+                                reaped=True
+                                break
+                            time.sleep(.02)
+                    self.assertTrue(reaped,output.decode(errors='replace'))
+                    self.assertTrue(sent,output.decode(errors='replace'))
+                    self.assertEqual(os.waitstatus_to_exitcode(status),expected,output.decode(errors='replace'))
+                    self.assertNotIn(b'UnsupportedOperation',output)
+                finally:
+                    os.close(fd)
+                    if not reaped:
+                        try:os.kill(pid,signal.SIGKILL)
+                        except ProcessLookupError:pass
+                        os.waitpid(pid,0)
+
+    def test_docker_approval_without_tty_fails_closed(self):
+        import sys
+        helper=str(Path(__file__).with_name('local-docker-build.py').resolve())
+        code="import runpy,sys; approve=runpy.run_path(sys.argv[1])['approve']; sys.exit(0 if approve({'id':'0123456789abcdef'}) else 3)"
+        result=subprocess.run([sys.executable,'-c',code,helper],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True,timeout=8)
+        self.assertEqual(result.returncode,3,result.stderr.decode())
+        self.assertIn(b'Interactive approval unavailable',result.stderr)
+
 if __name__=='__main__':unittest.main()
