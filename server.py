@@ -213,7 +213,7 @@ def deployment_activity():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.6', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.7', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -3804,9 +3804,11 @@ def ios_install_secure_file(path,max_bytes=2_000_000):
     if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1 or st.st_mode&0o077 or st.st_size>max_bytes:raise ValueError('Signing material must be private local regular files')
     return path
 
-def ios_install_tools():
+def ios_install_tools(provider='pem'):
     tools={}
-    for name,path in [('zsign',Path('/usr/local/bin/zsign')),('installer',Path('/usr/bin/ideviceinstaller')),('openssl',Path('/usr/bin/openssl'))]:
+    if provider not in ('pem','apple'):raise ValueError('Unknown signing provider')
+    signing=('cider',FIFA_APPLE_PROVIDER) if provider=='apple' else ('zsign',Path('/usr/local/bin/zsign'))
+    for name,path in [signing,('installer',Path('/usr/bin/ideviceinstaller')),('openssl',Path('/usr/bin/openssl'))]:
         if path.is_symlink() or not path.is_file() or not os.access(path,os.X_OK):raise ValueError('Locally install zsign, ideviceinstaller and openssl')
         st=path.stat()
         if st.st_uid!=0 or st.st_mode&0o022:raise ValueError('Unsafe signing or installation executable')
@@ -3832,8 +3834,14 @@ def ios_install_policy():
     record=json.loads(path.read_text())
     p=ios_policy('fifa16')
     if record.get('identity')!=p['identity'] or record.get('device_hash')!=digest(p['udid'].encode()) or record.get('bundle')!=FIFA_DIAGNOSTIC_BUNDLE or p['process']!='fifa':raise ValueError('Stale installation approval')
-    tools=ios_install_tools();materials=ios_install_material()
-    if record.get('tool_hashes')!=ios_install_fingerprint([Path(x) for x in tools.values()]) or record.get('material_hashes')!=ios_install_fingerprint(materials):raise ValueError('Local signing material or tool changed; approve again')
+    provider=record.get('provider','pem')
+    tools=ios_install_tools(provider)
+    if record.get('tool_hashes')!=ios_install_fingerprint([Path(x) for x in tools.values()]):raise ValueError('Local signing tool changed; approve again')
+    if provider=='apple':
+        if record.get('team')!=FIFA_APPLE_TEAM or not ios_apple_session_present():raise ValueError('Local Apple session setup required')
+        return p,tools,None
+    materials=ios_install_material()
+    if record.get('material_hashes')!=ios_install_fingerprint(materials):raise ValueError('Local signing material changed; approve again')
     return p,tools,materials
 
 def ios_install_ipa_info(path):
@@ -3885,9 +3893,9 @@ def ios_install_progress(record,stage,percent=None,**extra):
     record.update(status='running',stage=stage,percent=percent,updated_at=time.time(),**extra)
     broker_save(record)
 
-def ios_install_run_tool(argv,work,seconds,on_output):
+def ios_install_run_tool(argv,work,seconds,on_output,env=None):
     # Do not persist or return tool stdout; only parsed stage and percentages.
-    proc=subprocess.Popen(argv,cwd=work,env={**ENV,'HOME':str(work)},stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)
+    proc=subprocess.Popen(argv,cwd=work,env=env if env is not None else {**ENV,'HOME':str(work)},stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True,umask=0o077)
     end=time.monotonic()+seconds;tail=b''
     try:
         while True:
@@ -3916,7 +3924,9 @@ def ios_install_worker(record):
         p,tools,materials=ios_install_policy()
         ios_install_progress(record,'verify_device')
         if ios_connection(p)['status']!='ready':raise ValueError('Device not ready')
-        team=ios_install_profile(tools,materials,p['udid'])
+        apple_mode='cider' in tools
+        record['provider']='apple' if apple_mode else 'pem'
+        team=FIFA_APPLE_TEAM if apple_mode else ios_install_profile(tools,materials,p['udid'])
         installed=ios_install_installed(tools,p['udid'])
         if not installed:raise ValueError('Existing FIFA app required; fresh install forbidden')
         appid=installed.get('ApplicationIdentifier') or installed.get('Entitlements',{}).get('application-identifier')
@@ -3929,15 +3939,26 @@ def ios_install_worker(record):
             with broker_host_dir('fifa16','desktop',parts[:-1]) as fd,broker_open_read(fd,parts[-1]) as src,broker_dir(work) as dest:
                 broker_copy(src,dest,source.name,record['sha256'])
             ios_install_ipa_info(source)
-            ios_install_progress(record,'signing')
-            key,cert,profile=materials
-            rc=ios_install_run_tool([tools['zsign'],'-f','-k',str(key),'-c',str(cert),'-m',str(profile),'-b',FIFA_DIAGNOSTIC_BUNDLE,'-o',str(signed),str(source)],work,900,lambda line:None)
-            if rc!=0 or not signed.is_file():raise ValueError('Signing failed')
+            if apple_mode:
+                ios_install_progress(record,'apple_provisioning')
+                def apple_progress(line):
+                    if 'Bundle registered' in line:ios_install_progress(record,'signing')
+                    elif 'Bundle signed' in line:ios_install_progress(record,'packaging')
+                rc=ios_install_run_tool(ios_apple_export_args(tools,p,source,signed),work,1200,apple_progress,env=ios_apple_env(work))
+                if rc!=0 or not signed.is_file():raise ValueError('Apple session or provisioning failed; local login or certificate quota review required')
+            else:
+                ios_install_progress(record,'signing')
+                key,cert,profile=materials
+                rc=ios_install_run_tool([tools['zsign'],'-f','-k',str(key),'-c',str(cert),'-m',str(profile),'-b',FIFA_DIAGNOSTIC_BUNDLE,'-o',str(signed),str(source)],work,900,lambda line:None)
+                if rc!=0 or not signed.is_file():raise ValueError('Signing failed')
             value=ios_install_ipa_info(signed)
             if value.get('CFBundleIdentifier')!=FIFA_DIAGNOSTIC_BUNDLE:raise ValueError('Signed bundle mismatch')
-            import zipfile
-            with zipfile.ZipFile(signed) as z:
-                if z.getinfo('Payload/fifa.app/embedded.mobileprovision').file_size>2_000_000 or z.read('Payload/fifa.app/embedded.mobileprovision')!=profile.read_bytes():raise ValueError('Signed profile mismatch')
+            if apple_mode:
+                record['profile_expires_at']=ios_apple_profile(tools,signed,p['udid'],work)
+            else:
+                import zipfile
+                with zipfile.ZipFile(signed) as z:
+                    if z.getinfo('Payload/fifa.app/embedded.mobileprovision').file_size>2_000_000 or z.read('Payload/fifa.app/embedded.mobileprovision')!=profile.read_bytes():raise ValueError('Signed profile mismatch')
             ios_install_progress(record,'transfer',None)
             complete=False;failed=False
             def progress(line):
@@ -3999,6 +4020,78 @@ def ios_install_readiness(project: str):
     return {'status':'ready' if ios_connection(p)['status']=='ready' else 'device_not_ready'}
 
 
+
+# One explicitly local Apple session for the already-installed FIFA identity.
+FIFA_APPLE_TEAM='5Y369ZA474'
+FIFA_APPLE_PROVIDER=Path('/usr/local/bin/cider-fifa')
+FIFA_CIDER_REV='0f42d8c3039e2d36d0bbc1f9e380a348433731a6'
+
+def ios_apple_home(create=False):
+    home=STATE/'ios-apple-home'
+    if create:home.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if any(p.is_symlink() for p in (home,*home.parents)):raise ValueError('Unsafe Apple session path')
+    st=home.stat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.getuid() or st.st_mode&0o077:raise ValueError('Private Apple session home required')
+    return home
+
+def ios_apple_env(work=None):
+    home=ios_apple_home()
+    env={**ENV,'HOME':str(home),'XDG_CONFIG_HOME':str(home/'.config'),'XDG_CACHE_HOME':str(home/'.cache'),'CARGO_TERM_COLOR':'never','NO_COLOR':'1'}
+    if work is not None:env['TMPDIR']=str(work)
+    return env
+
+def ios_apple_profile(tools,signed,udid,work):
+    """Validate actual exported app provisioning identity, target device and expiration."""
+    import datetime,plistlib,zipfile
+    with zipfile.ZipFile(signed) as z:
+        member='Payload/fifa.app/embedded.mobileprovision'
+        if z.getinfo(member).file_size>2_000_000:raise ValueError('Oversized profile')
+        profile=work/'actual.mobileprovision'
+        profile.write_bytes(z.read(member))
+    proc=subprocess.run([tools['openssl'],'cms','-verify','-inform','DER','-in',str(profile),'-noverify'],env=ENV,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=15)
+    if proc.returncode or len(proc.stdout)>2_000_000:raise ValueError('Invalid signed provisioning profile')
+    v=plistlib.loads(proc.stdout)
+    return ios_apple_validate_profile(v,udid)
+
+def ios_apple_validate_profile(v,udid):
+    import datetime
+    ent=v.get('Entitlements',{})
+    if v.get('TeamIdentifier')!=[FIFA_APPLE_TEAM] or ent.get('application-identifier')!=FIFA_APPLE_TEAM+'.'+FIFA_DIAGNOSTIC_BUNDLE or udid.casefold() not in {str(x).casefold() for x in v.get('ProvisionedDevices',[])}:raise ValueError('Apple provisioning identity or device mismatch')
+    expires=v.get('ExpirationDate')
+    if not isinstance(expires,datetime.datetime):raise ValueError('Missing expiration')
+    stamp=expires.replace(tzinfo=datetime.timezone.utc).timestamp()
+    if stamp<=time.time():raise ValueError('Apple provisioning profile expired')
+    if not v.get('DeveloperCertificates'):raise ValueError('Missing signing certificate')
+    return stamp
+
+def ios_apple_session_present():
+    try:
+        p=ios_apple_home()/'.config'/'Cider'/'accounts.json'
+        ios_install_secure_file(p,2_000_000)
+        return True
+    except (OSError,ValueError):return False
+
+def ios_apple_export_args(tools,p,source,signed):
+    # Export only: never let the external signer perform installation.
+    return [tools['cider'],'sign',str(source),'--apple-id','--custom-identifier',FIFA_DIAGNOSTIC_BUNDLE,'--single-profile','--udid',p['udid'],'--output',str(signed)]
+
+def ios_install_refresh(project: str,force: bool=False):
+    """Explicitly renew the most recent successful Apple-mode install using its exact input SHA."""
+    if project!='fifa16':raise ValueError('Only FIFA installation is supported')
+    _,tools,_=ios_install_policy()
+    if 'cider' not in tools:raise ValueError('Apple session mode required')
+    records=[]
+    for path in (STATE/'broker-requests').glob('*.json'):
+        try:
+            r=broker_status_request(path.stem)
+            if r.get('kind')=='ios_install' and r.get('project')==project and r.get('status')=='succeeded' and r.get('provider')=='apple' and isinstance(r.get('profile_expires_at'),(int,float)):records.append(r)
+        except (OSError,ValueError):continue
+    if not records:raise ValueError('No verified previous Apple-mode installation')
+    r=max(records,key=lambda v:v['finished_at'])
+    if not force and r['profile_expires_at']>time.time()+86400:return {'status':'not_due','profile_expires_at':r['profile_expires_at']}
+    return ios_install_start(project,r['path'],r['sha256'])
+
+
 def gradle_cache_status(project: str):
     """Report the staged Gradle read-only dependency cache, without exposing host paths."""
     project_root(project)
@@ -4039,7 +4132,7 @@ def capability_registry():
         'artifact.inspect':inspect_artifact,'artifact.export':export_artifact,
         'broker.status':broker_status,'broker.request_status':broker_status_request,'host.list':host_list,'host.inspect':host_inspect,'host.read':host_read,'host.create':host_create,'host.import':host_import,'host.export':host_export,'job.run_with_host_inputs':run_with_host_inputs,'host.request':host_request,'host.replace_request':host_replace_request,'git.conflicts':git_conflicts,'git.resolve_request':git_resolve_request,'git.remote.refs':git_remote_refs,'git.remote.fetch':git_remote_fetch,'git.remote.request':git_remote_request,
         'docker.request':request_docker_build,'docker.status':get_docker_build_status,
-        'device.ios.status':ios_status,'device.ios.syslog':ios_syslog,'device.ios.crashes':ios_crashes,'device.ios.documents':ios_documents,'device.ios.install.start':ios_install_start,'device.ios.install.status':ios_install_status,'device.ios.install.readiness':ios_install_readiness,'gradle.cache.status':gradle_cache_status,'gradle.cache.request':gradle_cache_request,
+        'device.ios.status':ios_status,'device.ios.syslog':ios_syslog,'device.ios.crashes':ios_crashes,'device.ios.documents':ios_documents,'device.ios.install.start':ios_install_start,'device.ios.install.status':ios_install_status,'device.ios.install.readiness':ios_install_readiness,'device.ios.install.refresh':ios_install_refresh,'gradle.cache.status':gradle_cache_status,'gradle.cache.request':gradle_cache_request,
         'terminal.run':run_terminal,'terminal.write':terminal_write,'terminal.resize':terminal_resize
     }
 

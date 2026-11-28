@@ -713,6 +713,90 @@ def show_fifa_install_progress():
     print('Request: '+record['id'])
     if record.get('reason'):print(record['reason'])
 
+
+def patch_fifa_cider_source(root):
+    # Reviewed exact upstream source bytes. Reject drift, not best-effort patching.
+    pins={
+        'crates/plume_core/src/utils/certificate.rs':'b7e987935ca95347e3275ace2fc0fbda67a9b033',
+        'apps/src/commands/sign/mod.rs':'b5794cc79cb2673fa33daf2dcc2742af148efa3b',
+        'apps/src/commands/sign/signer.rs':'d59b716303e81eb9d8333b377c3d552159db5aeb',
+    }
+    def load(name):
+        path=root/name;raw=path.read_bytes()
+        if hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()!=pins[name]:raise ValueError('Unexpected upstream provider source: '+name)
+        return path,raw.decode()
+    path,src=load('crates/plume_core/src/utils/certificate.rs')
+    start=src.index('        let cert_serial_numbers = certs')
+    end=src.index('        // We need to save the machine_id',start)
+    src=src[:start]+'''        // Harness: certificate quota is a hard error. Never revoke any certificate.
+        let cert_id = session.qh_submit_cert_csr(&team_id, cert_csr.clone(), machine_name).await?.cert_request;
+
+'''+src[end:]
+    src=src.replace('        certs: Vec<Cert>,\n    ) -> Result<(Cert, RsaPrivateKey), Error>', '        _certs: Vec<Cert>,\n    ) -> Result<(Cert, RsaPrivateKey), Error>')
+    if 'qh_revoke_cert' in src:raise ValueError('Certificate revocation not fully removed')
+    path.write_text(src)
+    path,src=load('apps/src/commands/sign/mod.rs')
+    old='        PostSignAction::Install => Some(select_target(&args.device).await?),'
+    if src.count(old)!=1:raise ValueError('Provider export device contract changed')
+    src=src.replace(old,old+'\n        PostSignAction::Export(_) if sign_args_has_explicit_device_target(&args) => Some(select_target(&args.device).await?),')
+    path.write_text(src)
+    path,src=load('apps/src/commands/sign/signer.rs')
+    old='let team_id = resolve_team_id(&session, &account, None, false)?;'
+    if src.count(old)!=1:raise ValueError('Provider team selection changed')
+    src=src.replace(old,'let team_id = resolve_team_id(&session, &account, Some("5Y369ZA474"), false)?;')
+    path.write_text(src)
+
+def prepare_fifa_apple_provider():
+    import server
+    if not sys.stdin.isatty() or not sys.stdout.isatty():raise ValueError('Local interactive terminal required')
+    cargo=shutil.which('cargo');git=shutil.which('git')
+    if not cargo or not git or not shutil.which('cmake') or not shutil.which('g++'):raise ValueError('Install Rust (rustup), Git, CMake and g++ locally first')
+    print('Build pinned Cider source plus exact no-revocation/team/USB-export patches.')
+    print('This downloads and compiles third-party Rust dependencies before Apple login; review their trust locally.')
+    if input('Type BUILD to authorize local network build: ').strip()!='BUILD':raise ValueError('Provider build not authorized')
+    with tempfile.TemporaryDirectory(prefix='cider-fifa-build-') as tmp:
+        root=Path(tmp)/'source';root.mkdir()
+        env={**os.environ,'GIT_TERMINAL_PROMPT':'0','GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':'/dev/null'}
+        subprocess.run([git,'init','-q',str(root)],check=True,env=env)
+        subprocess.run([git,'-C',str(root),'fetch','--depth','1','https://github.com/Battzz/cider-cli.git',server.FIFA_CIDER_REV],check=True,env=env)
+        subprocess.run([git,'-C',str(root),'checkout','--detach','FETCH_HEAD'],check=True,env=env)
+        if subprocess.check_output([git,'-C',str(root),'rev-parse','HEAD'],text=True,env=env).strip()!=server.FIFA_CIDER_REV:raise ValueError('Provider revision differs')
+        patch_fifa_cider_source(root)
+        if not (root/'Cargo.lock').exists():
+            subprocess.run([cargo,'generate-lockfile'],cwd=root,env=env,check=True)
+        print('Resolved Cargo.lock SHA256: '+sha(root/'Cargo.lock'))
+        subprocess.run([cargo,'build','--locked','--release','-p','cider'],cwd=root,env=env,check=True)
+        binary=root/'target'/'release'/'cider'
+        if not binary.is_file():raise ValueError('Provider build output unavailable')
+        print('Built provider SHA256: '+sha(binary))
+        if input('Type INSTALL to approve the exact local provider executable: ').strip()!='INSTALL':raise ValueError('Provider install not authorized')
+        subprocess.run(['sudo','install','-o','root','-g','root','-m','0755',str(binary),str(server.FIFA_APPLE_PROVIDER)],check=True)
+    print('Provider installed; use --enable-fifa-apple-install for local Apple login.')
+
+def enable_fifa_apple_install():
+    import server
+    server.recover_projects()
+    if not sys.stdin.isatty() or not sys.stdout.isatty():raise ValueError('Local interactive terminal required')
+    p=server.ios_policy('fifa16')
+    if p['process']!='fifa' or server.ios_connection(p)['status']!='ready':raise ValueError('Registered FIFA USB device must be ready')
+    tools=server.ios_install_tools('apple')
+    installed=server.ios_install_installed(tools,p['udid'])
+    if not installed:raise ValueError('Existing FIFA installation required')
+    appid=installed.get('ApplicationIdentifier') or installed.get('Entitlements',{}).get('application-identifier')
+    if appid and appid!=server.FIFA_APPLE_TEAM+'.'+server.FIFA_DIAGNOSTIC_BUNDLE:raise ValueError('Existing signing team differs')
+    print('Use the SAME Apple account as Sideloadly. Cider uses Apple developer services and an Anisette provider.')
+    print('The existing certificates will not be revoked by the patched provider. Login/2FA stay in this terminal.')
+    if input('Type ENABLE to authorize Apple session provisioning and FIFA updates: ').strip()!='ENABLE':raise ValueError('Apple session not authorized')
+    server.ios_apple_home(create=True)
+    env=server.ios_apple_env()
+    if 'TERM' in os.environ:env['TERM']=os.environ['TERM']
+    subprocess.run([tools['cider'],'account','login'],env=env,umask=0o077,check=True)
+    subprocess.run([tools['cider'],'account','team','-t',server.FIFA_APPLE_TEAM],env=env,umask=0o077,check=True)
+    if not server.ios_apple_session_present():raise ValueError('Private Apple session unavailable')
+    atomic_json(server.ios_install_policy_path(),{'identity':p['identity'],'device_hash':server.digest(p['udid'].encode()),'bundle':server.FIFA_DIAGNOSTIC_BUNDLE,'provider':'apple','team':server.FIFA_APPLE_TEAM,'tool_hashes':server.ios_install_fingerprint([Path(x) for x in tools.values()])})
+    print('Apple session approved for the existing FIFA app and device. No password or 2FA is sent to MCP.')
+
+
 def revoke_fifa_install():
     import server
     server.ios_install_policy_path().unlink(missing_ok=True)
@@ -837,6 +921,8 @@ def main():
     g.add_argument('--boot-verify',action='store_true')
     g.add_argument('--register-ios-device',nargs=3,metavar=('PROJECT','UDID','PROCESS'))
     g.add_argument('--register-fifa-diagnostics',action='store_true')
+    g.add_argument('--prepare-fifa-apple-provider',action='store_true')
+    g.add_argument('--enable-fifa-apple-install',action='store_true')
     g.add_argument('--enable-fifa-install',action='store_true')
     g.add_argument('--fifa-install-progress',action='store_true')
     g.add_argument('--revoke-fifa-install',action='store_true')
@@ -846,6 +932,8 @@ def main():
     try:
         if a.register_ios_device:register_ios_device(*a.register_ios_device);return 0
         if a.register_fifa_diagnostics:register_fifa_diagnostics();return 0
+        if a.prepare_fifa_apple_provider:prepare_fifa_apple_provider();return 0
+        if a.enable_fifa_apple_install:enable_fifa_apple_install();return 0
         if a.enable_fifa_install:enable_fifa_install();return 0
         if a.fifa_install_progress:show_fifa_install_progress();return 0
         if a.revoke_fifa_install:revoke_fifa_install();return 0

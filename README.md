@@ -345,3 +345,7 @@ authenticity, or prove offline build success; use trusted caches, Gradle
 dependency verification and an actual offline build. The operator must review
 disk usage and remove obsolete backups only after jobs are idle. No network
 access is added to ordinary jobs.
+
+### FIFA Apple-session provider (v0.11.7)
+
+Local operator only: `local-preflight.py --prepare-fifa-apple-provider` builds the pinned Cider revision with exact source patches disabling automatic certificate revocation, fixing the existing team, and enabling device registration for sign-only export. Rust/CMake/C++ and USB installer tools must be installed locally. Third-party dependencies require local trust; the upstream repository does not provide a lockfile at this revision. The build resolves a lockfile and prints its SHA. `--enable-fifa-apple-install` performs interactive login/2FA in an isolated private home and approves only the existing FIFA app and paired device. No Apple credential is accepted by MCP. The signer exports a signed IPA; the broker checks bundle ID, profile team, target device and expiry before USB upgrade. No uninstall, automatic revocation or automatic retry. `device.ios.install.refresh` uses the most recent successful exact source and requests renewal within 24 hours of expiry (or explicit force); it is an on-demand capability, not a timer. `--fifa-install-progress` reports persisted stage and real installer percentages. Physical Apple authentication, provider build, and on-device upgrade require local validation.
