@@ -184,9 +184,36 @@ def recover_jobs():
     return recovered
 
 
+
+def deployment_auto_status():
+    """Read bounded local-policy status; no path or credential disclosure."""
+    p=STATE/'auto-main-policy.json';status=STATE/'auto-main-status.json'
+    if p.is_symlink() or status.is_symlink():raise ValueError('Unsafe auto-deployment state')
+    if not p.is_file():return {'enabled':False,'status':'disabled'}
+    if p.stat().st_size>65536 or p.stat().st_mode&0o077:raise ValueError('Unsafe auto-deployment policy')
+    policy=json.loads(p.read_text())
+    if policy.get('enabled') is not True:return {'enabled':False,'status':'disabled'}
+    result={'enabled':True,'repository':policy.get('repository'),'ref':policy.get('ref'),'anchor_commit':policy.get('anchor_commit'),'status':'enabled'}
+    if status.is_file() and status.stat().st_size<=65536:
+        data=json.loads(status.read_text())
+        for key in ('checked_at','observed_head','release_id','status','reason'):
+            if key in data:result[key]=data[key]
+        rid=result.get('release_id','')
+        if re.fullmatch(r'[a-f0-9]{64}',rid):
+            try:result['deployment']=get_deployment_status(rid)['request']
+            except ValueError:pass
+    return result
+
+def deployment_activity():
+    """Lock-consistent count of actual background work that must finish before deploy."""
+    with LOCK:
+        return {'active_jobs':sum(j['status'] in ('queued','running') for j in JOBS.values()),
+                'active_agents':len(AGENT_THREADS),'active_workflows':len(WORKFLOW_THREADS),'model_maintenance':MODEL_UPDATING}
+
+
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.1', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'exact locally approved release only', 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_broker': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.2', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_broker': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -1875,7 +1902,7 @@ def workflow_worker(workflow_id):
 def workflow_start(project: str,goal: str,steps: list[dict]):
     if not isinstance(goal,str) or not goal.strip() or len(goal)>2000:raise ValueError('Invalid workflow goal')
     plan=workflow_plan(project,steps)
-    with LOCK:
+    with LOCK,deployment_admission():
         if len(WORKFLOW_THREADS)>=WORKFLOW_LIMIT:raise ValueError('Workflow concurrency limit reached')
         if (STATE/'deployment-drain.json').exists():raise ValueError('Deployment draining')
         if len(list((STATE/'workflows').glob('*.json')))>=256:raise ValueError('Workflow retention limit reached')
@@ -2203,8 +2230,9 @@ def model_update_claim(candidate=None):
         return None
     if candidate is not None and not model_name_valid(candidate):
         raise ValueError('Explicit official local model tag required')
-    with LOCK:
-        if MODEL_UPDATING or AGENT_THREADS or any(j['status'] in ('queued','running') for j in JOBS.values()) or (STATE/'deployment-drain.json').exists():
+    if (STATE/'deployment-drain.json').exists() and candidate is None:return None
+    with LOCK,deployment_admission():
+        if MODEL_UPDATING or AGENT_THREADS or WORKFLOW_THREADS or any(j['status'] in ('queued','running') for j in JOBS.values()) or (STATE/'deployment-drain.json').exists():
             if candidate is not None:raise ValueError('Model maintenance or development work active')
             return None
         r=model_registry()
@@ -3165,7 +3193,7 @@ def agent_start(project: str,goal: str,acceptance: list[list[str]],max_steps: in
     if type(max_steps) is not int or not 1<=max_steps<=60 or type(timeout_seconds) is not int or not 60<=timeout_seconds<=3600:raise ValueError('Invalid agent budget')
     if not isinstance(acceptance,list) or not 1<=len(acceptance)<=10 or len(json.dumps(acceptance).encode())>4000:raise ValueError('Bounded caller acceptance commands required')
     for argv in acceptance:validate_job_request(project,argv,300,1,'.')
-    with LOCK:
+    with LOCK,deployment_admission():
         if MODEL_UPDATING:raise ValueError('Local model maintenance running; retry later')
         cfg=agent_policy(project)
         if cfg.get('provider')=='ollama':
@@ -3608,7 +3636,7 @@ def capability_registry():
         'dependency.run':run_with_dependencies,
         'workflow.start':workflow_start,'workflow.status':workflow_get,'workflow.list':workflow_list,'workflow.cancel':workflow_cancel,
         'task.create':create_task,'task.status':get_task,'task.update':update_task,
-        'web.check':run_web_check,'web.e2e':web_e2e,'web.runtime_check':runtime_check_browser,'deployment.request':request_deployment,'deployment.status':get_deployment_status,
+        'web.check':run_web_check,'web.e2e':web_e2e,'web.runtime_check':runtime_check_browser,'deployment.request':request_deployment,'deployment.status':get_deployment_status,'deployment.auto_status':deployment_auto_status,'deployment.activity':deployment_activity,
         'job.run':run_command,'job.pipeline':run_pipeline,'job.batch':run_batch,'job.status':get_job_status,'job.logs':get_job_logs,
         'job.wait':wait_jobs,'job.cancel':cancel_job,'job.continue':continue_job,
         'file.list':list_files,'file.read':read_file,'file.write':write_file,'file.search':search_code,

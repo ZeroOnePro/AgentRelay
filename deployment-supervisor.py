@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local-only deployment supervisor; deploys exact operator-approved release bytes."""
+"""Local deployment supervisor; exact releases or explicitly enabled trusted-main policy."""
 import argparse
 import asyncio
 import fcntl
@@ -123,6 +123,166 @@ def enqueue_local(state,rid,bootstrap=False):
     return data
 
 
+
+AUTO_REPO='ZeroOnePro/WSL-Dev-Harness'
+AUTO_URL='https://github.com/'+AUTO_REPO+'.git'
+AUTO_REF='refs/heads/main'
+OID=re.compile(r'[a-f0-9]{40}')
+# Changes to the local deployment authority, installers, dependency set and
+# service startup code require a new operator-reviewed policy.
+AUTO_PINNED=('deployment-supervisor.py','deploy.sh','upgrade.sh','configure.py',
+             'requirements.txt','start-server.sh','start-tunnel.sh')
+AUTO_INTERVAL=60
+
+def auto_policy(state):
+    p=state/'auto-main-policy.json'
+    if not p.exists() and not p.is_symlink():return None
+    if p.is_symlink() or p.stat().st_mode&0o077:raise ValueError('Unsafe auto-main policy')
+    v=record(p)
+    if v.get('enabled') is not True:return None
+    if v.get('repository')!=AUTO_REPO or v.get('ref')!=AUTO_REF or not OID.fullmatch(v.get('anchor_commit','')) or not HEX.fullmatch(v.get('anchor_release','')):
+        raise ValueError('Invalid auto-main policy')
+    pins=v.get('pinned_files')
+    if not isinstance(pins,dict) or set(pins)!=set(AUTO_PINNED) or any(not HEX.fullmatch(h) for h in pins.values()):raise ValueError('Invalid auto-main pins')
+    if pins['deployment-supervisor.py']!=sha(bytes_for(Path(__file__).resolve())):raise ValueError('Installed supervisor differs from local policy')
+    return v
+
+def auto_state(state):
+    p=state/'auto-main-status.json'
+    return record(p) if p.exists() or p.is_symlink() else {}
+
+def auto_git(args,cache=None,allow_failure=False,limit=2_000_000):
+    env={'HOME':str(HOME),'PATH':'/usr/bin:/bin','LANG':'C.UTF-8','GIT_CONFIG_NOSYSTEM':'1',
+         'GIT_CONFIG_GLOBAL':'/dev/null','GIT_TERMINAL_PROMPT':'0','GH_PROMPT_DISABLED':'1'}
+    cmd=['/usr/bin/git','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false',
+         '-c','credential.helper=','-c','credential.helper=!/usr/bin/gh auth git-credential',
+         '-c','protocol.allow=never','-c','protocol.https.allow=always',
+         '-c','http.followRedirects=false','-c','fetch.recurseSubmodules=false','-c','gc.auto=0']
+    if cache is not None:cmd+=['--git-dir='+str(cache)]
+    with tempfile.TemporaryFile() as out:
+        r=subprocess.run([*cmd,*args],env=env,stdout=out,stderr=subprocess.DEVNULL,stdin=subprocess.DEVNULL,timeout=120)
+        if r.returncode:
+            if allow_failure and r.returncode==1:return None
+            raise ValueError('Trusted-main Git operation failed (exit '+str(r.returncode)+')')
+        out.seek(0);data=out.read(limit+1)
+        if len(data)>limit:raise ValueError('Git response size limit')
+        return data
+
+def auto_read_release(cache,commit):
+    if not OID.fullmatch(commit):raise ValueError('Invalid Git commit')
+    data={}
+    for name in FILES:
+        meta=auto_git(['ls-tree',commit,'--',name],cache,limit=2048).decode().strip().split('\t')
+        if len(meta)!=2 or meta[1]!=name:raise ValueError('Missing exact release file: '+name)
+        fields=meta[0].split()
+        if len(fields)!=3 or fields[0] not in ('100644','100755') or fields[1]!='blob' or not OID.fullmatch(fields[2]):raise ValueError('Non-regular release file: '+name)
+        size=int(auto_git(['cat-file','-s',fields[2]],cache,limit=32))
+        if not 0<=size<=2_000_000:raise ValueError('Release file too large: '+name)
+        value=auto_git(['cat-file','blob',fields[2]],cache)
+        if len(value)!=size:raise ValueError('Git blob size mismatch')
+        data[name]=value
+    return data
+
+def auto_fetch_main(state,ancestor):
+    if not OID.fullmatch(ancestor):raise ValueError('Invalid trusted ancestor')
+    if not Path('/usr/bin/gh').is_file():raise ValueError('Local GitHub CLI missing')
+    cache=state/'auto-main.git'
+    if cache.is_symlink():raise ValueError('Unsafe auto-main Git cache')
+    if not cache.exists():auto_git(['init','--bare','--template=',str(cache)])
+    if not cache.is_dir() or (cache/'config').is_symlink() or (cache/'objects').is_symlink():raise ValueError('Unsafe auto-main cache')
+    if shutil.disk_usage(state).free<10*1024**3:raise ValueError('Auto-main disk reserve insufficient')
+    auto_git(['fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','--no-auto-gc','--',AUTO_URL,'+'+AUTO_REF+':'+AUTO_REF],cache)
+    head=auto_git(['rev-parse','--verify',AUTO_REF],cache,limit=100).decode().strip()
+    if not OID.fullmatch(head):raise ValueError('Invalid remote main OID')
+    if auto_git(['merge-base','--is-ancestor',ancestor,head],cache,allow_failure=True) is None:raise ValueError('Remote main is not a descendant of trusted head; local review required')
+    return head,auto_read_release(cache,head)
+
+def auto_discover(state,now=time.time,fetch=None):
+    """Policy-authorized local discovery; never accept remote tool supplied paths/code."""
+    policy=auto_policy(state)
+    if policy is None:return None
+    status=auto_state(state)
+    if now()-status.get('checked_at',0)<AUTO_INTERVAL:return None
+    previous=status.get('observed_head',policy['anchor_commit'])
+    status.update(checked_at=now(),repository=AUTO_REPO,ref=AUTO_REF)
+    try:
+        head,data=(fetch or auto_fetch_main)(state,previous)
+        if not OID.fullmatch(head):raise ValueError('Invalid remote main commit')
+        manifest=manifest_for(data);rid=manifest['id']
+        status.update(observed_head=head,release_id=rid)
+        if any(manifest['files'][name]!=expected for name,expected in policy['pinned_files'].items()):
+            status.update(status='blocked',reason='Pinned supervisor/installer/startup/dependency file changed; local policy review required')
+        else:
+            existing=state/'deploy-queue'/(rid+'.json')
+            if existing.exists() or existing.is_symlink():
+                request=record(existing)
+                status.update(status=request.get('status','unknown'),reason='Exact release already processed or queued')
+            else:
+                # Only the policy-selected commit's exact blob bytes can enter
+                # the existing immutable release queue.
+                with tempfile.TemporaryDirectory(prefix='trusted-main-',dir=state) as tmp:
+                    stage=Path(tmp)
+                    for name,content in data.items():(stage/name).write_bytes(content)
+                    approve_release(state,stage,rid)
+                request=enqueue_local(state,rid)
+                status.update(status=request['status'],reason='Exact trusted-main release queued')
+    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError,KeyError,TypeError) as exc:
+        status.update(status='blocked',reason=str(exc)[:300])
+    atomic_json(state/'auto-main-status.json',status)
+    return status
+
+def enable_auto_main(expected_commit,expected_release):
+    """One explicit local bootstrap; verify local and GitHub bytes before trusting main."""
+    if not OID.fullmatch(expected_commit) or not HEX.fullmatch(expected_release):raise ValueError('Exact reviewed commit and release SHA256 required')
+    if manifest_for(release_bytes(SOURCE))['id']!=expected_release:raise ValueError('Local release differs from reviewed manifest')
+    if not services_ready():raise ValueError('Harness services must be active')
+    STATE.mkdir(mode=0o700,parents=True,exist_ok=True)
+    # This is a local operator action, not callable from MCP.
+    timer='wsl-dev-harness-deployment.timer';service='wsl-dev-harness-deployment.service'
+    subprocess.run(['/usr/bin/systemctl','--user','stop',timer],check=True,timeout=30)
+    try:
+        if subprocess.run(['/usr/bin/systemctl','--user','is-active','--quiet',service],timeout=15).returncode==0:raise ValueError('Deployment supervisor busy; retry when idle')
+        lock=STATE/'supervisor.lock'
+        if lock.is_symlink():raise ValueError('Unsafe supervisor lock')
+        with lock.open('a') as guard:
+            fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            if (STATE/'deployment-drain.json').exists():raise ValueError('Deployment is already draining')
+            head,data=auto_fetch_main(STATE,expected_commit)
+            manifest=manifest_for(data)
+            if head!=expected_commit or manifest['id']!=expected_release:raise ValueError('GitHub main differs from exact reviewed release')
+            SUPERVISOR.mkdir(mode=0o700,parents=True,exist_ok=True)
+            if SUPERVISOR.is_symlink():raise ValueError('Unsafe supervisor directory')
+            dest=SUPERVISOR/'supervisor.py'
+            previous=bytes_for(dest)
+            backup=SUPERVISOR/('supervisor.previous-'+sha(previous)+'.py')
+            if not backup.exists():
+                with backup.open('xb') as out:out.write(previous)
+                backup.chmod(0o400)
+            elif bytes_for(backup)!=previous:raise ValueError('Supervisor backup mismatch')
+            fd,tmp=tempfile.mkstemp(prefix='.supervisor-',dir=SUPERVISOR)
+            try:
+                with os.fdopen(fd,'wb') as out:
+                    out.write(data['deployment-supervisor.py']);out.flush();os.fsync(out.fileno())
+                os.chmod(tmp,0o500);os.replace(tmp,dest)
+            finally:
+                if os.path.exists(tmp):os.unlink(tmp)
+            policy={'enabled':True,'repository':AUTO_REPO,'ref':AUTO_REF,'anchor_commit':head,'anchor_release':expected_release,
+                    'pinned_files':{name:manifest['files'][name] for name in AUTO_PINNED}}
+            # Local and remote release bytes are identical. Future normal code
+            # releases are authorized by this explicit local trust policy.
+            atomic_json(STATE/'auto-main-status.json',{'observed_head':head,'checked_at':0,'status':'enabled'})
+            atomic_json(STATE/'auto-main-policy.json',policy)
+            print('Trusted-main automatic deployment enabled for '+AUTO_REPO+' main.',flush=True)
+    finally:
+        subprocess.run(['/usr/bin/systemctl','--user','enable','--now',timer],check=True,timeout=30)
+
+def disable_auto_main(state):
+    p=state/'auto-main-policy.json'
+    if p.exists():
+        v=record(p);v['enabled']=False;atomic_json(p,v)
+    print('Trusted-main auto-discovery disabled. Already approved queue entries are unchanged.')
+
+
 async def local_info():
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
@@ -140,7 +300,21 @@ async def local_info():
                 catalog=sorted((t.model_dump(mode='json',by_alias=True,exclude_none=True) for t in (await session.list_tools()).tools),key=lambda t:t['name'])
                 live['tool_catalog_sha256']=sha(json.dumps(catalog,sort_keys=True,separators=(',',':')).encode())
                 live['tool_count']=len(catalog)
-                return live,await call('list_jobs',{'limit':1})
+                jobs=await call('list_jobs',{'limit':1})
+                # Legacy 0.11.1 supports these capabilities; the newer server
+                # also exposes a single lock-consistent activity snapshot.
+                if live.get('deployment_activity'):
+                    jobs.update(await call('invoke_capability',{'name':'deployment.activity','arguments':{}}))
+                else:
+                    runtime=await call('invoke_capability',{'name':'model.runtime','arguments':{}})
+                    jobs['active_agents']=runtime.get('active_agents',0)
+                    jobs['model_maintenance']=runtime.get('maintenance',False)
+                    workflows=0
+                    for p in (STATE/'workflows').glob('*.json'):
+                        try:workflows+=record(p).get('status')=='running'
+                        except (OSError,ValueError):raise ValueError('Cannot verify workflow inactivity')
+                    jobs['active_workflows']=workflows
+                return live,jobs
 
 
 def services_ready():
@@ -198,8 +372,21 @@ def process(state=STATE,info=None,ready=services_ready,runner=run_deploy,now=tim
                 atomic_json(path,item)
                 return item
             if item.get('status') in ('queued','waiting_for_idle'):pending.append((path,item))
-        if not pending:return None
+        if not pending:
+            if drain.exists() or drain.is_symlink():return None
+            discovered=auto_discover(state,now)
+            if discovered is None or discovered.get('status')!='queued':return discovered
+            path=queue/(discovered['release_id']+'.json')
+            pending=[(path,record(path))]
         path,item=min(pending,key=lambda x:x[1].get('created_at',0))
+        # Never interrupt active agents/workflows for a routine auto-deploy.
+        # Wait without the drain marker so their dependent jobs can finish.
+        if not drain.exists() and auto_policy(state) is not None:
+            _,activity=info()
+            if activity.get('active_agents',0) or activity.get('active_workflows',0) or activity.get('model_maintenance',False):
+                item.update(status='waiting_for_idle',reason='Agent/workflow/model activity still running')
+                atomic_json(path,item)
+                return item
         rid=item['id']
         # Interlock with the server's job admission, across processes.
         gate=state/'deployment-admission.lock'
@@ -223,6 +410,9 @@ def process(state=STATE,info=None,ready=services_ready,runner=run_deploy,now=tim
                 live,jobs=info()
                 if not live.get('deployment_drain') and item.get('local_bootstrap') is not True:
                     item.update(status='failed',reason='Running server lacks drain support; local bootstrap required',finished_at=now());terminal=True
+                elif jobs.get('active_agents',0) or jobs.get('active_workflows',0) or jobs.get('model_maintenance',False):
+                    item.update(status='waiting_for_idle',reason='Agent/workflow/model activity still running')
+                    terminal=True # remove drain so dependent jobs can finish
                 elif jobs.get('active_jobs')!=0:
                     item.update(status='waiting_for_idle')
                 else:
@@ -315,6 +505,9 @@ def main():
     g.add_argument('--approve-and-enqueue',metavar='REVIEWED_SHA256')
     g.add_argument('--approve-only',metavar='REVIEWED_SHA256',help='Approve exact reviewed release without queueing it')
     g.add_argument('--process',action='store_true')
+    g.add_argument('--enable-auto-main',nargs=2,metavar=('REVIEWED_COMMIT','REVIEWED_RELEASE'),help='One-time local grant for exact trusted GitHub main and pinned deploy authority')
+    g.add_argument('--disable-auto-main',action='store_true')
+    g.add_argument('--auto-main-status',action='store_true')
     g.add_argument('--status',metavar='RELEASE_SHA256')
     p.add_argument('--bootstrap-idle-confirmed',action='store_true',help='Local first deployment only: do not submit work while upgrading legacy server')
     a=p.parse_args()
@@ -322,6 +515,9 @@ def main():
     try:
         if a.plan:print(json.dumps(manifest_for(release_bytes(SOURCE)),indent=2));return 0
         if a.install:install();return 0
+        if a.enable_auto_main:enable_auto_main(*a.enable_auto_main);return 0
+        if a.disable_auto_main:disable_auto_main(STATE);return 0
+        if a.auto_main_status:print(json.dumps({'enabled':auto_policy(STATE) is not None,'status':auto_state(STATE)},indent=2));return 0
         if a.approve_only:
             print(json.dumps(approve_release(STATE,SOURCE,a.approve_only),indent=2));return 0
         if a.approve_and_enqueue:

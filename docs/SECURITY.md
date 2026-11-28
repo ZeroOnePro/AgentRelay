@@ -49,3 +49,7 @@ Host scopes are granted only by local CLI; no entire home or drive root. File li
 ## v0.11.1 job input boundary
 
 Supervisor-only job.run_with_host_inputs accepts only explicitly registered project-scoped roots, safe relative filenames, unique safe labels and exact SHA256. Copies are private to the job, checked during transfer, then mounted read-only; the sandbox cannot access Windows directories or select new files. Existing excluded directories remain excluded. Input copies are removed at normal job finalization, and size, cancellation and disk reserve checks apply. No automatic cross-job input reuse.
+
+## Trusted-main deployment policy (v0.11.2)
+
+Disabled by default. Local operator opt-in binds a reviewed main commit and release, with pinned supervisor, deployment scripts, configuration installer, dependencies and startup files. Fixed GitHub HTTPS origin, descendant-only commit checks, regular bounded Git blobs and exact release SHA256; no tool can install or modify the local policy. Future runtime code and test code from trusted main execute with the local Harness service account: the policy trusts all main writers, and tests are not a security boundary. Protect main accordingly. Failed/interrupted deployments are not replayed. Disable discovery locally; queued approvals remain. The offline build sandbox and Windows/Git Broker grants are unchanged.

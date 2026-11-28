@@ -175,4 +175,98 @@ class SupervisorTest(unittest.TestCase):
             self.assertEqual(run.call_count,1)
             self.assertIn('PREFLIGHT_FAILED:',(self.root/'failed.log').read_text())
 
+
+    def enable_fixture_policy(self):
+        # The policy pins the actual executing supervisor, not a mutable fixture.
+        (self.source/'deployment-supervisor.py').write_bytes(Path(ops['auto_policy'].__globals__['__file__']).read_bytes())
+        data=ops['release_bytes'](self.source)
+        manifest=ops['manifest_for'](data)
+        policy={'enabled':True,'repository':ops['AUTO_REPO'],'ref':ops['AUTO_REF'],
+                'anchor_commit':'a'*40,'anchor_release':manifest['id'],
+                'pinned_files':{name:manifest['files'][name] for name in ops['AUTO_PINNED']}}
+        ops['atomic_json'](self.state/'auto-main-policy.json',policy)
+        return data,policy
+
+    def test_auto_main_opt_in_exact_bytes_dedup_and_pin_changes(self):
+        self.assertIsNone(ops['auto_discover'](self.state,now=lambda:1000))
+        data,policy=self.enable_fixture_policy()
+        seen=[]
+        def fetch(state,ancestor):
+            seen.append(ancestor);return 'b'*40,data
+        result=ops['auto_discover'](self.state,now=lambda:1000,fetch=fetch)
+        rid=ops['manifest_for'](data)['id']
+        self.assertEqual(result['status'],'queued')
+        self.assertEqual(result['release_id'],rid)
+        self.assertEqual(seen,['a'*40])
+        self.assertEqual(ops['verify_release'](self.state,rid)[1],ops['manifest_for'](data))
+        self.assertIsNone(ops['auto_discover'](self.state,now=lambda:1030,fetch=fetch))
+        self.assertEqual(len(seen),1)
+        again=ops['auto_discover'](self.state,now=lambda:1061,fetch=fetch)
+        self.assertEqual(again['release_id'],rid)
+        self.assertEqual(seen[-1],'b'*40)
+        self.assertEqual(len(list((self.state/'deploy-queue').glob('*.json'))),1)
+        changed={**data,'deploy.sh':b'changed installer'}
+        blocked=ops['auto_discover'](self.state,now=lambda:1122,fetch=lambda *_:('c'*40,changed))
+        self.assertEqual(blocked['status'],'blocked')
+        self.assertIn('Pinned',blocked['reason'])
+        self.assertEqual(len(list((self.state/'deploy-queue').glob('*.json'))),1)
+
+    def test_auto_main_failed_release_not_replayed_and_next_descendant_allowed(self):
+        data,policy=self.enable_fixture_policy()
+        first=ops['auto_discover'](self.state,now=lambda:1000,fetch=lambda *_:('b'*40,data))
+        rid=first['release_id'];path=self.state/'deploy-queue'/(rid+'.json')
+        r=ops['record'](path);r['status']='failed';ops['atomic_json'](path,r)
+        failed=ops['auto_discover'](self.state,now=lambda:1061,fetch=lambda *_:('b'*40,data))
+        self.assertEqual(failed['status'],'failed')
+        self.assertEqual(ops['record'](path)['status'],'failed')
+        new={**data,'server.py':b'new runtime code'}
+        def fetch(_,ancestor):
+            self.assertEqual(ancestor,'b'*40)
+            return 'c'*40,new
+        second=ops['auto_discover'](self.state,now=lambda:1122,fetch=fetch)
+        self.assertEqual(second['status'],'queued')
+        self.assertNotEqual(second['release_id'],rid)
+        self.assertEqual(len(list((self.state/'deploy-queue').glob('*.json'))),2)
+
+    def test_auto_main_preserves_active_agent_workflow_and_model(self):
+        data,_=self.enable_fixture_policy()
+        result=ops['auto_discover'](self.state,now=lambda:1000,fetch=lambda *_:('b'*40,data))
+        rid=result['release_id'];q=ops['record'](self.state/'deploy-queue'/(rid+'.json'))
+        for key in ('active_agents','active_workflows','model_maintenance'):
+            activity={'active_jobs':0,'active_agents':0,'active_workflows':0,'model_maintenance':False,key:1}
+            out=ops['process'](self.state,info=lambda:({'deployment_drain':True},activity),ready=lambda:True,runner=lambda *_:self.fail('active work interrupted'),now=lambda:q['created_at']+1)
+            self.assertEqual(out['status'],'waiting_for_idle')
+            self.assertFalse((self.state/'deployment-drain.json').exists())
+        def deploy(path,log):
+            self.assertTrue((self.state/'deployment-drain.json').exists())
+            log.write_text('Deployment complete')
+            return 0
+        out=ops['process'](self.state,info=lambda:({'deployment_drain':True},{'active_jobs':0,'active_agents':0,'active_workflows':0,'model_maintenance':False}),ready=lambda:True,runner=deploy,now=lambda:q['created_at']+2)
+        self.assertEqual(out['status'],'succeeded')
+
+    def test_auto_main_real_git_regular_blob_contract(self):
+        import subprocess
+        env={'PATH':'/usr/bin:/bin','HOME':str(self.root),'LANG':'C.UTF-8',
+             'GIT_AUTHOR_NAME':'Fixture','GIT_AUTHOR_EMAIL':'fixture@localhost',
+             'GIT_COMMITTER_NAME':'Fixture','GIT_COMMITTER_EMAIL':'fixture@localhost',
+             'GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':'/dev/null'}
+        def git(*args):
+            return subprocess.check_output(['/usr/bin/git','-C',str(self.source),*args],env=env,stderr=subprocess.DEVNULL).decode().strip()
+        git('init','-q');git('add','--',*ops['FILES']);git('commit','-qm','fixture')
+        head=git('rev-parse','HEAD')
+        self.assertEqual(ops['auto_read_release'](self.source/'.git',head),ops['release_bytes'](self.source))
+        (self.source/'server.py').unlink();(self.source/'server.py').symlink_to('probe.py')
+        git('add','--','server.py');git('commit','-qm','symlink')
+        with self.assertRaisesRegex(ValueError,'Non-regular'):ops['auto_read_release'](self.source/'.git',git('rev-parse','HEAD'))
+
+    def test_auto_main_rejects_changed_supervisor_and_disabled_policy(self):
+        data,policy=self.enable_fixture_policy()
+        policy['pinned_files']['deployment-supervisor.py']='f'*64
+        ops['atomic_json'](self.state/'auto-main-policy.json',policy)
+        with self.assertRaisesRegex(ValueError,'Installed supervisor differs'):ops['auto_policy'](self.state)
+        ops['disable_auto_main'](self.state)
+        self.assertIsNone(ops['auto_policy'](self.state))
+        self.assertFalse(server.deployment_auto_status()['enabled'])
+
+
 if __name__=='__main__':unittest.main()
