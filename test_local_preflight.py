@@ -11,6 +11,22 @@ ops=runpy.run_path(str(Path(__file__).with_name('local-preflight.py')))
 
 
 class PreflightTest(unittest.TestCase):
+    def test_fifa_confirmation_exact_and_bracketed_paste(self):
+        check=ops['fifa_confirmation_matches']
+        for v in ('INSTALL',' INSTALL \n','\x1b[200~INSTALL\x1b[201~\n'):
+            self.assertTrue(check(v,'INSTALL'))
+        for v in ('','install','INSTALLX','\x1b[200~NO\x1b[201~','INSTALL\x1b[201~','ENABLE'):
+            self.assertFalse(check(v,'INSTALL'))
+
+    def test_fifa_provider_cache_private(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(ops['fifa_provider_target_cache'].__globals__,{'STATE':Path(tmp)}):
+                path=ops['fifa_provider_target_cache']()
+                self.assertEqual(path.stat().st_mode&0o777,0o700)
+                self.assertEqual(path,ops['fifa_provider_target_cache']())
+                path.chmod(0o755)
+                with self.assertRaises(ValueError):ops['fifa_provider_target_cache']()
+
     def test_npm_direct_bundle_requires_pinned_registry_owner(self):
         import copy
         root='node_modules/@tailwindcss/oxide-wasm32-wasi'
