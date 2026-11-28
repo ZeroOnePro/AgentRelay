@@ -32,3 +32,7 @@ After all jobs finish, stop the old manually started server (verify its PID firs
 ## Upgrade without replacing local configuration
 
 Run `bash deploy.sh` from a trusted updated source checkout. It verifies the local service is reachable and has no queued/running jobs (when the installed version supports `list_jobs`), tests the staged source, stops only the recorded server or its systemd unit, upgrades, restarts, and probes. For v0.2.1, inspect all active jobs before invoking it with `--legacy-idle-confirmed`. No tunnel restart or config rewrite is needed for manual service mode. Do not run during another development session. Review any rollback message before retrying.
+
+## v0.4.0 upgrade and local Git
+
+Run `bash prepare-java-auto.sh BudgeBook` from the repository to locate a preinstalled JDK and the cached Gradle matching the wrapper version. It does not download anything or run a project build. If either runtime is absent, provision it locally first. Then run `bash deploy.sh` once no other sessions are using the server; local configuration is preserved. Refresh ChatGPT's tools. Local Git branch creation uses `git_commit_branch` and leaves the current checkout/index unchanged. Review with `git show harness/NAME`; to push the exact reviewed commit, run `bash publish-branch.sh PROJECT harness/NAME EXPECTED_COMMIT` locally and approve the displayed destination. No force push.

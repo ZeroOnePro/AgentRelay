@@ -168,4 +168,67 @@ class HarnessTest(unittest.TestCase):
         self.assertIn('first',result.stdout)
         self.assertNotIn('unreachable',result.stdout)
 
+
+    def test_persistent_job_recovery(self):
+        import uuid
+        a=uuid.uuid4().hex;b=uuid.uuid4().hex
+        with patch.object(s,'JOBS',{}):
+            s.persist_job({'id':a,'project':'demo','status':'succeeded','created_at':1,'exit_code':0,'argv':['secret']})
+            s.persist_job({'id':b,'project':'demo','status':'running','created_at':2})
+            self.assertEqual(s.recover_jobs(),2)
+            self.assertEqual(s.get_job_status(a)['status'],'succeeded')
+            self.assertNotIn('argv',s.get_job_status(a))
+            self.assertEqual(s.get_job_status(b)['status'],'interrupted')
+            self.assertEqual(s.list_jobs()['active_jobs'],0)
+    def test_apply_job_changes(self):
+        import uuid
+        jid=uuid.uuid4().hex
+        work=self.state/'jobs'/jid/'work';work.mkdir(parents=True)
+        (work/'a.py').write_text('generated')
+        old=s.write_file('demo','a.py','original','NEW')
+        with patch.object(s,'JOBS',{jid:{'id':jid,'project':'demo','status':'succeeded','exit_code':0}}):
+            info=s.read_job_file(jid,'a.py')
+            self.assertEqual(info['text'],'generated')
+            with self.assertRaises(ValueError):s.apply_job_changes(jid,[{'path':'a.py','job_sha256':'bad','expected_sha256':old['sha256']}])
+            with self.assertRaises(ValueError):s.apply_job_changes(jid,[{'path':'a.py','job_sha256':info['sha256'],'expected_sha256':'bad'}])
+            self.assertEqual(s.read_file('demo','a.py')['text'],'original')
+            s.apply_job_changes(jid,[{'path':'a.py','job_sha256':info['sha256'],'expected_sha256':old['sha256']}])
+            self.assertEqual(s.read_file('demo','a.py')['text'],'generated')
+            with self.assertRaises(ValueError):s.read_job_file(jid,'../output.log')
+    def test_make_directory(self):
+        self.assertTrue(s.make_directory('demo','src')['created'])
+        self.assertTrue((self.p/'src').is_dir())
+        with self.assertRaises(ValueError):s.make_directory('demo','src')
+        with self.assertRaises(ValueError):s.make_directory('demo','../escape')
+    def test_git_branch_commit_preserves_index(self):
+        import subprocess
+        def git(*args):
+            return subprocess.check_output(['/usr/bin/git','-C',str(self.p),*args],stderr=subprocess.STDOUT,text=True).strip()
+        git('init','-b','main')
+        git('config','user.name','Test')
+        git('config','user.email','test@example.invalid')
+        (self.p/'base.txt').write_text('base')
+        (self.p/'staged.txt').write_text('base')
+        (self.p/'remove.txt').write_text('old')
+        git('add','.')
+        git('commit','-m','initial')
+        head=git('rev-parse','HEAD')
+        (self.p/'staged.txt').write_text('user staged change')
+        git('add','staged.txt')
+        index_before=(self.p/'.git/index').read_bytes()
+        info=s.write_file('demo','base.txt','changed',s.digest(b'base'))
+        (self.p/'remove.txt').unlink()
+        files=[{'path':'base.txt','expected_sha256':info['sha256']},{'path':'remove.txt','action':'delete','expected_sha256':s.digest(b'old')}]
+        with self.assertRaises(ValueError):s.git_commit_branch('demo','harness/test','0'*40,'bad',files)
+        result=s.git_commit_branch('demo','harness/test',head,'isolated commit',files)
+        self.assertEqual(git('rev-parse','HEAD'),head)
+        self.assertEqual(git('show','harness/test:base.txt'),'changed')
+        self.assertEqual(git('show','harness/test:staged.txt'),'base')
+        self.assertNotIn('remove.txt',git('ls-tree','--name-only','harness/test'))
+        self.assertEqual((self.p/'.git/index').read_bytes(),index_before)
+        self.assertFalse(result['pushed'])
+        with self.assertRaises(ValueError):s.git_commit_branch('demo','harness/test',head,'duplicate',files)
+        self.assertEqual(git('rev-parse','harness/test'),result['commit'])
+        with self.assertRaises(ValueError):s.git_commit_branch('demo','main',head,'unsafe',files)
+
 if __name__=='__main__':unittest.main()

@@ -3,6 +3,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -33,7 +34,7 @@ LOCK = threading.RLock()
 CANCEL = {}
 ACTIVE_WEIGHT = 0
 SCHEDULE = threading.Condition(LOCK)
-TERMINAL = {'succeeded', 'failed', 'cancelled', 'timeout', 'log_limit'}
+TERMINAL = {'succeeded', 'failed', 'cancelled', 'timeout', 'log_limit', 'interrupted'}
 
 def worker_capacity():
     cpu = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
@@ -94,9 +95,48 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def valid_job_id(jid):
+    return isinstance(jid,str) and re.fullmatch(r'[a-f0-9]{32}',jid) is not None
+
+
+def persist_job(job):
+    # Persist metadata only, never command arguments or credentials.
+    if not valid_job_id(job['id']): raise ValueError('Invalid job ID')
+    directory=STATE/'job-index'
+    directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+    data={k:job[k] for k in ('id','project','status','created_at','started_at','finished_at','exit_code','weight','parent_job') if k in job}
+    if 'error' in job: data['error']=str(job['error'])[:1000]
+    fd,tmp=tempfile.mkstemp(dir=directory,prefix='.job-')
+    try:
+        with os.fdopen(fd,'w',encoding='utf-8') as out:
+            json.dump(data,out,ensure_ascii=False);out.flush();os.fsync(out.fileno())
+        os.replace(tmp,directory/(job['id']+'.json'))
+    finally:
+        if os.path.exists(tmp): os.unlink(tmp)
+
+
+def recover_jobs():
+    directory=STATE/'job-index'
+    if not directory.is_dir(): return 0
+    recovered=0
+    with LOCK:
+        for path in sorted(directory.glob('*.json')):
+            if path.is_symlink() or not valid_job_id(path.stem) or path.stat().st_size>16384: continue
+            try: job=json.loads(path.read_text())
+            except (OSError,ValueError): continue
+            if not isinstance(job,dict) or job.get('id')!=path.stem or job.get('project') not in PROJECTS: continue
+            if job.get('status') in ('queued','running'):
+                job.update(status='interrupted',finished_at=time.time(),error='Server restarted; command was not automatically replayed')
+                persist_job(job)
+            if job.get('status') not in TERMINAL: continue
+            JOBS[job['id']]=job
+            recovered+=1
+    return recovered
+
+
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.3.0', 'projects': list(PROJECTS), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in PROJECTS if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell'}
+    return {'name': 'wsl-dev-harness', 'version': '0.4.0', 'projects': list(PROJECTS), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in PROJECTS if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True}
 
 
 def list_projects():
@@ -240,6 +280,7 @@ def job_worker(job, base, argv, timeout, previous=None):
             ACTIVE_WEIGHT += weight
             acquired = True
             job.update(status='running', started_at=time.time())
+            persist_job(job)
         folder.mkdir(mode=0o700, parents=True)
         work = folder / 'work'
         snapshot(base if previous is None else STATE / 'jobs' / previous / 'work', work, PROJECT_CONFIG.get(job['project'], {}).get('snapshot_exclude', []) if previous is None else [], CANCEL[jid])
@@ -281,6 +322,7 @@ def job_worker(job, base, argv, timeout, previous=None):
             job['finished_at'] = time.time()
             if acquired: ACTIVE_WEIGHT -= weight
             SCHEDULE.notify_all()
+            persist_job(job)
         audit('job_finished', id=jid, status=job['status'])
 
 
@@ -299,6 +341,7 @@ def _enqueue(project, argv, timeout_seconds, weight=1, previous=None):
         if sum(j['status'] in ('queued','running') for j in JOBS.values()) >= WORKERS * 4: raise ValueError('Queue full')
         jid = uuid.uuid4().hex
         job = {'id': jid, 'project':project, 'status':'queued', 'created_at':time.time(), 'weight':weight, 'parent_job':previous}
+        persist_job(job)
         JOBS[jid]=job
         CANCEL[jid]=threading.Event()
         audit('job_queued', id=jid, project=project, executable=Path(argv[0]).name)
@@ -309,7 +352,7 @@ def _enqueue(project, argv, timeout_seconds, weight=1, previous=None):
 def get_job_status(job_id: str):
     """Return queued/running/terminal job status."""
     with LOCK:
-        if job_id not in JOBS: raise ValueError('Unknown job in this server session')
+        if job_id not in JOBS: raise ValueError('Unknown job')
         return dict(JOBS[job_id])
 
 
@@ -521,16 +564,136 @@ def continue_job(job_id: str, argv: list[str], timeout_seconds: int = 300, weigh
 
 
 def list_jobs(project: str = '', limit: int = 50):
-    """List recent jobs and scheduler occupancy in this server session."""
+    """List recent jobs and scheduler occupancy, including recovered metadata."""
     if project: project_root(project)
     with LOCK:
-        jobs=[dict(j) for j in reversed(list(JOBS.values())) if not project or j['project']==project]
+        jobs=sorted((dict(j) for j in JOBS.values() if not project or j['project']==project), key=lambda j:j.get('created_at',0), reverse=True)
         return {'jobs':jobs[:min(max(limit,1),200)],'worker_slots':WORKERS,'active_weight':ACTIVE_WEIGHT,'active_jobs':sum(j['status'] in ('queued','running') for j in JOBS.values())}
 
 
+
+def read_job_file(job_id: str, path: str):
+    """Read a bounded text file from a completed isolated job, including its SHA256."""
+    job=get_job_status(job_id)
+    if job['status'] not in ('succeeded','failed') or 'exit_code' not in job:
+        raise ValueError('Job did not complete execution')
+    base=STATE/'jobs'/job_id/'work'
+    if not base.is_dir() or base.is_symlink(): raise ValueError('Job workspace missing')
+    rel=Path(path)
+    if rel.is_absolute() or not rel.parts or '..' in rel.parts or any(not allowed(x) for x in rel.parts): raise ValueError('Invalid job path')
+    p=base
+    for component in rel.parts:
+        p=p/component
+        if p.is_symlink(): raise ValueError('Symlinks not permitted')
+    if not p.resolve().is_relative_to(base.resolve()): raise ValueError('Outside job workspace')
+    info=p.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_size>MAX_FILE: raise ValueError('Invalid job file')
+    data=p.read_bytes()
+    if len(data)>MAX_FILE or b'\0' in data: raise ValueError('Invalid job text')
+    return {'path':path,'sha256':digest(data),'text':data.decode('utf-8')}
+
+
+def apply_job_changes(job_id: str, files: list[dict[str,str]]):
+    """Explicitly copy selected successful sandbox text outputs to source using both source and job SHA256."""
+    job=get_job_status(job_id)
+    if job['status']!='succeeded': raise ValueError('Only successful jobs may apply outputs')
+    if not files or len(files)>50: raise ValueError('Select 1–50 files explicitly')
+    changes=[]
+    with LOCK:
+        for item in files:
+            info=read_job_file(job_id,item['path'])
+            if info['sha256']!=item['job_sha256']: raise ValueError('Job output SHA256 conflict')
+            changes.append({'path':item['path'],'text':info['text'],'expected_sha256':item['expected_sha256']})
+        return apply_changes(job['project'],changes)
+
+
+def make_directory(project: str, path: str):
+    """Create one new project directory; no recursive creation or overwrite."""
+    with LOCK:
+        p=path_for(project,path,missing=True)
+        if p.exists() or not p.parent.is_dir(): raise ValueError('Directory already exists or parent missing')
+        p.mkdir(mode=0o700)
+        audit('mkdir',project=project,path=path)
+    return {'path':path,'created':True}
+
+
+
+def git_commit_branch(project: str, branch: str, expected_head: str, message: str, files: list[dict[str,str]]):
+    """Create a commit from explicitly hashed text files on a new harness/* branch. No checkout, staging or push."""
+    if not re.fullmatch(r'harness/[A-Za-z0-9][A-Za-z0-9_-]{0,79}',branch):
+        raise ValueError('Use a fresh harness/<name> branch')
+    if not re.fullmatch(r'[a-f0-9]{40}|[a-f0-9]{64}',expected_head):
+        raise ValueError('Invalid expected HEAD')
+    if not message.strip() or len(message)>2000 or '\0' in message:
+        raise ValueError('Invalid commit message')
+    if not files or len(files)>50: raise ValueError('Select 1–50 files explicitly')
+    base=project_root(project)
+    gitdir=base/'.git'
+    if gitdir.is_symlink() or not gitdir.is_dir() or (gitdir/'objects').is_symlink():
+        raise ValueError('Only normal non-symlink Git repositories supported')
+    prefix=['/usr/bin/git','--no-optional-locks','--no-replace-objects','-c','core.fsmonitor=false','-c','core.hooksPath=/dev/null','-c','commit.gpgsign=false','-c','core.splitIndex=false','-c','core.sparseCheckout=false','--git-dir='+str(gitdir),'--work-tree='+str(base)]
+    ref='refs/heads/'+branch
+    with LOCK,tempfile.TemporaryDirectory(prefix='harness-index-') as temporary:
+        identity=CONFIG.get('git_identity',{})
+        author_name=identity.get('name','WSL Dev Harness')
+        author_email=identity.get('email','harness@localhost')
+        if not all(isinstance(v,str) and v and not any(c in v for c in '\r\n\0<>') for v in (author_name,author_email)):
+            raise ValueError('Invalid configured Git identity')
+        env=dict(ENV,GIT_INDEX_FILE=str(Path(temporary)/'index'),GIT_AUTHOR_NAME=author_name,GIT_AUTHOR_EMAIL=author_email,GIT_COMMITTER_NAME=author_name,GIT_COMMITTER_EMAIL=author_email)
+        def git(args,data=None):
+            result=subprocess.run([*prefix,*args],input=data,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env,timeout=30)
+            if result.returncode:
+                raise ValueError('Git operation failed: '+result.stderr.decode('utf-8','replace')[:1000])
+            return result.stdout
+        head=git(['rev-parse','--verify','HEAD']).decode().strip()
+        if head!=expected_head: raise ValueError('HEAD changed; inspect again')
+        prepared=[]; seen=set(); total=0
+        for item in files:
+            relative=item['path']; expected=item['expected_sha256']; action=item.get('action','write')
+            if not relative or any(ord(c)<32 for c in relative) or relative.startswith('-') or action not in ('write','delete'):
+                raise ValueError('Invalid commit path/action')
+            path=path_for(project,relative,missing=True)
+            canonical=str(path.relative_to(base))
+            if canonical in seen: raise ValueError('Duplicate commit path')
+            seen.add(canonical)
+            if action=='delete':
+                if path.exists() or path.is_symlink(): raise ValueError('Delete commit requires absent source')
+                spec=expected_head+':'+canonical
+                size=int(git(['cat-file','-s',spec]))
+                if size>MAX_FILE: raise ValueError('Deleted blob too large')
+                data=git(['cat-file','blob',spec])
+                if digest(data)!=expected: raise ValueError('Deleted base blob SHA256 mismatch')
+                if b'\0' in data: raise ValueError('Binary deletion not supported')
+                data.decode('utf-8')
+                prepared.append((canonical,None,None))
+            else:
+                info=read_file(project,canonical)
+                if info['sha256']!=expected: raise ValueError('Source SHA256 mismatch: '+canonical)
+                data=info['text'].encode()
+                mode='100755' if path.stat().st_mode & stat.S_IXUSR else '100644'
+                prepared.append((canonical,data,mode))
+                total+=len(data)
+                if total>8*MAX_FILE: raise ValueError('Commit size limit')
+        git(['read-tree',expected_head])
+        for canonical,data,mode in prepared:
+            if data is None: git(['update-index','--force-remove','--',canonical])
+            else:
+                blob=git(['hash-object','-w','--no-filters','--stdin'],data).decode().strip()
+                git(['update-index','--add','--cacheinfo',mode,blob,canonical])
+        tree=git(['write-tree']).decode().strip()
+        if tree==git(['rev-parse',expected_head+'^{tree}']).decode().strip(): raise ValueError('No changes relative to HEAD')
+        if git(['rev-parse','--verify','HEAD']).decode().strip()!=expected_head: raise ValueError('HEAD changed during preparation')
+        commit=git(['commit-tree',tree,'-p',expected_head,'--no-gpg-sign'],message.encode()).decode().strip()
+        # CAS against all-zero old OID: never overwrite an existing ref or touch the checked-out branch.
+        git(['update-ref',ref,commit,'0'*len(expected_head)])
+        audit('git_commit_branch',project=project,branch=branch,commit=commit,count=len(prepared))
+        return {'branch':branch,'commit':commit,'parent':expected_head,'paths':[x[0] for x in prepared],'pushed':False}
+
+
 if __name__ == '__main__':
+    recover_jobs()
     from mcp.server.fastmcp import FastMCP
     mcp = FastMCP('WSL Dev Harness', host='127.0.0.1', port=8769, stateless_http=True, json_response=True)
-    for tool in (server_info,list_projects,list_files,read_file,write_file,git_inspect,run_command,get_job_status,get_job_logs,cancel_job,delete_file,move_file,inspect_artifact,export_artifact,search_code,apply_changes,run_pipeline,continue_job,list_jobs):
+    for tool in (server_info,list_projects,list_files,read_file,write_file,git_inspect,run_command,get_job_status,get_job_logs,cancel_job,delete_file,move_file,inspect_artifact,export_artifact,search_code,apply_changes,run_pipeline,continue_job,list_jobs,read_job_file,apply_job_changes,make_directory,git_commit_branch):
         mcp.tool()(tool)
     mcp.run(transport='streamable-http')
