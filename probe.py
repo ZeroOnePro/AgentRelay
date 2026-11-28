@@ -1,0 +1,19 @@
+import asyncio
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
+
+async def main():
+    async with asyncio.timeout(5):
+        async with streamablehttp_client('http://127.0.0.1:8769/mcp') as (read, write, _):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                tools = await session.list_tools()
+                names = {t.name for t in tools.tools}
+                expected = {'server_info','list_projects','list_files','read_file','write_file','git_inspect','run_command','get_job_status','get_job_logs','cancel_job','delete_file','move_file'}
+                assert expected <= names, names
+                print('MCP tools:', ', '.join(sorted(names)))
+                result = await session.call_tool('list_projects', {})
+                assert not result.isError, result
+                print('Local list_projects:', result.model_dump_json())
+
+if __name__ == '__main__': asyncio.run(main())

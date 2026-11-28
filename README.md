@@ -1,3 +1,25 @@
 # WSL Dev Harness
 
-Repository initialization for the portable WSL MCP development harness.
+ChatGPT → OpenAI Secure MCP Tunnel → WSL MCP server → allowlisted project operations. Designed for personal development on WSL 2/Linux without exposing a public inbound port.
+
+## Quick start
+
+1. Install WSL 2 Ubuntu, Python 3 (with venv), Git and bubblewrap (`sudo apt install python3-venv git bubblewrap`). Verify bubblewrap works on your distribution before granting command execution.
+2. Clone this repository into a directory outside the project allowlist: `git clone https://github.com/ZeroOnePro/WSL-Dev-Harness.git ~/workspace/WSL-Dev-Harness`.
+3. `cd ~/workspace/WSL-Dev-Harness && bash install.sh` (existing installations: stop server, then `bash upgrade.sh`).
+4. Configure explicitly: `python3 configure.py --workspace ~/workspace --project MyProject --exclude MyProject:build --worker-limit 12`. Add `--project` / `--exclude` for each project. Use `--replace` only to deliberately replace an existing configuration.
+5. Install OpenAI's official tunnel client (see [Setup](docs/SETUP.md)); create a separate tunnel and runtime key for this PC. Do not commit credentials.
+6. Run `~/.local/share/wsl-dev-harness/start-server.sh`, then in a separate terminal `~/.local/share/wsl-dev-harness/start-tunnel.sh`.
+7. Register or refresh the ChatGPT MCP plugin using that tunnel; in a new chat invoke `server_info` and `list_projects`. Confirm file and sandbox tools on a disposable test project before real development.
+
+## Capabilities
+
+12 MCP tools: server_info, list_projects, list_files, read_file, write_file, git_inspect, run_command, get_job_status, get_job_logs, cancel_job, delete_file, move_file. Guarded text edits require SHA256 or NEW; commands run in disposable snapshots with no network, no host credentials, and no changes propagated to the source. Git inspection is read-only. Worker count is calculated at startup from CPU affinity, available memory, disk space, and the configured maximum. It is a sizing heuristic, not a per-process resource limit.
+
+## Current limitations
+
+No Git commit/push tool, multi-file atomic patch, Docker socket access, Windows drive access, external dependency network access, automatic startup, automatic self-update, or artifact export. Builds requiring those capabilities are not yet supported. Snapshot directories and logs are retained locally; monitor and prune state manually after jobs stop. Filename secret filters are not comprehensive; only allowlist projects whose readable contents may be sent to ChatGPT. Do not allowlist the harness installation, config or credential directories. See [security](docs/SECURITY.md).
+
+## Tests
+
+`python3 -m unittest -v` runs the local unit tests. `probe.py` verifies MCP discovery over localhost. Remote integration, concurrency, project builds, and sandbox enforcement must be independently verified on each target PC.

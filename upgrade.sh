@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+DEST="$HOME/.local/share/wsl-dev-harness"
+STATE="$HOME/.local/state/wsl-dev-harness"
+[[ -d "$DEST/.venv" ]] || { echo 'No old installation; use install.sh'; exit 1; }
+if [[ -f "$STATE/server.pid" ]] && kill -0 "$(cat "$STATE/server.pid")" 2>/dev/null; then
+  echo 'STOP: stop the existing server after all jobs finish (see docs/SETUP.md).' >&2; exit 1
+fi
+BACKUP="$DEST.backup.$(date +%Y%m%d%H%M%S)"
+STAGE=$(mktemp -d)
+trap 'rm -rf -- "$STAGE"' EXIT
+cp "$SRC"/{server.py,probe.py,test_server.py,configure.py,requirements.txt,start-server.sh,start-tunnel.sh} "$STAGE/"
+(cd "$STAGE" && "$DEST/.venv/bin/python" -m unittest -v)
+"$DEST/.venv/bin/python" -c 'from importlib.metadata import version; assert version("mcp") == "1.30.0", "MCP version differs; use a fresh venv or install requirements.txt locally"'
+mkdir -m 700 "$BACKUP"
+for f in server.py probe.py test_server.py configure.py requirements.txt start-server.sh start-tunnel.sh; do
+  if [[ -f "$DEST/$f" ]]; then cp -p "$DEST/$f" "$BACKUP/"; fi
+  case "$f" in *.sh) mode=700;; *) mode=600;; esac
+  install -m "$mode" "$STAGE/$f" "$DEST/$f"
+done
+printf 'Upgraded. Old files: %s\nConfigure projects, then start server.\n' "$BACKUP"

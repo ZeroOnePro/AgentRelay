@@ -1,0 +1,8 @@
+{
+  "workspace": "~/workspace",
+  "projects": {},
+  "worker_limit": 12,
+  "memory_per_worker_mib": 1536,
+  "reserve_memory_mib": 2048,
+  "reserve_cpu": 2
+}
