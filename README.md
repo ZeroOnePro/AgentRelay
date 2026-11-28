@@ -4,7 +4,7 @@
 
 ChatGPT에서 개발 목표와 수용 조건을 전달하면 WSL의 로컬 코딩 모델이 소스 분석, 제한된 수정, 빌드, 테스트 및 실패 분석을 반복한다. GPT는 설계와 어려운 문제에 대한 판단, 최종 리뷰를 담당한다. MCP는 개발 환경에 연결되는 안정적인 인터페이스이며, 자체 모델 추론은 선택 사항이다.
 
-> v0.11.10 소스 기준. 실제 배포 버전은 server_info로 확인한다. Codex와의 동등 성능, 로컬 모델 실기기 벤치마크 및 브라우저 상호작용 E2E는 아직 별도 검증 대상이다.
+> v0.11.11 소스 기준. 실제 배포 버전은 server_info로 확인한다. Codex와의 동등 성능, 로컬 모델 실기기 벤치마크 및 브라우저 상호작용 E2E는 아직 별도 검증 대상이다.
 
 ## 1. 시스템 구조
 
@@ -362,3 +362,13 @@ Local operator only: `local-preflight.py --prepare-fifa-apple-provider` builds t
 - `workflow.retry(workflow_id)` explicitly starts a fresh sandbox DAG from a failed/interrupted workflow's original validated plan and records its parent. All steps rerun in fresh snapshots. No automatic replay on restart.
 - For FIFA16, prefer the installed Windows **Sideloadly** workflow instead of Cider Apple authentication. `device.ios.sideloadly.prepare(project, path, expected_sha256)` checks only an exact exported FIFA IPA under the approved Desktop/HarnessOutputs root, including its SHA256 and IPA structure, and reports the approved USB device state. It does not install, sign, access Apple credentials, or automate the GUI. Use the existing account and bundle identity in Sideloadly and enable its vendor-managed automatic refresh for the installed app. A new IPA still requires a Sideloadly installation and independent device evidence. Existing explicitly locally authorized signing capabilities retain their prior behavior.
 - Acceptance: 140 repository regression tests passed in the exact staged source. The exact candidate E2E runner passed fill, value assertion, click, text assertion and visibility assertion against a synthetic loopback fixture using BudgeBook's existing Java Playwright/Chromium runtime. No financial data or real provider session was used. Actual host reboot, aggregate cgroup quotas and an automatic ChatGPT session callback remain outside the verified scope.
+
+
+### v0.11.11 — bounded resource policy and recovery evidence
+
+- `resource.status` reports local cgroup v2 controller/user-manager prerequisites and opt-in state. Configure `job_resources` in the local config only after reviewing capacity: `{"enabled":true,"cpu_percent_per_weight":100,"memory_mib_per_weight":1536,"tasks_per_weight":256}`. Defaults are disabled, admission behavior unchanged. When enabled, fixed systemd user scopes apply aggregate CPU, memory and task limits to the bubblewrap command and descendants. The trusted launcher checks the actual cgroup controller values before starting bubblewrap, without shell interpretation or unbounded fallback. RuntimeMaxSec bounds scope lifetime, and the runner requests cleanup of its exact generated scope. This does not limit snapshot staging, model inference, or host brokers. Local activation and real kernel enforcement require acceptance on the target machine; a positive prerequisite probe is not proof of enforcement.
+- `git.remote.drift(project,branch,expected_commit,paths)` compares up to 100 explicitly selected regular UTF-8 files against the exact cached remote Git tree, reports identical/different/local-only/remote-only/unverified status, and never modifies the source checkout or index. Dirty working trees still require reviewed local reconciliation before a fast-forward pull.
+- `supervisor.pending(limit)` provides a bounded cross-project escalation index. It does not automatically call ChatGPT or grant new authority; a connected supervisor may consume the index and use the existing handoff/resume/verify operations.
+- Restart reconciliation records a completed workflow as succeeded if all persisted step evidence is successful, instead of marking it interrupted. Incomplete or ambiguous submissions remain interrupted and are never silently replayed.
+- `device.ios.sideloadly.installed(project)` reads only the registered FIFA app identity, version/build, and signing identity match from the paired device. It does not install or prove that an exact source IPA or a particular signer was used. Sideloadly's documented new-IPA update procedure remains an external user operation.
+- Acceptance: 147 regression tests passed, including scope configuration, kernel-check gate, exact scope cleanup, real synthetic Git blob comparison, completed-workflow reconciliation, cross-project escalation and external app identity evidence. Real enabled cgroup execution, host reboot, exact binary attestation, and a ChatGPT automatic callback are not asserted.

@@ -213,7 +213,7 @@ def deployment_activity():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.10', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.11', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -1029,7 +1029,94 @@ def stop_process(proc):
     return proc.wait()
 
 
-def run_pty(job_id,cmd,timeout,log,rows,columns):
+def job_resource_policy(weight=1):
+    """Strict, local-config-only, optional aggregate cgroup limits."""
+    policy=CONFIG.get('job_resources',{})
+    if not isinstance(policy,dict) or set(policy)-{'enabled','cpu_percent_per_weight','memory_mib_per_weight','tasks_per_weight'}:
+        raise ValueError('Invalid job resource policy')
+    enabled=policy.get('enabled',False)
+    if type(enabled) is not bool:raise ValueError('Invalid job resource opt-in')
+    limits={'cpu_percent':policy.get('cpu_percent_per_weight',100),
+            'memory_mib':policy.get('memory_mib_per_weight',1536),
+            'tasks':policy.get('tasks_per_weight',256)}
+    for key,low,high in [('cpu_percent',10,3200),('memory_mib',256,65536),('tasks',32,8192)]:
+        if type(limits[key]) is not int or not low<=limits[key]<=high:
+            raise ValueError('Invalid job resource limit: '+key)
+    return {'enabled':enabled,**{k:v*weight for k,v in limits.items()}}
+
+
+def resource_status():
+    """Report local opt-in and prerequisites, not an enforcement claim."""
+    policy=job_resource_policy()
+    try:controllers=set(Path('/sys/fs/cgroup/cgroup.controllers').read_text().split())
+    except OSError:controllers=set()
+    bus=Path('/run/user')/str(os.getuid())/'bus'
+    try:user_bus=stat.S_ISSOCK(bus.stat().st_mode)
+    except OSError:user_bus=False
+    binaries=all(os.access(x,os.X_OK) for x in ('/usr/bin/systemd-run','/usr/bin/systemctl','/usr/bin/python3'))
+    return {**policy,'mode':'systemd_user_scope' if policy['enabled'] else 'admission_only',
+            'controllers':sorted(controllers.intersection({'cpu','memory','pids'})),
+            'user_bus':user_bus,'systemd_tools':binaries,
+            'prerequisites_present':user_bus and binaries and {'cpu','memory','pids'}<=controllers,
+            'enforcement_verified':False}
+
+
+# Fixed trusted launcher: confirm the actual kernel controller files before
+# starting bubblewrap. It never interprets job arguments as host code.
+RESOURCE_SCOPE_LAUNCHER="""import base64,json,os,sys
+from pathlib import Path
+p=json.loads(base64.b64decode(sys.argv[1],validate=True))
+lines=Path('/proc/self/cgroup').read_text().splitlines()
+paths=[line[3:] for line in lines if line.startswith('0::')]
+if len(paths)!=1:raise SystemExit('Resource scope requires cgroup v2')
+root=Path('/sys/fs/cgroup')
+group=(root/paths[0].lstrip('/')).resolve()
+if not group.is_relative_to(root) or group.name!=p['unit']:raise SystemExit('Job scope membership not verified')
+def finite(name):
+ value=(group/name).read_text().strip()
+ if value=='max':raise SystemExit('Missing enforced '+name)
+ return int(value)
+quota,period=(group/'cpu.max').read_text().split()
+if quota=='max' or int(quota)*100>p['cpu_percent']*int(period):raise SystemExit('CPU quota not enforced')
+if finite('memory.max')>p['memory_mib']*1024*1024:raise SystemExit('Memory quota not enforced')
+if finite('pids.max')>p['tasks']:raise SystemExit('Task quota not enforced')
+print('RESOURCE SCOPE VERIFIED',flush=True)
+os.execv(p['argv'][0],p['argv'])
+"""
+
+
+def resource_wrap(jid,cmd,timeout,weight):
+    import base64
+    policy=job_resource_policy(weight)
+    if not policy['enabled']:return cmd,ENV,None
+    if not valid_job_id(jid) or not resource_status()['prerequisites_present']:
+        raise ValueError('Enabled resource scope prerequisites unavailable; no unbounded fallback')
+    unit='wsl-dev-harness-job-'+jid+'.scope'
+    env={**ENV,'XDG_RUNTIME_DIR':'/run/user/'+str(os.getuid()),
+         'DBUS_SESSION_BUS_ADDRESS':'unix:path=/run/user/'+str(os.getuid())+'/bus'}
+    payload=base64.b64encode(json.dumps({**policy,'unit':unit,'argv':cmd},ensure_ascii=True).encode()).decode('ascii')
+    # Base64 preserves literal argv even on systemd versions with dollar expansion.
+    wrapped=['/usr/bin/systemd-run','--user','--scope','--quiet','--unit='+unit,
+             '--property=CPUQuota='+str(policy['cpu_percent'])+'%',
+             '--property=MemoryMax='+str(policy['memory_mib']*1024*1024),
+             '--property=TasksMax='+str(policy['tasks']),
+             '--property=RuntimeMaxSec='+str(timeout+15)+'s',
+             '--','/usr/bin/python3','-c',RESOURCE_SCOPE_LAUNCHER,payload]
+    return wrapped,env,unit
+
+
+def resource_scope_stop(unit,env):
+    # Stop only our generated scope, never accept caller-supplied unit names.
+    if not re.fullmatch(r'wsl-dev-harness-job-[a-f0-9]{32}\.scope',unit):raise ValueError('Invalid resource scope')
+    try:
+        subprocess.run(['/usr/bin/systemctl','--user','stop',unit],env=env,stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10,check=False)
+    except (OSError,subprocess.TimeoutExpired):
+        try:audit('resource_scope_cleanup_unconfirmed',unit=unit)
+        except OSError:pass
+
+
+def run_pty(job_id,cmd,timeout,log,rows,columns,env=None):
     """PTY-backed stdio for an isolated process, without granting a host terminal."""
     master,slave=pty.openpty()
     proc=None
@@ -1037,7 +1124,7 @@ def run_pty(job_id,cmd,timeout,log,rows,columns):
     try:
         terminal_size(slave,rows,columns)
         os.set_blocking(master,False)
-        proc=subprocess.Popen(cmd,env=ENV,stdin=slave,stdout=slave,stderr=slave,start_new_session=True)
+        proc=subprocess.Popen(cmd,env=ENV if env is None else env,stdin=slave,stdout=slave,stderr=slave,start_new_session=True)
         os.close(slave);slave=None
         with LOCK: TERMINALS[job_id]=master
         deadline=time.monotonic()+timeout
@@ -1081,6 +1168,8 @@ def job_worker(job, base, argv, timeout, previous=None, cwd='.', interactive=Fal
     log = folder / 'output.log'
     input_stage=folder/'host-inputs'
     owns_input_stage=False
+    resource_unit=None
+    process_env=ENV
     try:
         with SCHEDULE:
             queue_deadline=time.monotonic()+max(30,min(3600,int(CONFIG.get('queue_timeout_seconds',900))))
@@ -1132,10 +1221,12 @@ def job_worker(job, base, argv, timeout, previous=None, cwd='.', interactive=Fal
         cmd += runtime_mounts + ['--chdir',relative_job_cwd(work,cwd),'--clearenv','--setenv','PATH','/usr/bin:/bin','--setenv','HOME','/tmp','--setenv','LANG','C.UTF-8'] + runtime_env + ['--',*argv]
         if interactive:
             cmd[-len(argv)-1:-len(argv)-1] = ['--setenv','TERM','xterm']
-            rc,reason=run_pty(jid,cmd,timeout,log,rows,columns)
+        cmd,process_env,resource_unit=resource_wrap(jid,cmd,timeout,weight)
+        if interactive:
+            rc,reason=run_pty(jid,cmd,timeout,log,rows,columns,env=process_env)
         else:
             with log.open('wb') as out:
-                proc = subprocess.Popen(cmd, env=ENV, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+                proc = subprocess.Popen(cmd, env=process_env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
                 deadline = time.monotonic() + timeout
                 reason = None
                 while proc.poll() is None:
@@ -1151,6 +1242,7 @@ def job_worker(job, base, argv, timeout, previous=None, cwd='.', interactive=Fal
     except Exception as exc:
         with LOCK: job.update(status='cancelled' if CANCEL[jid].is_set() else 'failed', error=str(exc))
     finally:
+        if resource_unit:resource_scope_stop(resource_unit,process_env)
         if owns_input_stage and input_stage.is_dir() and not input_stage.is_symlink():
             try:shutil.rmtree(input_stage)
             except OSError:audit('host_input_cleanup_failed',id=jid)
@@ -2039,7 +2131,12 @@ def recover_workflows():
                     step.update(status=job['status'] if job['status'] in TERMINAL else 'interrupted',
                                 exit_code=job.get('exit_code'))
                 elif step['status']=='submitting':step['status']='interrupted'
-            record.update(status='interrupted',reason='MCP server restarted; incomplete commands not replayed',finished_at=time.time())
+            states=[step['status'] for step in record['steps']]
+            if all(state=='succeeded' for state in states):
+                record.update(status='succeeded',reason='Recovered completed job evidence; no commands replayed')
+            else:
+                record.update(status='interrupted',reason='MCP server restarted; incomplete commands not replayed')
+            record['finished_at']=time.time()
             workflow_save(record)
 
 
@@ -2780,6 +2877,18 @@ def supervisor_inbox(project: str,limit: int=20):
                       'status':r['status'],'summary':(r.get('summary') or '')[:1000],
                       'updated_at':r.get('finished_at',r.get('updated_at'))})
     return {'project':project,'items':items[:limit],'total':len(items),'automatic_gpt_callback':False}
+
+def supervisor_pending(limit: int=20):
+    """Cross-project durable escalation index; no cloud call or new permissions."""
+    if type(limit) is not int or not 1<=limit<=50:raise ValueError('Invalid limit')
+    items=[];total=0
+    for project in list_projects():
+        inbox=supervisor_inbox(project,limit)
+        total+=inbox['total']
+        items.extend({'project':project,**item} for item in inbox['items'])
+    items.sort(key=lambda item:(item.get('updated_at') or 0,item['agent_id']),reverse=True)
+    return {'items':items[:limit],'total':total,'automatic_gpt_callback':False}
+
 
 def supervisor_handoff(agent_id: str):
     """Return a bounded evidence package for GPT to diagnose or directly solve a stopped task."""
@@ -3636,6 +3745,44 @@ def git_remote_refs(project: str):
     audit('git_remote_refs',project=project,count=len(rows))
     return {'repository':policy['repository'],'refs':rows[:300],'truncated':len(rows)>300}
 
+def git_remote_drift(project: str,branch: str,expected_commit: str,paths: list[str]):
+    """Compare selected local regular UTF-8 files against an exact cached commit without changing checkout."""
+    policy=git_broker_config(project)
+    branch=git_broker_branch(branch);expected_commit=git_broker_oid(expected_commit)
+    if type(paths) is not list or not 1<=len(paths)<=100 or any(type(path) is not str for path in paths) or len(set(paths))!=len(paths):
+        raise ValueError('Select 1–100 distinct source paths')
+    for path in paths:
+        if not path or Path(path).as_posix()!=path or path=='.':raise ValueError('Use canonical relative paths')
+        path_for(project,path,missing=True)
+    with deployment_admission(),BROKER_LOCK:
+        cache=git_broker_cache(project)
+        args=['/usr/bin/git','--git-dir='+str(cache),'--literal-pathspecs']
+        actual=git_broker_run([*args,'rev-parse','--verify','refs/heads/'+branch],ENV,20)
+        if actual!=expected_commit:raise ValueError('Cached remote commit changed; fetch and review again')
+        rows=[]
+        for path in paths:
+            entry=git_broker_run([*args,'ls-tree','--full-tree',expected_commit,'--',path],ENV,20)
+            remote=None
+            if entry:
+                header=entry.split('\t',1)[0].split()
+                if len(header)!=3 or header[0] not in ('100644','100755') or header[1]!='blob':
+                    rows.append({'path':path,'status':'remote_nonregular'});continue
+                remote=git_broker_oid(header[2])
+            try:
+                local_path=path_for(project,path,missing=True)
+                if not local_path.exists():local=None
+                else:
+                    data=read_file(project,path)['text'].encode('utf-8')
+                    local=hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
+            except (OSError,ValueError):
+                rows.append({'path':path,'status':'local_unverified'});continue
+            status=('identical' if local is not None else 'absent_both') if local==remote else ('local_only' if remote is None else 'remote_only' if local is None else 'different')
+            rows.append({'path':path,'status':status})
+    counts={}
+    for row in rows:counts[row['status']]=counts.get(row['status'],0)+1
+    return {'project':project,'repository':policy['repository'],'commit':expected_commit,'paths':rows,'counts':counts,'checkout_changed':False}
+
+
 def git_remote_request(project: str,operation: str,branch: str,expected_commit: str,expected_head: str=''):
     """Request an exact fast-forward pull or non-force push; local approval required."""
     policy=git_broker_config(project);branch=git_broker_branch(branch);git_broker_oid(expected_commit)
@@ -3765,7 +3912,7 @@ def ios_policy(project):
 
 def ios_tool(name):
     # Fixed distro-installed executable; never a caller-supplied command or PATH.
-    if name not in {'idevice_id','idevicepair','idevicesyslog','idevicecrashreport'}:raise ValueError('Unknown iOS diagnostic tool')
+    if name not in {'idevice_id','idevicepair','idevicesyslog','idevicecrashreport','ideviceinstaller'}:raise ValueError('Unknown iOS diagnostic tool')
     p=Path('/usr/bin')/name
     if p.is_symlink() or not p.is_file() or not os.access(p,os.X_OK):raise ValueError('Install the required libimobiledevice utility locally')
     st=p.stat()
@@ -4140,6 +4287,27 @@ def ios_sideloadly_prepare(project: str,path: str,expected_sha256: str):
             'note':'Use Windows Sideloadly with the existing Apple account and bundle identity. Enable automatic refresh if desired. New IPA installation and device-side verification are separate; no credentials or GUI automation are requested.'}
 
 
+def ios_sideloadly_installed(project: str):
+    """Read only the registered FIFA app identity; never claim exact IPA attestation."""
+    if project!='fifa16':raise ValueError('Only FIFA installation verification is supported')
+    with ios_session(project) as p:
+        if p.get('process')!='fifa':raise ValueError('Registered FIFA process required')
+        connection=ios_connection(p)
+        if connection['status']!='ready':return {**connection,'exact_binary_verified':False}
+        item=ios_install_installed({'installer':ios_tool('ideviceinstaller')},p['udid'])
+        if not item:return {'status':'not_installed','provider':'sideloadly','exact_binary_verified':False}
+        appid=item.get('ApplicationIdentifier') or item.get('Entitlements',{}).get('application-identifier')
+        def version(key):
+            value=item.get(key)
+            return value if isinstance(value,str) and re.fullmatch(r'[A-Za-z0-9._-]{1,80}',value) else None
+        result={'status':'installed_identity_observed','provider':'external',
+                'signing_identity_matches':appid==FIFA_APPLE_TEAM+'.'+FIFA_DIAGNOSTIC_BUNDLE if appid else None,
+                'version':version('CFBundleShortVersionString'),'build':version('CFBundleVersion'),
+                'exact_binary_verified':False,'note':'App metadata is not evidence of the exact source IPA or signer used.'}
+    audit('ios_external_identity_observed',project=project,status=result['status'])
+    return result
+
+
 def ios_install_readiness(project: str):
     """Report local signing setup readiness without returning certificate or device identifiers."""
     if project!='fifa16':raise ValueError('Only FIFA installation is supported')
@@ -4245,8 +4413,8 @@ def capability_registry():
     # Stable namespace, curated typed functions. Only explicitly registered functions can run.
     return {
         'workspace.create':create_project,'workspace.profile':project_profile,'workspace.list':list_projects,
-        'runtime.inventory':runtime_inventory,'runtime.action':run_project_action,'runtime.prepare':runtime_prepare,
-        'agent.start':agent_start,'agent.status':agent_status,'agent.cancel':agent_cancel,'agent.report':agent_report,'agent.resume':agent_resume,'supervisor.route':supervisor_route,'supervisor.submit':supervisor_submit,'supervisor.inbox':supervisor_inbox,'supervisor.handoff':supervisor_handoff,'supervisor.verify':supervisor_verify,'supervisor.resolve':supervisor_resolve,'supervisor.metrics':supervisor_metrics,'context.search':context_search,'context.memory':context_memory,'context.pack':context_pack,'model.status':model_status,'model.rollback':model_rollback,'model.evaluate':model_evaluate,'model.runtime':model_runtime,
+        'runtime.inventory':runtime_inventory,'resource.status':resource_status,'runtime.action':run_project_action,'runtime.prepare':runtime_prepare,
+        'agent.start':agent_start,'agent.status':agent_status,'agent.cancel':agent_cancel,'agent.report':agent_report,'agent.resume':agent_resume,'supervisor.route':supervisor_route,'supervisor.submit':supervisor_submit,'supervisor.inbox':supervisor_inbox,'supervisor.pending':supervisor_pending,'supervisor.handoff':supervisor_handoff,'supervisor.verify':supervisor_verify,'supervisor.resolve':supervisor_resolve,'supervisor.metrics':supervisor_metrics,'context.search':context_search,'context.memory':context_memory,'context.pack':context_pack,'model.status':model_status,'model.rollback':model_rollback,'model.evaluate':model_evaluate,'model.runtime':model_runtime,
         'dependency.request':request_dependency_bundle,'dependency.status':get_dependency_bundle_status,
         'dependency.run':run_with_dependencies,
         'workflow.start':workflow_start,'workflow.retry':workflow_retry,'workflow.status':workflow_get,'workflow.list':workflow_list,'workflow.cancel':workflow_cancel,
@@ -4258,9 +4426,9 @@ def capability_registry():
         'file.apply':apply_changes,'file.mkdir':make_directory,'file.delete':delete_file,'file.move':move_file,
         'job.file':read_job_file,'job.apply':apply_job_changes,'git.inspect':git_inspect,'git.commit':git_commit_branch,
         'artifact.inspect':inspect_artifact,'artifact.export':export_artifact,
-        'broker.status':broker_status,'broker.request_status':broker_status_request,'host.list':host_list,'host.inspect':host_inspect,'host.read':host_read,'host.create':host_create,'host.import':host_import,'host.export':host_export,'job.run_with_host_inputs':run_with_host_inputs,'host.request':host_request,'host.replace_request':host_replace_request,'git.conflicts':git_conflicts,'git.resolve_request':git_resolve_request,'git.remote.refs':git_remote_refs,'git.remote.fetch':git_remote_fetch,'git.remote.request':git_remote_request,
+        'broker.status':broker_status,'broker.request_status':broker_status_request,'host.list':host_list,'host.inspect':host_inspect,'host.read':host_read,'host.create':host_create,'host.import':host_import,'host.export':host_export,'job.run_with_host_inputs':run_with_host_inputs,'host.request':host_request,'host.replace_request':host_replace_request,'git.conflicts':git_conflicts,'git.resolve_request':git_resolve_request,'git.remote.refs':git_remote_refs,'git.remote.fetch':git_remote_fetch,'git.remote.drift':git_remote_drift,'git.remote.request':git_remote_request,
         'docker.request':request_docker_build,'docker.status':get_docker_build_status,
-        'device.ios.status':ios_status,'device.ios.syslog':ios_syslog,'device.ios.crashes':ios_crashes,'device.ios.documents':ios_documents,'device.ios.sideloadly.prepare':ios_sideloadly_prepare,'device.ios.install.start':ios_install_start,'device.ios.install.status':ios_install_status,'device.ios.install.readiness':ios_install_readiness,'device.ios.install.refresh':ios_install_refresh,'gradle.cache.status':gradle_cache_status,'gradle.cache.request':gradle_cache_request,
+        'device.ios.status':ios_status,'device.ios.syslog':ios_syslog,'device.ios.crashes':ios_crashes,'device.ios.documents':ios_documents,'device.ios.sideloadly.prepare':ios_sideloadly_prepare,'device.ios.sideloadly.installed':ios_sideloadly_installed,'device.ios.install.start':ios_install_start,'device.ios.install.status':ios_install_status,'device.ios.install.readiness':ios_install_readiness,'device.ios.install.refresh':ios_install_refresh,'gradle.cache.status':gradle_cache_status,'gradle.cache.request':gradle_cache_request,
         'terminal.run':run_terminal,'terminal.write':terminal_write,'terminal.resize':terminal_resize
     }
 

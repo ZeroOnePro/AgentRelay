@@ -1038,3 +1038,104 @@ class RuntimeRegression01110(unittest.TestCase):
             self.assertIn('setChromiumSandbox(true)',runner)
             self.assertIn('ServiceWorkerPolicy.BLOCK',runner)
             self.assertNotIn('--no-sandbox',runner)
+
+
+    def test_resource_policy_is_local_opt_in_and_bounded(self):
+        import base64
+        jid='a'*32
+        argv=['/usr/bin/bwrap','--unshare-all','--','python3','-c','print("$literal")']
+        with patch.object(s,'CONFIG',{}):
+            self.assertEqual(s.resource_wrap(jid,argv,30,2),(argv,s.ENV,None))
+        with patch.object(s,'CONFIG',{'job_resources':{'enabled':True,'memory_mib_per_weight':2048}}):
+            with patch.object(s,'resource_status',return_value={'prerequisites_present':False}):
+                with self.assertRaises(ValueError):s.resource_wrap(jid,argv,30,2)
+            with patch.object(s,'resource_status',return_value={'prerequisites_present':True}):
+                cmd,env,unit=s.resource_wrap(jid,argv,30,2)
+                self.assertEqual(unit,'wsl-dev-harness-job-'+jid+'.scope')
+                self.assertIn('--property=CPUQuota=200%',cmd)
+                self.assertIn('--property=MemoryMax=4294967296',cmd)
+                self.assertIn('--property=TasksMax=512',cmd)
+                self.assertIn('--property=RuntimeMaxSec=45s',cmd)
+                self.assertEqual(json.loads(base64.b64decode(cmd[-1]))['argv'],argv)
+                compile(cmd[-2],'scope-launcher','exec')
+                self.assertNotIn('DBUS_SESSION_BUS_ADDRESS',s.ENV)
+        for policy in ({'enabled':1},{'memory_mib_per_weight':0},{'extra':True}):
+            with patch.object(s,'CONFIG',{'job_resources':policy}):
+                with self.assertRaises(ValueError):s.job_resource_policy()
+
+    def test_resource_stop_only_exact_generated_scope(self):
+        with patch.object(s.subprocess,'run') as run:
+            with self.assertRaises(ValueError):s.resource_scope_stop('other.service',{})
+            run.assert_not_called()
+            unit='wsl-dev-harness-job-'+'a'*32+'.scope'
+            s.resource_scope_stop(unit,{})
+            self.assertEqual(run.call_args.args[0],['/usr/bin/systemctl','--user','stop',unit])
+
+    def test_recovery_reconciles_completed_job_evidence_without_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory=Path(tmp)/'workflows';directory.mkdir()
+            (directory/('a'*32+'.json')).write_text('{}')
+            record={'id':'a'*32,'status':'running','steps':[{'id':'one','status':'submitted','job_id':'job1'},{'id':'two','status':'succeeded'}]}
+            with patch.object(s,'STATE',Path(tmp)),patch.object(s,'workflow_get',return_value=record),patch.object(s,'get_job_status',return_value={'status':'succeeded','exit_code':0}),patch.object(s,'workflow_save') as save,patch.object(s,'run_pipeline') as run:
+                s.recover_workflows()
+                self.assertEqual(record['status'],'succeeded')
+                save.assert_called_once()
+                run.assert_not_called()
+
+    def test_supervisor_pending_aggregates_bounded_inboxes(self):
+        with patch.object(s,'list_projects',return_value=['A','B']),patch.object(s,'supervisor_inbox',side_effect=[{'total':2,'items':[{'agent_id':'a','updated_at':1}]},{'total':1,'items':[{'agent_id':'b','updated_at':2}]}]):
+            r=s.supervisor_pending(1)
+            self.assertEqual(r['total'],3)
+            self.assertEqual(r['items'],[{'project':'B','agent_id':'b','updated_at':2}])
+            self.assertFalse(r['automatic_gpt_callback'])
+
+
+    def test_resource_launcher_checks_kernel_before_exec(self):
+        import base64
+        unit='wsl-dev-harness-job-'+'a'*32+'.scope'
+        args=['/usr/bin/bwrap','--','python3','-c','print("$literal")']
+        payload=base64.b64encode(json.dumps({'unit':unit,'cpu_percent':100,'memory_mib':1536,'tasks':256,'argv':args}).encode()).decode()
+        values={'/proc/self/cgroup':'0::/user.slice/'+unit,'cpu.max':'100000 100000','memory.max':str(1536*1024*1024),'pids.max':'256'}
+        def read(path,*args,**kwargs):
+            return values.get(str(path),values.get(path.name,''))
+        with patch.object(sys,'argv',['-c',payload]),patch.object(Path,'read_text',read),patch('os.execv') as execute,patch('builtins.print'):
+            exec(s.RESOURCE_SCOPE_LAUNCHER,{})
+            execute.assert_called_once_with(args[0],args)
+            execute.reset_mock()
+            for key,bad in [('cpu.max','max 100000'),('memory.max','max'),('pids.max','257')]:
+                original=values[key];values[key]=bad
+                with self.assertRaises(SystemExit):exec(s.RESOURCE_SCOPE_LAUNCHER,{})
+                values[key]=original
+            execute.assert_not_called()
+
+    def test_git_drift_compares_actual_blobs_without_checkout_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);workspace=root/'workspace';workspace.mkdir()
+            local=workspace/'Demo';local.mkdir()
+            cache=root/'repo';cache.mkdir()
+            def git(*args):
+                return subprocess.check_output(['/usr/bin/git','-C',str(cache),*args],stderr=subprocess.STDOUT,text=True).strip()
+            git('init','-b','main');git('config','user.email','test@example.invalid');git('config','user.name','Test')
+            (cache/'same.py').write_text('same\n');(cache/'different.py').write_text('remote\n')
+            (cache/'remote.py').write_text('remote\n')
+            git('add','.');git('commit','-m','base');oid=git('rev-parse','HEAD')
+            (local/'same.py').write_text('same\n');(local/'different.py').write_text('local\n');(local/'local.py').write_text('local\n')
+            with patch.object(s,'ROOT',workspace),patch.object(s,'PROJECTS',('Demo',)),patch.object(s,'DYNAMIC_PROJECTS',{}),patch.object(s,'STATE',root/'state'),patch.object(s,'git_broker_config',return_value={'repository':'Example/demo'}),patch.object(s,'git_broker_cache',return_value=cache/'.git'):
+                report=s.git_remote_drift('Demo','main',oid,['same.py','different.py','local.py','remote.py','missing.py'])
+                self.assertEqual(report['counts'],{'identical':1,'different':1,'local_only':1,'remote_only':1,'absent_both':1})
+                self.assertFalse(report['checkout_changed'])
+                self.assertEqual((local/'different.py').read_text(),'local\n')
+                with self.assertRaises(ValueError):s.git_remote_drift('Demo','main','a'*40,['same.py'])
+                with self.assertRaises(ValueError):s.git_remote_drift('Demo','main',oid,['../other'])
+
+
+    def test_external_ios_verification_does_not_attest_binary(self):
+        item={'CFBundleIdentifier':s.FIFA_DIAGNOSTIC_BUNDLE,'ApplicationIdentifier':s.FIFA_APPLE_TEAM+'.'+s.FIFA_DIAGNOSTIC_BUNDLE,'CFBundleShortVersionString':'3.2.113645','CFBundleVersion':'42','Sensitive':'not returned'}
+        with patch.object(s,'ios_session',return_value=contextlib.nullcontext({'udid':'test-device','process':'fifa'})),patch.object(s,'ios_connection',return_value={'status':'ready'}),patch.object(s,'ios_tool',return_value='/usr/bin/ideviceinstaller'),patch.object(s,'ios_install_installed',return_value=item),patch.object(s,'audit'):
+            result=s.ios_sideloadly_installed('fifa16')
+            self.assertTrue(result['signing_identity_matches'])
+            self.assertFalse(result['exact_binary_verified'])
+            self.assertEqual(result['build'],'42')
+            self.assertNotIn('Sensitive',result)
+            self.assertNotIn('udid',result)
+            with self.assertRaises(ValueError):s.ios_sideloadly_installed('Other')
