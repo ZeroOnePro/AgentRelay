@@ -26,6 +26,8 @@ MAX_FILE = 1_000_000
 MAX_LOG = 2_000_000
 MAX_SNAPSHOT = 2_000_000_000
 MAX_ENTRIES = 60_000
+MAX_ARTIFACT = 2_000_000_000
+ARTIFACT_SUFFIXES = {'.ipa', '.apk', '.aab', '.jar', '.zip', '.tar', '.gz', '.json', '.txt', '.log', '.xml', '.html'}
 JOBS = {}
 LOCK = threading.RLock()
 CANCEL = {}
@@ -91,7 +93,7 @@ def digest(data):
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.2.0', 'projects': list(PROJECTS), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'job_mode': 'isolated disposable snapshot; no network; no host shell'}
+    return {'name': 'wsl-dev-harness', 'version': '0.2.1', 'projects': list(PROJECTS), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'job_mode': 'isolated disposable snapshot; no network; no host shell'}
 
 
 def list_projects():
@@ -215,7 +217,16 @@ def job_worker(job, base, argv, timeout):
         cmd = [sandbox, '--unshare-all', '--die-with-parent', '--new-session', '--cap-drop', 'ALL', '--ro-bind', '/usr', '/usr']
         for p in ('/bin','/sbin','/lib','/lib64'):
             if Path(p).exists(): cmd += ['--ro-bind', p, p]
-        cmd += ['--proc','/proc','--dev','/dev','--tmpfs','/tmp','--dir','/home','--dir','/work','--bind',str(work),'/work','--chdir','/work','--clearenv','--setenv','PATH','/usr/bin:/bin','--setenv','HOME','/tmp','--setenv','LANG','C.UTF-8','--',*argv]
+        cmd += ['--proc','/proc','--dev','/dev','--tmpfs','/tmp','--dir','/home','--dir','/work','--bind',str(work),'/work','--dir','/inputs']
+        # Explicit local-operator-approved regular files only. No directory or Docker socket mounts.
+        for label, source in PROJECT_CONFIG.get(job['project'], {}).get('inputs', {}).items():
+            src = Path(source).expanduser()
+            if not valid_label(label) or not src.is_absolute() or src.is_symlink() or not src.is_file() or not allowed(src.name):
+                raise ValueError('Invalid configured input file')
+            if any(not allowed(part) for part in src.parts[1:]):
+                raise ValueError('Configured input includes restricted path')
+            cmd += ['--ro-bind', str(src.resolve()), '/inputs/' + label]
+        cmd += ['--chdir','/work','--clearenv','--setenv','PATH','/usr/bin:/bin','--setenv','HOME','/tmp','--setenv','LANG','C.UTF-8','--',*argv]
         with log.open('wb') as out:
             proc = subprocess.Popen(cmd, env=ENV, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
             deadline = time.monotonic() + timeout
@@ -310,9 +321,69 @@ def move_file(project: str, path: str, destination: str, expected_sha256: str):
     return {'path': destination, 'sha256': expected_sha256}
 
 
+
+def valid_label(name):
+    return isinstance(name, str) and 0 < len(name) <= 160 and name not in ('.', '..') and all(c.isascii() and (c.isalnum() or c in '._-') for c in name) and allowed(name)
+
+
+def artifact_path(job_id, relative):
+    job = get_job_status(job_id)
+    if job['status'] != 'succeeded':
+        raise ValueError('Only successful jobs can export artifacts')
+    base = STATE / 'jobs' / job_id / 'work'
+    rel = Path(relative)
+    if rel.is_absolute() or not rel.parts or '..' in rel.parts or any(not allowed(x) for x in rel.parts):
+        raise ValueError('Invalid artifact path')
+    p = base
+    for part in rel.parts:
+        p = p / part
+        if p.is_symlink(): raise ValueError('Symlink not permitted')
+    if not p.resolve().is_relative_to(base.resolve()) or not p.is_file() or p.suffix.lower() not in ARTIFACT_SUFFIXES:
+        raise ValueError('Artifact not a permitted regular file')
+    info = p.stat()
+    if info.st_nlink != 1 or info.st_size > MAX_ARTIFACT:
+        raise ValueError('Artifact size/link limit')
+    return p
+
+
+def inspect_artifact(job_id: str, path: str):
+    """Hash a permitted output of a successful isolated job before exporting it."""
+    p = artifact_path(job_id, path)
+    with p.open('rb') as f: sha = hashlib.file_digest(f, 'sha256').hexdigest()
+    return {'path': path, 'sha256': sha, 'bytes': p.stat().st_size}
+
+
+def export_artifact(job_id: str, path: str, name: str, expected_sha256: str):
+    """Export one successful job artifact to the locally configured dedicated directory. Never overwrite."""
+    root = CONFIG.get('export_directory')
+    if not root: raise ValueError('Artifact export not configured by local operator')
+    dest = Path(root).expanduser()
+    if not dest.is_absolute() or dest.is_symlink() or not dest.is_dir(): raise ValueError('Invalid export directory')
+    if not valid_label(name) or Path(name).suffix.lower() not in ARTIFACT_SUFFIXES:
+        raise ValueError('Invalid export filename')
+    p = artifact_path(job_id, path)
+    target = dest / name
+    if target.exists() or target.is_symlink(): raise ValueError('Destination exists')
+    h = hashlib.sha256(); size = 0
+    with LOCK:
+        # Reserve destination exclusively; remove only this newly-created file on failure.
+        with target.open('xb') as out:
+            try:
+                with p.open('rb') as src:
+                    while chunk := src.read(1024 * 1024):
+                        size += len(chunk)
+                        if size > MAX_ARTIFACT: raise ValueError('Artifact size limit')
+                        h.update(chunk); out.write(chunk)
+                if h.hexdigest() != expected_sha256: raise ValueError('Artifact SHA256 mismatch')
+            except BaseException:
+                out.close(); target.unlink(missing_ok=True); raise
+        audit('artifact_export', id=job_id, path=path, name=name, sha256=h.hexdigest())
+    return {'name': name, 'sha256': h.hexdigest(), 'bytes': size}
+
+
 if __name__ == '__main__':
     from mcp.server.fastmcp import FastMCP
     mcp = FastMCP('WSL Dev Harness', host='127.0.0.1', port=8769, stateless_http=True, json_response=True)
-    for tool in (server_info,list_projects,list_files,read_file,write_file,git_inspect,run_command,get_job_status,get_job_logs,cancel_job,delete_file,move_file):
+    for tool in (server_info,list_projects,list_files,read_file,write_file,git_inspect,run_command,get_job_status,get_job_logs,cancel_job,delete_file,move_file,inspect_artifact,export_artifact):
         mcp.tool()(tool)
     mcp.run(transport='streamable-http')

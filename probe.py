@@ -9,7 +9,7 @@ async def main():
                 await session.initialize()
                 tools = await session.list_tools()
                 names = {t.name for t in tools.tools}
-                expected = {'server_info','list_projects','list_files','read_file','write_file','git_inspect','run_command','get_job_status','get_job_logs','cancel_job','delete_file','move_file'}
+                expected = {'server_info','list_projects','list_files','read_file','write_file','git_inspect','run_command','get_job_status','get_job_logs','cancel_job','delete_file','move_file','inspect_artifact','export_artifact'}
                 assert expected <= names, names
                 print('MCP tools:', ', '.join(sorted(names)))
                 result = await session.call_tool('list_projects', {})

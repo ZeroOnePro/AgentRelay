@@ -16,3 +16,7 @@ python3 configure.py --project fifa16 --project BudgeBook --project planeat-choi
 Do not use these names on a different computer unless the directories exist. On upgrade from 0.1, the config may not yet exist. Use `--replace` only if intentionally overwriting an existing config.
 
 Troubleshooting: `~/.local/share/wsl-dev-harness/.venv/bin/python ~/.local/share/wsl-dev-harness/probe.py`; inspect `~/.local/state/wsl-dev-harness/server.log`. Tunnel health URL is in `~/.local/share/openai-tunnel/health.url`; `/healthz` and `/readyz` must succeed. Refresh the plugin schema after adding tools. Local HTTP 200 alone does not prove remote tool calls.
+
+## Optional Windows input and output
+
+Create a dedicated directory yourself, for example `/mnt/c/Users/YOUR_USER/Desktop/HarnessOutputs`. Add `--export-directory /mnt/c/Users/YOUR_USER/Desktop/HarnessOutputs` to the configure command. To make one input IPA available in a FIFA16 build, add `--input fifa16:base.ipa:/absolute/path/to/base.ipa`; jobs can read it at `/inputs/base.ipa`. Choose only non-secret inputs. `inspect_artifact` hashes an output of a successful job, and `export_artifact` copies it into the dedicated output directory with an expected SHA256 and no overwrite. This is not a general Windows filesystem mount.

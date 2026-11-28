@@ -14,11 +14,11 @@ ChatGPT → OpenAI Secure MCP Tunnel → WSL MCP server → allowlisted project 
 
 ## Capabilities
 
-12 MCP tools: server_info, list_projects, list_files, read_file, write_file, git_inspect, run_command, get_job_status, get_job_logs, cancel_job, delete_file, move_file. Guarded text edits require SHA256 or NEW; commands run in disposable snapshots with no network, no host credentials, and no changes propagated to the source. Git inspection is read-only. Worker count is calculated at startup from CPU affinity, available memory, disk space, and the configured maximum. It is a sizing heuristic, not a per-process resource limit.
+14 MCP tools: server_info, list_projects, list_files, read_file, write_file, git_inspect, run_command, get_job_status, get_job_logs, cancel_job, delete_file, move_file, inspect_artifact, export_artifact. Guarded text edits require SHA256 or NEW; commands run in disposable snapshots with no network, no host credentials, and no changes propagated to the source. Git inspection is read-only. Worker count is calculated at startup from CPU affinity, available memory, disk space, and the configured maximum. It is a sizing heuristic, not a per-process resource limit.
 
 ## Current limitations
 
-No Git commit/push tool, multi-file atomic patch, Docker socket access, Windows drive access, external dependency network access, automatic startup, automatic self-update, or artifact export. Builds requiring those capabilities are not yet supported. Snapshot directories and logs are retained locally; monitor and prune state manually after jobs stop. Filename secret filters are not comprehensive; only allowlist projects whose readable contents may be sent to ChatGPT. Do not allowlist the harness installation, config or credential directories. See [security](docs/SECURITY.md).
+No Git commit/push tool, multi-file atomic patch, Docker socket access, unrestricted Windows drive access, external dependency network access, automatic startup, or automatic self-update. A local operator may configure a dedicated artifact export folder and explicit read-only input files, including files on a Windows drive. No broad host mounts are allowed. Builds requiring the other capabilities are not yet supported. Snapshot directories and logs are retained locally; monitor and prune state manually after jobs stop. Filename secret filters are not comprehensive; only allowlist projects whose readable contents may be sent to ChatGPT. Do not allowlist the harness installation, config or credential directories. See [security](docs/SECURITY.md).
 
 ## Tests
 

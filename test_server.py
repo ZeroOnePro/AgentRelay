@@ -69,6 +69,25 @@ class HarnessTest(unittest.TestCase):
         with patch.object(s,'JOBS',{'a':{'id':'a','status':'queued'}}),patch.object(s,'CANCEL',{'a':threading.Event()}):
             self.assertTrue(s.cancel_job('a')['cancellation_requested'])
             self.assertTrue(s.CANCEL['a'].is_set())
+    def test_artifact_export_sha_and_no_overwrite(self):
+        work=self.state/'jobs'/'a'/'work';work.mkdir(parents=True)
+        (work/'output.ipa').write_bytes(b'build')
+        dest=self.state/'export';dest.mkdir()
+        with patch.object(s,'JOBS',{'a':{'id':'a','status':'succeeded'}}),patch.object(s,'CONFIG',{'export_directory':str(dest)}):
+            info=s.inspect_artifact('a','output.ipa')
+            with self.assertRaises(ValueError):s.export_artifact('a','output.ipa','game.ipa','bad')
+            self.assertFalse((dest/'game.ipa').exists())
+            s.export_artifact('a','output.ipa','game.ipa',info['sha256'])
+            self.assertEqual((dest/'game.ipa').read_bytes(),b'build')
+            with self.assertRaises(ValueError):s.export_artifact('a','output.ipa','game.ipa',info['sha256'])
+            with self.assertRaises(ValueError):s.export_artifact('a','output.ipa','../game.ipa',info['sha256'])
+    def test_artifact_symlink_and_failed_job(self):
+        work=self.state/'jobs'/'a'/'work';work.mkdir(parents=True)
+        (work/'output.ipa').symlink_to('/etc/passwd')
+        with patch.object(s,'JOBS',{'a':{'id':'a','status':'succeeded'}}):
+            with self.assertRaises(ValueError):s.inspect_artifact('a','output.ipa')
+        with patch.object(s,'JOBS',{'a':{'id':'a','status':'failed'}}):
+            with self.assertRaises(ValueError):s.inspect_artifact('a','output.ipa')
     def test_capacity(self):
         self.assertGreaterEqual(s.worker_capacity(),1)
         self.assertLessEqual(s.worker_capacity(),32)
