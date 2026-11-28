@@ -876,6 +876,21 @@ class UniversalTest(unittest.TestCase):
             cap.assert_called_once()
         self.assertIn('device.ios.crashes',{x['name'] for x in s.capability_catalog()['capabilities']})
 
+    def test_fifa_document_scope_and_ranges(self):
+        s.create_project('fifa16')
+        ops['register_ios_device']('fifa16','a'*40,'fifa')
+        with self.assertRaises(ValueError):s.ios_documents('fifa16','FIFA16_LocalUT.log')
+        ops['register_fifa_diagnostics']()
+        compile(s.IOS_DOCUMENT_WORKER,'<ios-worker>','exec')
+        for project,file,offset in [('Other','FIFA16_LocalUT.log',-1),('fifa16','../private',-1),('fifa16','FIFA16_LocalUT.log',-2)]:
+            with self.assertRaises(ValueError):s.ios_documents(project,file,offset)
+        raw=json.dumps({'status':'captured','size':4,'offset':0,'next_offset':4,'bytes':4,'text':'test'}).encode()
+        with patch.object(s,'ios_connection',return_value={'status':'ready'}),patch.object(s,'ios_capture',return_value=(raw,'exit',0)) as cap:
+            got=s.ios_documents('fifa16','FIFA16_LocalUT.log',0,4)
+            self.assertEqual(got['text'],'test')
+            self.assertEqual(cap.call_args.args[0][-4:],[s.FIFA_DIAGNOSTIC_BUNDLE,'FIFA16_LocalUT.log','0','4'])
+        self.assertNotIn('device.ios.documents',s.agent_tools())
+
     def test_gradle_cache_refresh_atomic_and_offline(self):
         s.create_project('Demo')
         s.PROJECT_CONFIG['Demo']={'java_runtime':True}
