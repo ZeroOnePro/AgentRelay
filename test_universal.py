@@ -1139,3 +1139,56 @@ class RuntimeRegression01110(unittest.TestCase):
             self.assertNotIn('Sensitive',result)
             self.assertNotIn('udid',result)
             with self.assertRaises(ValueError):s.ios_sideloadly_installed('Other')
+
+
+class WirelessRegression01112(unittest.TestCase):
+    def test_lan_connection_never_uses_usb(self):
+        p={'udid':'a'*40}
+        with patch.object(s,'ios_tool',side_effect=lambda x:'/usr/bin/'+x),patch.object(s,'ios_capture',side_effect=[(b'a'*40+b'\n','exit',0),(b'','exit',0)]) as cap:
+            self.assertEqual(s.ios_connection(p,'lan')['status'],'ready')
+            self.assertEqual(cap.call_args_list[0].args[0],['/usr/bin/idevice_id','-n'])
+            self.assertEqual(cap.call_args_list[1].args[0],['/usr/bin/idevicepair','-n','-u','a'*40,'validate'])
+        with patch.object(s,'ios_tool',return_value='/usr/bin/idevice_id'),patch.object(s,'ios_capture',return_value=(b'', 'exit',0)) as cap:
+            self.assertEqual(s.ios_connection(p,'lan')['status'],'device_not_visible')
+            self.assertEqual(cap.call_count,1)
+
+    def test_lan_documents_uses_network_only_worker(self):
+        p={'udid':'a'*40,'process':'fifa','diagnostic_bundle':s.FIFA_DIAGNOSTIC_BUNDLE}
+        raw=json.dumps({'status':'captured','text':'test','bytes':4}).encode()
+        with patch.object(s,'ios_session',return_value=contextlib.nullcontext(p)),patch.object(s,'ios_connection',return_value={'status':'ready'}) as connection,patch.object(s,'ios_capture',return_value=(raw,'exit',0)) as cap,patch.object(s,'audit'):
+            out=s.ios_documents('fifa16','FIFA16_LocalUT.log',0,4,transport='lan')
+            self.assertEqual(out['transport'],'lan')
+            self.assertEqual(out['text'],'test')
+            connection.assert_called_once_with(p,'lan')
+            worker=cap.call_args.args[0][3]
+            compile(worker,'<network-worker>','exec')
+            self.assertIn('idevice_new_with_options',worker)
+            self.assertIn('udid.encode(),2)',worker)
+            self.assertNotIn('fn(lib,"idevice_new",',worker)
+            with self.assertRaises(ValueError):s.ios_documents('fifa16','save.db',0,4,'lan')
+
+    def test_lan_syslog_preserves_filter_and_network_only(self):
+        p={'udid':'a'*40,'process':'fifa'}
+        raw=b'Nov 29 02:00:00 fifa[12] hello\nNov 29 02:00:00 other[13] no\n'
+        with patch.object(s,'ios_session',return_value=contextlib.nullcontext(p)),patch.object(s,'ios_connection',return_value={'status':'ready'}),patch.object(s,'ios_tool',return_value='/usr/bin/idevicesyslog'),patch.object(s,'ios_capture',return_value=(raw,'duration',-9)) as cap,patch.object(s,'audit'):
+            out=s.ios_syslog('fifa16',transport='lan')
+            self.assertEqual(out['transport'],'lan')
+            self.assertEqual(out['lines'],1)
+            self.assertNotIn('other',out['log'])
+            self.assertIn('-n',cap.call_args.args[0])
+            with self.assertRaises(ValueError):s.ios_syslog('Demo',transport='lan')
+
+    def test_sideloadly_wifi_prepare_independent_of_usb(self):
+        import hashlib,plistlib,zipfile
+        with tempfile.TemporaryDirectory() as tmp:
+            ipa=Path(tmp)/'trial.ipa'
+            with zipfile.ZipFile(ipa,'w') as z:z.writestr('Payload/fifa.app/Info.plist',plistlib.dumps({'CFBundleExecutable':'fifa'}))
+            expected=hashlib.sha256(ipa.read_bytes()).hexdigest()
+            with patch.object(s,'broker_host_dir',return_value=contextlib.nullcontext(1)),patch.object(s,'broker_open_read',side_effect=lambda *a:ipa.open('rb')),patch.object(s,'ios_status') as usb,patch.object(s,'ios_install_start') as install,patch.object(s,'audit'):
+                out=s.ios_sideloadly_prepare('fifa16','HarnessOutputs/FIFA16_Offline_Test134.ipa',expected,'wifi')
+                self.assertEqual(out['transport'],'wifi')
+                self.assertFalse(out['installed'])
+                self.assertFalse(out['windows_wifi_verified'])
+                self.assertFalse(out['usb_required'])
+                usb.assert_not_called()
+                install.assert_not_called()

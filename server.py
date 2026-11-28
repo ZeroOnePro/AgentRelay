@@ -213,7 +213,7 @@ def deployment_activity():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.11', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.12', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -3952,12 +3952,14 @@ def ios_session(project):
         with deployment_admission():yield p
     finally:IOS_LOCK.release()
 
-def ios_connection(policy):
-    raw,reason,rc=ios_capture([ios_tool('idevice_id'),'-l'],3,8192)
+def ios_connection(policy,transport='usb'):
+    if transport not in ('usb','lan'):raise ValueError('Unknown device transport')
+    net=['-n'] if transport=='lan' else []
+    raw,reason,rc=ios_capture([ios_tool('idevice_id'),'-n' if net else '-l'],3,8192)
     if rc!=0 or reason!='exit':return {'connected':False,'paired':False,'status':'enumeration_failed'}
     ids={x.strip().casefold() for x in raw.decode('ascii','replace').splitlines() if IOS_UDID.fullmatch(x.strip())}
     if policy['udid'].casefold() not in ids:return {'connected':False,'paired':False,'status':'device_not_visible'}
-    _,reason,rc=ios_capture([ios_tool('idevicepair'),'-u',policy['udid'],'validate'],4,8192)
+    _,reason,rc=ios_capture([ios_tool('idevicepair'),*net,'-u',policy['udid'],'validate'],4,8192)
     return {'connected':True,'paired':rc==0 and reason=='exit','status':'ready' if rc==0 and reason=='exit' else 'pairing_required'}
 
 def ios_status(project: str):
@@ -3966,20 +3968,29 @@ def ios_status(project: str):
     audit('ios_status',project=project,status=result['status'])
     return result
 
-def ios_syslog(project: str,seconds: int=10,limit: int=32768):
+def ios_lan_status(project: str):
+    """Check the exact registered iPhone over LAN only, never USB or IP scanning."""
+    if project!='fifa16':raise ValueError('LAN diagnostics are scoped to FIFA16')
+    with ios_session(project) as p:result=ios_connection(p,'lan')
+    return {**result,'transport':'lan'}
+
+
+def ios_syslog(project: str,seconds: int=10,limit: int=32768,transport: str='usb'):
     """Collect a short, bounded syslog sample only from the locally approved app process."""
+    if transport not in ('usb','lan') or (transport=='lan' and project!='fifa16'):raise ValueError('Invalid scoped diagnostic transport')
     if type(seconds) is not int or not 1<=seconds<=15 or type(limit) is not int or not 1024<=limit<=65536:raise ValueError('iOS log limits: 1–15 seconds, 1024–65536 bytes')
     with ios_session(project) as p:
-        connection=ios_connection(p)
-        if connection['status']!='ready':return connection
-        raw,reason,rc=ios_capture([ios_tool('idevicesyslog'),'-u',p['udid'],'-p',p['process'],'-x'],seconds,limit)
+        connection=ios_connection(p,'lan') if transport=='lan' else ios_connection(p)
+        if connection['status']!='ready':return {**connection,'transport':'lan'} if transport=='lan' else connection
+        net=['-n'] if transport=='lan' else []
+        raw,reason,rc=ios_capture([ios_tool('idevicesyslog'),*net,'-u',p['udid'],'-p',p['process'],'-x'],seconds,limit)
         # The tool filters by process; independently require the app's process header.
         # Never return connection banners, other processes, or an incomplete last line.
         header=re.compile(r'^(?:[A-Za-z]{3}\s+\d{1,2}\s+\d\d:\d\d:\d\d(?:\.\d+)?\s+)(?:\S+\s+)?'+re.escape(p['process'])+r'(?:\([^)\r\n]*\))?\[\d+\](?:\s|:)')
         lines=[line.replace(p['udid'],'[device]') for line in raw.decode('utf-8','replace').splitlines(keepends=True) if line.endswith('\n') and header.match(line)]
         result={'status':'captured' if lines else ('capture_failed' if reason=='exit' and rc!=0 else 'no_matching_lines'),'process':p['process'],'duration_seconds':seconds,'capture_end':reason,'lines':len(lines),'log':''.join(lines)}
     audit('ios_syslog',project=project,lines=result['lines'],status=result['status'])
-    return result
+    return {**result,'transport':'lan'} if transport=='lan' else result
 
 def ios_crash_matches(raw,process):
     # Apple .ips header or legacy .crash Process line. Filenames alone are not authority.
@@ -4023,17 +4034,26 @@ FIFA_DIAGNOSTIC_BUNDLE='store.ipa.ios.fifaworld.5Y369ZA474'
 FIFA_DIAGNOSTIC_FILES={'FIFA16_LocalUT.log','FIFA16_MatchAssetProfile.tsv'}
 IOS_DOCUMENT_WORKER="import ctypes as c, json, sys, os\nP=c.c_void_p; S=c.c_char_p; U=c.c_uint64; I=c.c_int64; N=c.c_uint32\nudid, bundle, name, offset, limit=sys.argv[1:]\noffset=int(offset);limit=int(limit)\nassert bundle==\"store.ipa.ios.fifaworld.5Y369ZA474\"\nassert name in (\"FIFA16_LocalUT.log\",\"FIFA16_MatchAssetProfile.tsv\")\nassert -1<=offset<2**63 and 1<=limit<=65536\ndef emit(**v): print(json.dumps(v,ensure_ascii=True))\ntry:\n    lib=c.CDLL(\"libimobiledevice-1.0.so.6\")\n    plist=c.CDLL(\"libplist-2.0.so.4\")\nexcept OSError:\n    emit(status=\"library_unavailable\");sys.exit(0)\ndef fn(l,n,args,ret=c.c_int):\n    f=getattr(l,n);f.argtypes=args;f.restype=ret;return f\nnew=fn(lib,\"idevice_new\",[c.POINTER(P),S])\nfree=fn(lib,\"idevice_free\",[P])\nstart=fn(lib,\"house_arrest_client_start_service\",[P,c.POINTER(P),S])\nsend=fn(lib,\"house_arrest_send_command\",[P,S,S])\nresult=fn(lib,\"house_arrest_get_result\",[P,c.POINTER(P)])\nhfree=fn(lib,\"house_arrest_client_free\",[P])\nitem=fn(plist,\"plist_dict_get_item\",[P,S],P)\npfree=fn(plist,\"plist_free\",[P],None)\nafcnew=fn(lib,\"afc_client_new_from_house_arrest_client\",[P,c.POINTER(P)])\nafcfree=fn(lib,\"afc_client_free\",[P])\nfopen=fn(lib,\"afc_file_open\",[P,S,c.c_int,c.POINTER(U)])\nfclose=fn(lib,\"afc_file_close\",[P,U])\nseek=fn(lib,\"afc_file_seek\",[P,U,I,c.c_int])\ntell=fn(lib,\"afc_file_tell\",[P,U,c.POINTER(U)])\nread=fn(lib,\"afc_file_read\",[P,U,P,N,c.POINTER(N)])\ninfo=fn(lib,\"afc_get_file_info\",[P,S,c.POINTER(c.POINTER(S))])\ninfofree=fn(lib,\"afc_dictionary_free\",[c.POINTER(S)])\ndev=P()\nif new(c.byref(dev),udid.encode()):\n    emit(status=\"device_open_failed\");sys.exit(0)\ntry:\n    for cmd,path in ((b\"VendDocuments\",name),(b\"VendContainer\",\"Documents/\"+name)):\n        house=P();afc=P();reply=P();handle=U();opened=False\n        try:\n            if start(dev,c.byref(house),b\"WSLDevHarness\") or send(house,cmd,bundle.encode()) or result(house,c.byref(reply)) or not reply:continue\n            if item(reply,b\"Error\") or not item(reply,b\"Status\"):continue\n            if afcnew(house,c.byref(afc)):continue\n            path=path.encode()\n            attrs=c.POINTER(S)()\n            rc=info(afc,path,c.byref(attrs))\n            if rc or not attrs:\n                emit(status=\"file_unavailable\",afc_error=rc);break\n            try:\n                fields={}\n                for i in range(0,128,2):\n                    if not attrs[i] or not attrs[i+1]:break\n                    fields[attrs[i]]=attrs[i+1]\n                if fields.get(b\"st_ifmt\")!=b\"S_IFREG\":\n                    emit(status=\"not_regular_file\");break\n            finally:infofree(attrs)\n            rc=fopen(afc,path,1,c.byref(handle))\n            if rc:\n                emit(status=\"file_unavailable\",afc_error=rc);break\n            opened=True\n            size=U()\n            if seek(afc,handle,0,2) or tell(afc,handle,c.byref(size)):\n                emit(status=\"seek_failed\");break\n            pos=max(0,size.value-limit) if offset==-1 else offset\n            if pos>size.value:\n                emit(status=\"offset_invalid\",size=size.value);break\n            if seek(afc,handle,pos,0):\n                emit(status=\"seek_failed\");break\n            data=bytearray()\n            while len(data)<min(limit,size.value-pos):\n                amount=min(16384,limit-len(data),size.value-pos-len(data))\n                buf=c.create_string_buffer(amount);got=N()\n                if read(afc,handle,buf,amount,c.byref(got)) or got.value>amount:\n                    emit(status=\"read_failed\");break\n                if not got.value:\n                    emit(status=\"file_changed\");break\n                data.extend(buf.raw[:got.value])\n            else:\n                emit(status=\"captured\",size=size.value,offset=pos,next_offset=pos+len(data),bytes=len(data),text=data.decode(\"utf-8\",\"replace\"))\n            break\n        finally:\n            if opened:fclose(afc,handle)\n            if afc:afcfree(afc)\n            if reply:pfree(reply)\n            if house:hfree(house)\n    else:emit(status=\"app_access_denied\")\nfinally:free(dev)\n"
 
-def ios_documents(project: str, file: str, offset: int=-1, limit: int=65536):
+# Select network transport only. Never fall back to idevice_new (USB).
+IOS_LAN_DOCUMENT_WORKER=IOS_DOCUMENT_WORKER.replace(
+    'new=fn(lib,"idevice_new",[c.POINTER(P),S])',
+    'new=fn(lib,"idevice_new_with_options",[c.POINTER(P),S,c.c_int])'
+).replace('if new(c.byref(dev),udid.encode()):','if new(c.byref(dev),udid.encode(),2):')
+
+
+def ios_documents(project: str, file: str, offset: int=-1, limit: int=65536,transport: str='usb'):
     """Read only an explicitly locally authorized FIFA16 diagnostic file, by byte range."""
-    if project!='fifa16' or file not in FIFA_DIAGNOSTIC_FILES or type(offset) is not int or not -1<=offset<2**63 or type(limit) is not int or not 1<=limit<=65536:
+    if transport not in ('usb','lan') or project!='fifa16' or file not in FIFA_DIAGNOSTIC_FILES or type(offset) is not int or not -1<=offset<2**63 or type(limit) is not int or not 1<=limit<=65536:
         raise ValueError('Invalid scoped diagnostic file or range')
     with ios_session(project) as p:
         if p.get('diagnostic_bundle')!=FIFA_DIAGNOSTIC_BUNDLE or p['process']!='fifa':
             raise ValueError('App diagnostics require separate local approval')
-        connection=ios_connection(p)
-        if connection['status']!='ready':return connection
+        connection=ios_connection(p,'lan') if transport=='lan' else ios_connection(p)
+        if connection['status']!='ready':return {**connection,'transport':'lan'} if transport=='lan' else connection
         import sys
-        raw,reason,rc=ios_capture([sys.executable,'-I','-c',IOS_DOCUMENT_WORKER,p['udid'],FIFA_DIAGNOSTIC_BUNDLE,file,str(offset),str(limit)],15,524288)
+        worker=IOS_LAN_DOCUMENT_WORKER if transport=='lan' else IOS_DOCUMENT_WORKER
+        if transport=='lan' and ('idevice_new_with_options' not in worker or 'udid.encode(),2)' not in worker):raise ValueError('Network-only worker unavailable')
+        raw,reason,rc=ios_capture([sys.executable,'-I','-c',worker,p['udid'],FIFA_DIAGNOSTIC_BUNDLE,file,str(offset),str(limit)],15,524288)
         if reason!='exit' or rc!=0:return {'status':'capture_incomplete'}
         try:result=json.loads(raw)
         except ValueError:return {'status':'capture_incomplete'}
@@ -4043,7 +4063,7 @@ def ios_documents(project: str, file: str, offset: int=-1, limit: int=65536):
             result['text']=re.sub(re.escape(p['udid']),'[device]',result['text'],flags=re.I)
         result['file']=file
     audit('ios_documents',project=project,file=file,status=result['status'],bytes=result.get('bytes',0))
-    return result
+    return {**result,'transport':'lan'} if transport=='lan' else result
 
 
 # Locally enabled, single-app update broker. No account login or unsigned install.
@@ -4266,8 +4286,9 @@ def ios_install_status(request_id: str):
         record.update(status='interrupted',percent=None,reason='Server restarted; never automatically retry installation')
     return record
 
-def ios_sideloadly_prepare(project: str,path: str,expected_sha256: str):
-    """Verify an exact exported FIFA IPA for external Sideloadly; never sign or install."""
+def ios_sideloadly_prepare(project: str,path: str,expected_sha256: str,transport: str='usb'):
+    """Verify an exact exported FIFA IPA for external Sideloadly USB or Wi-Fi; never sign or install."""
+    if transport not in ('usb','wifi'):raise ValueError('Invalid Sideloadly transport')
     if project!='fifa16' or not re.fullmatch(r'HarnessOutputs/FIFA16_Offline_Test[0-9]+[A-Za-z0-9_.-]*\.ipa',path) or not re.fullmatch(r'[a-f0-9]{64}',expected_sha256):
         raise ValueError('Only an exact FIFA HarnessOutputs IPA is permitted')
     parts=broker_path_parts(path)
@@ -4280,6 +4301,15 @@ def ios_sideloadly_prepare(project: str,path: str,expected_sha256: str):
         after=os.fstat(source.fileno())
         if (before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=(after.st_size,after.st_mtime_ns,after.st_ctime_ns):
             raise ValueError('IPA changed during verification')
+    if transport=='wifi':
+        # Windows discovery is not observable through WSL. Do not gate handoff
+        # on USB visibility or mistake Linux LAN discovery for Sideloadly readiness.
+        result={'status':'awaiting_external_install','provider':'sideloadly','transport':'wifi',
+                'path':path,'sha256':sha,'bytes':before.st_size,'installed':False,
+                'windows_wifi_verified':False,'usb_required':False,
+                'note':'Initial iTunes Wi-Fi sync pairing required. Open this exact IPA in Windows Sideloadly, choose the Wi-Fi device, retain the existing Apple/bundle identity, enable refresh and Start. New IPA installation is an external action.'}
+        audit('ios_sideloadly_wifi_prepare',project=project,path=path,sha256=sha)
+        return result
     device=ios_status(project)
     audit('ios_sideloadly_prepare',project=project,path=path,sha256=sha,status=device['status'])
     return {'status':'awaiting_external_install','provider':'sideloadly','path':path,'sha256':sha,'bytes':before.st_size,
@@ -4428,7 +4458,7 @@ def capability_registry():
         'artifact.inspect':inspect_artifact,'artifact.export':export_artifact,
         'broker.status':broker_status,'broker.request_status':broker_status_request,'host.list':host_list,'host.inspect':host_inspect,'host.read':host_read,'host.create':host_create,'host.import':host_import,'host.export':host_export,'job.run_with_host_inputs':run_with_host_inputs,'host.request':host_request,'host.replace_request':host_replace_request,'git.conflicts':git_conflicts,'git.resolve_request':git_resolve_request,'git.remote.refs':git_remote_refs,'git.remote.fetch':git_remote_fetch,'git.remote.drift':git_remote_drift,'git.remote.request':git_remote_request,
         'docker.request':request_docker_build,'docker.status':get_docker_build_status,
-        'device.ios.status':ios_status,'device.ios.syslog':ios_syslog,'device.ios.crashes':ios_crashes,'device.ios.documents':ios_documents,'device.ios.sideloadly.prepare':ios_sideloadly_prepare,'device.ios.sideloadly.installed':ios_sideloadly_installed,'device.ios.install.start':ios_install_start,'device.ios.install.status':ios_install_status,'device.ios.install.readiness':ios_install_readiness,'device.ios.install.refresh':ios_install_refresh,'gradle.cache.status':gradle_cache_status,'gradle.cache.request':gradle_cache_request,
+        'device.ios.status':ios_status,'device.ios.lan.status':ios_lan_status,'device.ios.syslog':ios_syslog,'device.ios.crashes':ios_crashes,'device.ios.documents':ios_documents,'device.ios.sideloadly.prepare':ios_sideloadly_prepare,'device.ios.sideloadly.installed':ios_sideloadly_installed,'device.ios.install.start':ios_install_start,'device.ios.install.status':ios_install_status,'device.ios.install.readiness':ios_install_readiness,'device.ios.install.refresh':ios_install_refresh,'gradle.cache.status':gradle_cache_status,'gradle.cache.request':gradle_cache_request,
         'terminal.run':run_terminal,'terminal.write':terminal_write,'terminal.resize':terminal_resize
     }
 
