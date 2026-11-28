@@ -149,6 +149,7 @@ class HarnessTest(unittest.TestCase):
         for directory,exe in [('jdk','java'),('gradle','gradle')]:
             (base/directory/'bin').mkdir(parents=True)
             (base/directory/'bin'/exe).write_text('runtime')
+            (base/directory/'bin'/exe).chmod(0o700)
         (base/'dependency-cache').mkdir()
         with patch.object(s.Path,'home',return_value=home),patch.object(s,'PROJECT_CONFIG',{'demo':{'java_runtime':True}}):
             mounts,env=s.java_runtime_args('demo')

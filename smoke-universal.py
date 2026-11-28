@@ -19,9 +19,9 @@ async def integration(port,root):
         async with streamablehttp_client(f'http://127.0.0.1:{port}/mcp') as (r,w,_):
             async with ClientSession(r,w) as session:
                 await session.initialize()
-                async def call(name,**args):
-                    result=await session.call_tool(name,args)
-                    if result.isError:raise RuntimeError((name,result.content))
+                async def call(tool,**args):
+                    result=await session.call_tool(tool,args)
+                    if result.isError:raise RuntimeError((tool,result.content))
                     v=result.structuredContent
                     if v is None:v=json.loads(result.content[0].text)
                     if isinstance(v,dict) and set(v)=={'result'}:v=v['result']
@@ -35,10 +35,14 @@ async def integration(port,root):
                             return result
                     raise TimeoutError(job)
                 info=await call('server_info')
-                assert info['version']=='0.6.1',info
-                assert len((await session.list_tools()).tools)==42
+                assert info['version']=='0.7.0',info
+                assert len((await session.list_tools()).tools)==44
+                catalog=await call('capability_catalog')
+                assert catalog['contract_version']==1
+                assert 'workflow.start' in {x['name'] for x in catalog['capabilities']}
+                async def invoke(capability,**args):return await call('invoke_capability',name=capability,arguments=args)
                 name='UniversalSmoke'
-                created=await call('create_project',name=name,description='Disposable integration project')
+                created=await invoke('workspace.create',name=name,description='Disposable integration project')
                 assert created['created'] and (root/name).is_dir()
                 task=await call('create_task',project=name,goal='Implement a new feature',steps=['Python tests','JS tests','Web integration'])
                 files={'app.py':'def add(a,b):\n    return a+b\n',
@@ -50,7 +54,7 @@ async def integration(port,root):
                 for path,content in files.items():
                     written=await call('write_file',project=name,path=path,text=content,expected_sha256='NEW')
                     hashes.append({'path':path,'expected_sha256':written['sha256']})
-                profile=await call('project_profile',project=name)
+                profile=await invoke('workspace.profile',project=name)
                 assert {p['stack'] for p in profile['stacks']}=={'python','javascript'},profile
                 for i,stack in enumerate(('python','javascript')):
                     job=await call('run_project_action',project=name,stack=stack,action='test',timeout_seconds=60)
@@ -63,15 +67,25 @@ async def integration(port,root):
                 commit=await call('git_commit_branch',project=name,branch='harness/universal-smoke',expected_head=created['head'],message='Add tested smoke feature',files=hashes)
                 assert commit['parent']==created['head'] and not commit['pushed']
                 print('PASS new project -> Python and JavaScript feature -> actual isolated tests -> HTTP -> task evidence -> Git commit',flush=True)
-                return task['id']
+                workflow=await invoke('workflow.start',project=name,goal='Independent workflow smoke',steps=[{'id':'python','commands':[['python3','-m','unittest','discover']]},{'id':'javascript','commands':[['npm','test']]},{'id':'finish','depends_on':['python','javascript'],'commands':[['python3','-c','print("DAG_PASS")']]}])
+                wid=workflow['id']
+                for _ in range(100):
+                    workflow=await invoke('workflow.status',workflow_id=wid)
+                    if workflow['status']!='running':break
+                    await asyncio.sleep(.5)
+                assert workflow['status']=='succeeded',workflow
+                assert all(x['status']=='succeeded' and x['job_id'] for x in workflow['steps']),workflow
+                print('PASS stable dispatcher and independent DAG workflow',flush=True)
+                return task['id'],wid
 
 
-async def verify_recovery(port,task_id):
+async def verify_recovery(port,ids):
+    task_id,wid=ids
     async with asyncio.timeout(30):
         async with streamablehttp_client(f'http://127.0.0.1:{port}/mcp') as (r,w,_):
             async with ClientSession(r,w) as session:
                 await session.initialize()
-                for tool,args in [('project_profile',{'project':'UniversalSmoke'}),('get_task',{'task_id':task_id})]:
+                for tool,args in [('project_profile',{'project':'UniversalSmoke'}),('get_task',{'task_id':task_id}),('invoke_capability',{'name':'workflow.status','arguments':{'workflow_id':wid}})]:
                     result=await session.call_tool(tool,args)
                     assert not result.isError,result
     print('PASS temporary server restart: dynamic project and task recovered',flush=True)

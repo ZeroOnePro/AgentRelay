@@ -73,11 +73,11 @@ def register_input(config,project,label,path,expected):
     return p
 
 
-def approve_java_source(config,project,relative,expected):
-    # Exact reviewed source only; no access to other denied files is granted.
+def approve_source(config,project,relative,expected,legacy=False):
     import server
-    if not server.reviewed_java_path(relative):
-        raise ValueError('Not an eligible credential-named Java source path')
+    eligible=server.reviewed_java_path if legacy else server.reviewed_source_path
+    if not eligible(relative):
+        raise ValueError('Not an eligible source filename false positive')
     c=json.loads(config.read_text())
     if project not in c.get('projects',{}):raise ValueError('Project not allowlisted')
     root=Path(c['workspace']).expanduser()/project
@@ -86,13 +86,42 @@ def approve_java_source(config,project,relative,expected):
         raise ValueError('Symlinks not permitted')
     st=p.stat()
     if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_size>server.MAX_FILE:
-        raise ValueError('Expected a small regular Java source')
+        raise ValueError('Expected a small regular source file')
     data=p.read_bytes()
     if b'\0' in data or server.digest(data)!=expected:raise ValueError('Reviewed source hash mismatch')
     data.decode('utf-8')
-    c['projects'][project].setdefault('reviewed_java_sources',{})[relative]=expected
+    key='reviewed_java_sources' if legacy else 'reviewed_sources'
+    c['projects'][project].setdefault(key,{})[relative]=expected
     atomic_json(config,c)
     return p
+
+
+def approve_java_source(config,project,relative,expected):
+    return approve_source(config,project,relative,expected,legacy=True)
+
+
+def register_runtime_profile(project,name,spec_path):
+    """Register an already operator-prepared toolchain in the dedicated staging tree."""
+    import server
+    server.recover_projects()
+    identity=server.dynamic_identity(server.project_root(project))
+    source=regular_input(spec_path)
+    if source.stat().st_size>65536:raise ValueError('Profile JSON too large')
+    spec=json.loads(source.read_text())
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}',name) or not server.allowed(name):
+        raise ValueError('Invalid runtime profile name')
+    folder=server.STATE/'runtime-profiles';path=folder/(project+'.json')
+    if folder.is_symlink() or path.is_symlink():raise ValueError('Unsafe runtime record')
+    old=json.loads(path.read_text()) if path.exists() else {'project':project,'identity':identity,'profiles':{}}
+    if old.get('project')!=project or old.get('identity')!=identity:raise ValueError('Project identity changed')
+    if name in old['profiles']:raise ValueError('Profile already registered; use a new versioned name')
+    candidate={**old['profiles'],name:spec}
+    existing=server.runtime_profiles(project)
+    if name in existing:raise ValueError('Profile name already active')
+    # Validate the merged declaration before publication. No executable is run.
+    server.runtime_profile_args(project,{**existing,name:spec})
+    atomic_json(path,{'project':project,'identity':identity,'profiles':candidate})
+    return {'project':project,'profile':name,'registered':True,'restart_required':False}
 
 
 def locked_requirements(text):
@@ -421,6 +450,8 @@ def main():
     g.add_argument('--dependency-request-status',metavar='REQUEST_ID',help='Review exact request metadata without network access')
     g.add_argument('--npm-bundle',nargs=4,metavar=('PACKAGE_JSON','LOCK','NEW_ZIP','LOCK_SHA256'))
     g.add_argument('--register-input',nargs=4,metavar=('PROJECT','LABEL','FILE','SHA256'))
+    g.add_argument('--register-runtime-profile',nargs=3,metavar=('PROJECT','PROFILE_NAME','PROFILE_JSON'),help='Register an already staged, locally reviewed toolchain declaration')
+    g.add_argument('--approve-source',nargs=3,metavar=('PROJECT','REVIEWED_PATH','SHA256'),help='Explicit local approval of exact reviewed source code bytes')
     g.add_argument('--approve-java-source',nargs=3,metavar=('PROJECT','REVIEWED_PATH','SHA256'),help='Explicit local approval of exact reviewed Java source bytes for offline snapshots only')
     g.add_argument('--wheelhouse',nargs=2,metavar=('LOCK','NEW_ZIP'))
     g.add_argument('--boot-record',action='store_true')
@@ -452,6 +483,11 @@ def main():
             print('Registered read-only input:',path)
             print('Deploy/restart after active jobs finish to load updated configuration.')
             return 0
+        if a.register_runtime_profile:
+            print(json.dumps(register_runtime_profile(*a.register_runtime_profile),indent=2));return 0
+        if a.approve_source:
+            print('Approved exact reviewed source:',approve_source(CONF,*a.approve_source))
+            print('Reload configuration after active jobs finish.');return 0
         if a.approve_java_source:
             path=approve_java_source(CONF,*a.approve_java_source)
             print('Approved exact reviewed Java source for sandbox snapshots:',path)

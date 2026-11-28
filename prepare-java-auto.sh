@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # Locate an already installed JDK and matching cached Gradle. No downloads.
-PROJECT=${1:-BudgeBook}
+[[ $# -eq 1 ]] || { echo 'Usage: bash prepare-java-auto.sh PROJECT' >&2; exit 1; }
+PROJECT=$1
 CONF="$HOME/.config/wsl-dev-harness/config.json"
 WORK=$(python3 - "$CONF" "$PROJECT" <<'PY'
 import json,sys

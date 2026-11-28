@@ -166,4 +166,85 @@ class UniversalTest(unittest.TestCase):
             self.assertEqual(argv[-1],commit+':refs/heads/main')
             self.assertNotIn('--force',argv)
 
+
+    def test_generic_runtime_profile_non_java_and_registration(self):
+        s.create_project('NovelStack')
+        home=Path(self.tmp.name)/'home'
+        runtime=home/'.local/share/wsl-dev-harness-runtime/NovelStack/custom-1'
+        (runtime/'bin').mkdir(parents=True)
+        exe=runtime/'bin'/'custom-tool';exe.write_text('#!/bin/sh\nexit 0\n');exe.chmod(0o700)
+        spec=Path(self.tmp.name)/'profile.json'
+        spec.write_text(json.dumps({'bins':['bin'],'executables':['custom-tool'],'env':{'CUSTOM_HOME':'/toolchains/custom-1'}}))
+        with patch.object(s.Path,'home',return_value=home):
+            result=ops['register_runtime_profile']('NovelStack','custom-1',str(spec))
+            self.assertFalse(result['restart_required'])
+            mounts,env,tools=s.runtime_profile_args('NovelStack')
+            self.assertIn('/toolchains/custom-1',mounts)
+            self.assertIn('CUSTOM_HOME',env)
+            self.assertEqual(tools,['custom-tool'])
+            self.assertEqual(s.runtime_inventory('NovelStack')['profiles'],['custom-1'])
+            for invalid in [{'bins':['../escape']},{'bins':['bin'],'executables':['nonexistent']},{'env':{'PATH':'/tmp/evil'}},{'env':{'CUSTOM_HOME':'/home/other'}}]:
+                with self.subTest(invalid=invalid),self.assertRaises(ValueError):
+                    s.runtime_profile_args('NovelStack',{'custom-1':invalid})
+            exe.unlink();exe.symlink_to('/usr/bin/python3')
+            with self.assertRaises(ValueError):s.runtime_profile_args('NovelStack')
+
+    def test_reviewed_source_policy_is_not_language_specific(self):
+        p=self.root/'Src';p.mkdir();(p/'lib').mkdir()
+        rel='lib/ApiCredentials.ts'
+        source=p/rel;source.write_text('export interface ApiCredentials {}')
+        h=s.digest(source.read_bytes())
+        s.snapshot(p,self.root/'approved',reviewed_sources={rel:h})
+        self.assertEqual((self.root/'approved'/rel).read_text(),source.read_text())
+        self.assertFalse(s.reviewed_source_path('.ssh/ApiCredentials.ts'))
+        self.assertFalse(s.reviewed_source_path('lib/secrets.txt'))
+        self.assertFalse(s.reviewed_source_path('lib/id_rsa.py'))
+        self.assertFalse(s.reviewed_source_path('lib/credentials.pem'))
+        self.assertFalse(s.reviewed_source_path('../ApiCredentials.ts'))
+
+    def test_capability_dispatch_is_explicit_and_stable(self):
+        s.create_project('Demo')
+        catalog=s.capability_catalog()
+        self.assertEqual(catalog['contract_version'],1)
+        self.assertIn('workflow.start',{x['name'] for x in catalog['capabilities']})
+        self.assertEqual(s.invoke_capability('workspace.list',{}),['Demo'])
+        self.assertEqual(s.invoke_capability('runtime.inventory',{'project':'Demo'})['executables'],[])
+        for name,args in [('__import__',{}),('os.system',{}),('workspace.profile',{'project':'Demo','extra':True}),('workspace.profile',{})]:
+            with self.subTest(name=name,args=args),self.assertRaises(ValueError):s.invoke_capability(name,args)
+
+    def test_workflow_dag_executes_ready_steps_and_blocks_dependents(self):
+        s.create_project('Demo')
+        steps=[{'id':'A','commands':[['python3','-V']]},{'id':'B','commands':[['python3','-V']]},
+               {'id':'C','commands':[['python3','-V']],'depends_on':['A']},
+               {'id':'D','commands':[['python3','-V']],'depends_on':['B']}]
+        with patch.object(s.shutil,'which',return_value='/usr/bin/bwrap'):
+            plan=s.workflow_plan('Demo',steps)
+        wid='f'*32
+        s.workflow_save({'id':wid,'project':'Demo','status':'running','goal':'test','steps':plan})
+        ids=iter(['a'*32,'b'*32,'c'*32])
+        def submit(project,commands,*args):
+            jid=next(ids);s.JOBS[jid]={'id':jid,'project':project,'status':'queued'}
+            return s.JOBS[jid]
+        with patch.object(s,'run_pipeline',side_effect=submit):
+            out=s.workflow_tick(wid)
+            self.assertEqual([x['status'] for x in out['steps']],['submitted','submitted','pending','pending'])
+            s.JOBS['a'*32]['status']='succeeded';s.JOBS['b'*32]['status']='failed'
+            out=s.workflow_tick(wid)
+            self.assertEqual([x['status'] for x in out['steps']],['succeeded','failed','submitted','blocked'])
+            s.JOBS['c'*32]['status']='succeeded'
+            self.assertEqual(s.workflow_tick(wid)['status'],'failed')
+        self.assertEqual(s.workflow_list('Demo')[0]['id'],wid)
+
+    def test_workflow_restart_preserves_evidence_no_replay(self):
+        s.create_project('Demo');wid='e'*32
+        jid='a'*32;s.JOBS[jid]={'id':jid,'project':'Demo','status':'interrupted'}
+        s.workflow_save({'id':wid,'project':'Demo','status':'running','steps':[{'id':'A','status':'submitted','job_id':jid},{'id':'B','status':'pending'}]})
+        with patch.object(s,'run_pipeline') as run:
+            s.recover_workflows()
+            run.assert_not_called()
+        result=s.workflow_get(wid)
+        self.assertEqual(result['status'],'interrupted')
+        self.assertEqual(result['steps'][0]['status'],'interrupted')
+        self.assertEqual(result['steps'][1]['status'],'pending')
+
 if __name__=='__main__':unittest.main()

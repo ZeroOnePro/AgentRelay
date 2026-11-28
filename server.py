@@ -186,7 +186,7 @@ def recover_jobs():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.6.1', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'exact locally approved release only'}
+    return {'name': 'wsl-dev-harness', 'version': '0.7.0', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'exact locally approved release only', 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': False}
 
 
 def list_projects():
@@ -310,11 +310,15 @@ def project_profile(project: str, directory: str = '.'):
     available={}
     for tool in sorted({t for p in plans for t in p['tools']}):
         available[tool]=bool(shutil.which(tool,path='/usr/bin:/bin'))
-    if PROJECT_CONFIG.get(project,{}).get('java_runtime'):
-        available.update(java=True,gradle=True)
+    runtime_error=None
+    try:
+        _,_,provided=runtime_profile_args(project)
+        available.update({tool:True for tool in provided})
+    except (ValueError,OSError) as exc:runtime_error=str(exc)
     return {'project':project,'directory':directory,'stacks':plans,'system_tools':available,
             'managed':project in DYNAMIC_PROJECTS,'network':'disabled in jobs',
             'input_labels':sorted(PROJECT_CONFIG.get(project,{}).get('inputs',{})),
+            'runtime_error':runtime_error,
             'note':'Plans are suggestions; custom test commands and unavailable dependencies require explicit selection.'}
 
 
@@ -633,14 +637,35 @@ def git_inspect(project: str, mode: str = 'status'):
     return {'exit_code': r.returncode, 'output': data[:MAX_FILE].decode('utf-8', 'replace'), 'truncated': len(data)>MAX_FILE}
 
 
-def reviewed_java_path(relative):
+SOURCE_EXTENSIONS={'.py','.js','.jsx','.ts','.tsx','.java','.kt','.kts','.c','.cc','.cpp','.h','.hpp','.cs','.go','.rs','.rb','.lua','.swift','.scala','.sh'}
+
+
+def reviewed_source_path(relative):
+    """Local exact-byte exception for source-code filename false positives, never denied directories or key files."""
+    if not isinstance(relative,str):return False
     p=Path(relative)
-    # Local opt-in only for Java source names that trigger the credentials heuristic.
-    # Never permit a denied directory, a key file, or a general secret exception.
-    return (not p.is_absolute() and len(p.parts)>=5
-            and p.parts[:3] in (('src','main','java'),('src','test','java'))
+    return (not p.is_absolute() and bool(p.parts) and p.as_posix()==relative
             and all(allowed(x) and x not in ('.','..') for x in p.parts[:-1])
-            and re.fullmatch(r'[A-Za-z][A-Za-z0-9]*Credentials\.java',p.name) is not None)
+            and p.suffix.lower() in SOURCE_EXTENSIONS and not allowed(p.name)
+            and p.name.lower() not in DENY and not p.name.lower().startswith('.env')
+            and not p.name.startswith('.') and not p.name.lower().startswith(('id_rsa','id_ed25519')))
+
+
+def reviewed_java_path(relative):
+    """Compatibility predicate for previously approved Java source entries."""
+    p=Path(relative)
+    return reviewed_source_path(relative) and p.parts[:3] in (('src','main','java'),('src','test','java')) and re.fullmatch(r'[A-Za-z][A-Za-z0-9]*Credentials\.java',p.name) is not None
+
+
+def reviewed_project_sources(project):
+    cfg=PROJECT_CONFIG.get(project,{})
+    old=cfg.get('reviewed_java_sources',{})
+    new=cfg.get('reviewed_sources',{})
+    if not isinstance(old,dict) or not isinstance(new,dict) or any(not reviewed_java_path(p) for p in old):
+        raise ValueError('Invalid reviewed source configuration')
+    if any(p in new and new[p]!=h for p,h in old.items()):
+        raise ValueError('Conflicting reviewed source approvals')
+    return {**old,**new}
 
 
 def snapshot(src, dst, exclude=(), cancel=None, reviewed_sources=None):
@@ -649,8 +674,8 @@ def snapshot(src, dst, exclude=(), cancel=None, reviewed_sources=None):
     if any(not isinstance(x, str) or Path(x).name != x or x in ('', '.', '..') for x in excluded):
         raise ValueError('snapshot exclusions must be top-level names')
     reviewed_sources=reviewed_sources or {}
-    if not isinstance(reviewed_sources,dict) or any(not reviewed_java_path(p) or not re.fullmatch(r'[a-f0-9]{64}',h) for p,h in reviewed_sources.items()):
-        raise ValueError('Invalid local reviewed Java source approval')
+    if not isinstance(reviewed_sources,dict) or any(not reviewed_source_path(p) or not isinstance(h,str) or not re.fullmatch(r'[a-f0-9]{64}',h) for p,h in reviewed_sources.items()):
+        raise ValueError('Invalid local reviewed source approval')
     seen_approved=set()
     total = count = 0
     dst.mkdir(mode=0o700)
@@ -668,10 +693,10 @@ def snapshot(src, dst, exclude=(), cancel=None, reviewed_sources=None):
             info = p.stat()
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1: continue
             if approved:
-                if info.st_size>MAX_FILE: raise ValueError('Reviewed Java source too large: '+relative)
+                if info.st_size>MAX_FILE: raise ValueError('Reviewed source too large: '+relative)
                 with p.open('rb') as stream: data=stream.read(MAX_FILE+1)
                 if len(data)>MAX_FILE or digest(data)!=approved or b'\0' in data:
-                    raise ValueError('Reviewed Java source changed; local review required: '+relative)
+                    raise ValueError('Reviewed source changed; local review required: '+relative)
                 data.decode('utf-8')
                 seen_approved.add(relative)
             count += 1; total += info.st_size
@@ -683,28 +708,93 @@ def snapshot(src, dst, exclude=(), cancel=None, reviewed_sources=None):
                 os.chmod(target/filename,stat.S_IMODE(info.st_mode)&0o777)
             else: shutil.copy2(p, target / filename)
     if set(reviewed_sources)!=seen_approved:
-        raise ValueError('Reviewed Java source unavailable in snapshot; local review required')
+        raise ValueError('Reviewed source unavailable in snapshot; local review required')
+
+
+RUNTIME_ENV_RESERVED={'PATH','HOME','LANG','PWD','SHELL','USER','LOGNAME','TERM','LD_PRELOAD','LD_LIBRARY_PATH','BASH_ENV','ENV','PYTHONPATH','PYTHONHOME'}
+
+
+def runtime_root(project):
+    # Fixed dedicated staging area only; no configuration-supplied host paths.
+    base=Path.home()/'.local/share/wsl-dev-harness-runtime'
+    root=base/project
+    if base.is_symlink() or root.is_symlink() or not root.is_dir() or root.resolve().parent!=base.resolve():
+        raise ValueError('Runtime not prepared by local operator')
+    return root
+
+
+def runtime_profiles(project):
+    cfg=PROJECT_CONFIG.get(project,{})
+    profiles=cfg.get('runtime_profiles',{})
+    if not isinstance(profiles,dict):raise ValueError('Invalid configured runtime profiles')
+    local_dir=STATE/'runtime-profiles'
+    local=local_dir/(project+'.json')
+    if local_dir.is_symlink() or local.is_symlink():raise ValueError('Unsafe local runtime profile')
+    if local.exists():
+        if not local.is_file() or local.stat().st_size>65536:raise ValueError('Invalid local runtime record')
+        data=json.loads(local.read_text())
+        if data.get('project')!=project or data.get('identity')!=dynamic_identity(project_root(project)) or not isinstance(data.get('profiles'),dict):
+            raise ValueError('Local runtime profile project identity changed')
+        if set(profiles)&set(data['profiles']):raise ValueError('Conflicting runtime profile definitions')
+        profiles={**profiles,**data['profiles']}
+    if len(profiles)>12:
+        raise ValueError('Invalid local runtime profile configuration')
+    # Read-only compatibility translation; the sandbox runner has no Java-specific branch.
+    if cfg.get('java_runtime'):
+        legacy={'jdk':{'bins':['bin'],'executables':['java'],'env':{'JAVA_HOME':'/toolchains/jdk'}},
+                'gradle':{'bins':['bin'],'executables':['gradle'],'env':{'GRADLE_USER_HOME':'/tmp/gradle'}}}
+        root=runtime_root(project)
+        if (root/'dependency-cache').exists():
+            legacy['dependency-cache']={'bins':[],'executables':[],'env':{'GRADLE_RO_DEP_CACHE':'/toolchains/dependency-cache'}}
+        if set(legacy)&set(profiles):raise ValueError('Conflicting legacy/runtime profiles')
+        profiles={**legacy,**profiles}
+    return profiles
+
+
+def runtime_profile_args(project,profiles=None):
+    if profiles is None:profiles=runtime_profiles(project)
+    if not isinstance(profiles,dict) or len(profiles)>12:raise ValueError('Invalid runtime profile count')
+    if not profiles:return [],[],[]
+    root=runtime_root(project)
+    mounts=['--dir','/toolchains'];paths=[];variables={};available=[]
+    for name,spec in profiles.items():
+        if not isinstance(name,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}',name) or not allowed(name) or not isinstance(spec,dict) or set(spec)-{'bins','executables','env'}:
+            raise ValueError('Invalid runtime profile')
+        source=root/name;target='/toolchains/'+name
+        if source.is_symlink() or not source.is_dir() or source.resolve().parent!=root.resolve():
+            raise ValueError('Missing staged runtime: '+name)
+        bins=spec.get('bins',[]);executables=spec.get('executables',[]);env=spec.get('env',{})
+        if not isinstance(bins,list) or len(bins)>8 or not isinstance(executables,list) or len(executables)>32 or not isinstance(env,dict) or len(env)>16:
+            raise ValueError('Invalid runtime declaration')
+        resolved_bins=[]
+        for entry in bins:
+            if not isinstance(entry,str) or not re.fullmatch(r'[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*',entry):
+                raise ValueError('Invalid runtime bin path')
+            d=source/entry
+            if not d.is_dir() or not d.resolve().is_relative_to(source.resolve()):
+                raise ValueError('Runtime bin directory missing or outside staging')
+            resolved_bins.append(d);paths.append(target+'/'+entry)
+        for exe in executables:
+            if not isinstance(exe,str) or not re.fullmatch(r'[A-Za-z0-9_.+-]{1,80}',exe) or exe in ('.','..') or not allowed(exe):
+                raise ValueError('Invalid runtime executable')
+            if not any((d/exe).is_file() and (d/exe).resolve().is_relative_to(source.resolve()) and os.access(d/exe,os.X_OK) for d in resolved_bins):
+                raise ValueError('Missing staged executable: '+exe)
+            available.append(exe)
+        for key,value in env.items():
+            if not isinstance(key,str) or not re.fullmatch(r'[A-Z][A-Z0-9_]{0,63}',key) or key in RUNTIME_ENV_RESERVED or key in variables:
+                raise ValueError('Invalid runtime environment variable')
+            if not isinstance(value,str) or len(value)>512 or not (value==target or value.startswith(target+'/') or value.startswith('/tmp/')) or any(x in ('.','..') for x in Path(value).parts) or '\0' in value or '\n' in value:
+                raise ValueError('Runtime env must refer to own mount or sandbox /tmp')
+            variables[key]=value
+        mounts.extend(['--ro-bind',str(source),target])
+    flags=['--setenv','PATH',':'.join(paths+['/usr/bin','/bin'])]
+    for key,value in variables.items():flags.extend(['--setenv',key,value])
+    return mounts,flags,sorted(set(available))
 
 
 def java_runtime_args(project):
-    # Operator-prepared per-project directory, outside the MCP-visible workspace.
-    # No general host-directory bind; never mount ~/.gradle or credentials.
-    if not PROJECT_CONFIG.get(project, {}).get('java_runtime', False): return [], []
-    runtime = Path.home() / '.local/share/wsl-dev-harness-runtime' / project
-    if runtime.is_symlink() or not runtime.is_dir() or not runtime.resolve().is_relative_to((Path.home()/'.local/share/wsl-dev-harness-runtime').resolve()):
-        raise ValueError('Java runtime not prepared by local operator')
-    jdk = runtime/'jdk'
-    gradle = runtime/'gradle'
-    cache = runtime/'dependency-cache'
-    for directory, marker in ((jdk,'bin/java'),(gradle,'bin/gradle')):
-        if directory.is_symlink() or not directory.is_dir() or not (directory/marker).is_file():
-            raise ValueError('Missing staged toolchain: '+directory.name)
-    mounts=['--dir','/toolchains','--ro-bind',str(jdk),'/toolchains/jdk','--ro-bind',str(gradle),'/toolchains/gradle']
-    env=['--setenv','JAVA_HOME','/toolchains/jdk','--setenv','PATH','/toolchains/jdk/bin:/toolchains/gradle/bin:/usr/bin:/bin','--setenv','GRADLE_USER_HOME','/tmp/gradle']
-    if cache.exists():
-        if cache.is_symlink() or not cache.is_dir(): raise ValueError('Invalid staged dependency cache')
-        mounts += ['--ro-bind',str(cache),'/toolchains/dependency-cache']
-        env += ['--setenv','GRADLE_RO_DEP_CACHE','/toolchains/dependency-cache']
+    """Deprecated compatibility wrapper for old callers."""
+    mounts,env,_=runtime_profile_args(project)
     return mounts,env
 
 
@@ -820,7 +910,7 @@ def job_worker(job, base, argv, timeout, previous=None, cwd='.', interactive=Fal
             persist_job(job)
         folder.mkdir(mode=0o700, parents=True)
         work = folder / 'work'
-        snapshot(base if previous is None else STATE / 'jobs' / previous / 'work', work, PROJECT_CONFIG.get(job['project'], {}).get('snapshot_exclude', []) if previous is None else [], CANCEL[jid], PROJECT_CONFIG.get(job['project'], {}).get('reviewed_java_sources', {}))
+        snapshot(base if previous is None else STATE / 'jobs' / previous / 'work', work, PROJECT_CONFIG.get(job['project'], {}).get('snapshot_exclude', []) if previous is None else [], CANCEL[jid], reviewed_project_sources(job['project']))
         if CANCEL[jid].is_set(): raise InterruptedError('cancelled')
         sandbox = shutil.which('bwrap')
         if not sandbox: raise RuntimeError('bubblewrap required; no unsafe fallback')
@@ -846,7 +936,7 @@ def job_worker(job, base, argv, timeout, previous=None, cwd='.', interactive=Fal
             with source.open('rb') as stream: actual=hashlib.file_digest(stream,'sha256').hexdigest()
             if actual!=expected:raise ValueError('Approved dependency bundle digest changed')
             cmd += ['--ro-bind',str(source),'/inputs/dependency-'+dependency_request+'.zip']
-        runtime_mounts,runtime_env = java_runtime_args(job['project'])
+        runtime_mounts,runtime_env,_ = runtime_profile_args(job['project'])
         cmd += runtime_mounts + ['--chdir',relative_job_cwd(work,cwd),'--clearenv','--setenv','PATH','/usr/bin:/bin','--setenv','HOME','/tmp','--setenv','LANG','C.UTF-8'] + runtime_env + ['--',*argv]
         if interactive:
             cmd[-len(argv)-1:-len(argv)-1] = ['--setenv','TERM','xterm']
@@ -1563,13 +1653,285 @@ def execute_local_docker_build(request_id,approve):
     return record
 
 
+# Stable capability API: new bounded capabilities are registered here without changing
+# the MCP tool schema. No arbitrary Python dispatch, imports, or host commands.
+WORKFLOW_THREADS={}
+WORKFLOW_TERMINAL={'succeeded','failed','cancelled','interrupted'}
+WORKFLOW_LIMIT=4
+
+
+def workflow_path(workflow_id):
+    if not valid_job_id(workflow_id):raise ValueError('Invalid workflow ID')
+    base=STATE/'workflows'
+    if base.is_symlink():raise ValueError('Unsafe workflow directory')
+    return base/(workflow_id+'.json')
+
+
+def workflow_save(record):
+    p=workflow_path(record['id']);p.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if p.is_symlink():raise ValueError('Unsafe workflow record')
+    fd,tmp=tempfile.mkstemp(prefix='.workflow-',dir=p.parent)
+    try:
+        with os.fdopen(fd,'w') as out:
+            json.dump(record,out,ensure_ascii=False);out.flush();os.fsync(out.fileno())
+        os.replace(tmp,p)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+
+
+def workflow_get(workflow_id: str):
+    p=workflow_path(workflow_id)
+    if p.is_symlink() or not p.is_file() or p.stat().st_size>1_000_000:raise ValueError('Unknown workflow')
+    value=json.loads(p.read_text())
+    if value.get('id')!=workflow_id:raise ValueError('Invalid workflow')
+    project_root(value['project'])
+    return value
+
+
+def workflow_list(project: str = '',limit: int = 30):
+    if project:project_root(project)
+    if type(limit) is not int or not 1<=limit<=100:raise ValueError('Workflow list limit 1–100')
+    directory=STATE/'workflows'
+    if not directory.is_dir():return []
+    result=[]
+    for p in sorted(directory.glob('*.json'),key=lambda x:x.stat().st_mtime,reverse=True)[:256]:
+        try:r=workflow_get(p.stem)
+        except (ValueError,OSError,KeyError):continue
+        if not project or r['project']==project:result.append(r)
+        if len(result)>=limit:break
+    return result
+
+
+def workflow_plan(project,steps):
+    project_root(project)
+    if not isinstance(steps,list) or not 1<=len(steps)<=24:raise ValueError('Workflow requires 1–24 steps')
+    result=[];ids=set()
+    for step in steps:
+        if not isinstance(step,dict) or set(step)-{'id','commands','depends_on','cwd','timeout_seconds','weight'} or not {'id','commands'}<=step.keys():
+            raise ValueError('Invalid workflow step fields')
+        name=step['id'];deps=step.get('depends_on',[]);commands=step['commands']
+        if not isinstance(name,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}',name) or name in ids:
+            raise ValueError('Invalid or duplicate workflow step ID')
+        if not isinstance(deps,list) or any(not isinstance(d,str) or d not in ids for d in deps) or len(deps)!=len(set(deps)):
+            raise ValueError('Dependencies must reference earlier distinct steps')
+        if not isinstance(commands,list) or not 1<=len(commands)<=20 or len(json.dumps(commands))>8192:
+            raise ValueError('Invalid workflow command pipeline')
+        cwd=step.get('cwd','.');timeout=step.get('timeout_seconds',300);weight=step.get('weight',1)
+        if not isinstance(cwd,str):raise ValueError('Invalid workflow cwd')
+        for cmd in commands:validate_job_request(project,cmd,timeout,weight,cwd)
+        ids.add(name)
+        result.append({'id':name,'commands':commands,'depends_on':deps,'cwd':cwd,'timeout_seconds':timeout,'weight':weight,
+                       'status':'pending','job_id':None})
+    return result
+
+
+def workflow_tick(workflow_id):
+    """Drive a persisted command DAG. Each step is an independent disposable pipeline."""
+    with LOCK:
+        record=workflow_get(workflow_id)
+        if record['status'] in WORKFLOW_TERMINAL:return record
+        by_id={step['id']:step for step in record['steps']}
+        changed=False
+        for step in record['steps']:
+            if step['status']=='submitted':
+                try:job=get_job_status(step['job_id'])
+                except ValueError:
+                    step.update(status='interrupted',reason='Recorded job missing');changed=True;continue
+                if job['status'] in TERMINAL:
+                    step.update(status=job['status'],exit_code=job.get('exit_code'),finished_at=job.get('finished_at'))
+                    changed=True
+            if step['status']=='submitting':
+                # A crash between submission and persisting job ID is ambiguous. Never replay.
+                step.update(status='interrupted',reason='Submission outcome unknown');changed=True
+        cancelling=record.get('cancel_requested',False)
+        for step in record['steps']:
+            if cancelling:
+                if step['status']=='submitted':
+                    cancel_job(step['job_id'])
+                elif step['status']=='pending':step['status']='cancelled';changed=True
+                continue
+            if step['status']!='pending':continue
+            dependencies=[by_id[x]['status'] for x in step['depends_on']]
+            if any(x not in ('pending','submitted','succeeded') for x in dependencies):
+                step.update(status='blocked',reason='Dependency did not succeed');changed=True;continue
+            if any(x!='succeeded' for x in dependencies):continue
+            if (STATE/'deployment-drain.json').exists():continue
+            if sum(j['status'] in ('queued','running') for j in JOBS.values())>=WORKERS*4:break
+            step['status']='submitting';workflow_save(record)
+            try:
+                job=run_pipeline(record['project'],step['commands'],step['timeout_seconds'],step['weight'],step['cwd'])
+            except ValueError as exc:
+                # Admission can close between checks. This is safe only when no job was accepted.
+                if str(exc) in ('Queue full','Deployment draining; new jobs temporarily paused'):
+                    step['status']='pending';workflow_save(record);break
+                step.update(status='failed',reason=str(exc)[:500]);changed=True;continue
+            except Exception as exc:
+                step.update(status='interrupted',reason=type(exc).__name__);changed=True;continue
+            step.update(status='submitted',job_id=job['id']);workflow_save(record);changed=True
+        states=[step['status'] for step in record['steps']]
+        if all(x not in ('pending','submitted','submitting') for x in states):
+            record['status']='cancelled' if cancelling else ('succeeded' if all(x=='succeeded' for x in states) else 'failed')
+            record['finished_at']=time.time();changed=True
+        if changed:record['updated_at']=time.time();workflow_save(record)
+        return record
+
+
+def workflow_worker(workflow_id):
+    try:
+        while workflow_tick(workflow_id)['status'] not in WORKFLOW_TERMINAL:
+            time.sleep(.5)
+    except Exception as exc:
+        with LOCK:
+            try:
+                record=workflow_get(workflow_id)
+                record.update(status='interrupted',reason=type(exc).__name__,finished_at=time.time())
+                workflow_save(record)
+            except (OSError,ValueError,KeyError):pass
+    finally:
+        with LOCK:WORKFLOW_THREADS.pop(workflow_id,None)
+
+
+def workflow_start(project: str,goal: str,steps: list[dict]):
+    if not isinstance(goal,str) or not goal.strip() or len(goal)>2000:raise ValueError('Invalid workflow goal')
+    plan=workflow_plan(project,steps)
+    with LOCK:
+        if len(WORKFLOW_THREADS)>=WORKFLOW_LIMIT:raise ValueError('Workflow concurrency limit reached')
+        if (STATE/'deployment-drain.json').exists():raise ValueError('Deployment draining')
+        if len(list((STATE/'workflows').glob('*.json')))>=256:raise ValueError('Workflow retention limit reached')
+        record={'id':uuid.uuid4().hex,'project':project,'goal':goal,'created_at':time.time(),'status':'running','steps':plan,
+                'cancel_requested':False,'model_reasoning':False,'snapshot_policy':'independent step snapshots; dependent files need one pipeline'}
+        workflow_save(record)
+        thread=threading.Thread(target=workflow_worker,args=(record['id'],),daemon=True,name='workflow-'+record['id'][:8])
+        WORKFLOW_THREADS[record['id']]=thread;thread.start()
+        return record
+
+
+def workflow_cancel(workflow_id: str):
+    with LOCK:
+        record=workflow_get(workflow_id)
+        if record['status'] in WORKFLOW_TERMINAL:return record
+        record['cancel_requested']=True;workflow_save(record)
+        return record
+
+
+def recover_workflows():
+    """Preserve evidence on server restart. Never implicitly replay incomplete commands."""
+    for path in sorted((STATE/'workflows').glob('*.json'))[:256]:
+        try:record=workflow_get(path.stem)
+        except (OSError,ValueError,KeyError):continue
+        if record['status']=='running':
+            for step in record['steps']:
+                if step['status']=='submitted':
+                    try:job=get_job_status(step['job_id'])
+                    except ValueError:job={'status':'interrupted'}
+                    step.update(status=job['status'] if job['status'] in TERMINAL else 'interrupted',
+                                exit_code=job.get('exit_code'))
+                elif step['status']=='submitting':step['status']='interrupted'
+            record.update(status='interrupted',reason='MCP server restarted; incomplete commands not replayed',finished_at=time.time())
+            workflow_save(record)
+
+
+def runtime_inventory(project: str):
+    project_root(project)
+    try:
+        _,_,tools=runtime_profile_args(project)
+        return {'project':project,'profiles':sorted(runtime_profiles(project)),'executables':tools,'error':None}
+    except (OSError,ValueError) as exc:return {'project':project,'profiles':[],'executables':[],'error':str(exc)}
+
+
+def capability_registry():
+    # Stable namespace, curated typed functions. Only explicitly registered functions can run.
+    return {
+        'workspace.create':create_project,'workspace.profile':project_profile,'workspace.list':list_projects,
+        'runtime.inventory':runtime_inventory,'runtime.action':run_project_action,
+        'dependency.request':request_dependency_bundle,'dependency.status':get_dependency_bundle_status,
+        'dependency.run':run_with_dependencies,
+        'workflow.start':workflow_start,'workflow.status':workflow_get,'workflow.list':workflow_list,'workflow.cancel':workflow_cancel,
+        'task.create':create_task,'task.status':get_task,'task.update':update_task,
+        'web.check':run_web_check,'deployment.request':request_deployment,'deployment.status':get_deployment_status,
+        'job.run':run_command,'job.pipeline':run_pipeline,'job.batch':run_batch,'job.status':get_job_status,'job.logs':get_job_logs,
+        'job.wait':wait_jobs,'job.cancel':cancel_job,'job.continue':continue_job,
+        'file.list':list_files,'file.read':read_file,'file.write':write_file,'file.search':search_code,
+        'file.apply':apply_changes,'file.mkdir':make_directory,'file.delete':delete_file,'file.move':move_file,
+        'job.file':read_job_file,'job.apply':apply_job_changes,'git.inspect':git_inspect,'git.commit':git_commit_branch,
+        'artifact.inspect':inspect_artifact,'artifact.export':export_artifact,
+        'docker.request':request_docker_build,'docker.status':get_docker_build_status,
+        'terminal.run':run_terminal,'terminal.write':terminal_write,'terminal.resize':terminal_resize
+    }
+
+
+def capability_type_schema(annotation):
+    from typing import get_origin,get_args
+    origin=get_origin(annotation)
+    if annotation in (str,int,bool,float):
+        return {'type':{str:'string',int:'integer',bool:'boolean',float:'number'}[annotation]}
+    if annotation is list or origin is list:
+        args=get_args(annotation)
+        return {'type':'array','items':capability_type_schema(args[0]) if args else {}}
+    if annotation is dict or origin is dict:
+        args=get_args(annotation)
+        if args and args[0] is not str:raise TypeError('Only string object keys supported')
+        return {'type':'object','additionalProperties':capability_type_schema(args[1]) if args else True}
+    raise TypeError('Unsupported capability annotation: '+str(annotation))
+
+
+def capability_input_schema(fn):
+    import inspect
+    parameters=inspect.signature(fn).parameters
+    return {'type':'object','properties':{name:capability_type_schema(p.annotation) for name,p in parameters.items()},
+            'required':[name for name,p in parameters.items() if p.default is inspect.Parameter.empty],
+            'additionalProperties':False}
+
+
+def validate_capability_value(value,schema,path):
+    if not schema or schema is True:return
+    t=schema.get('type')
+    if t=='string' and type(value) is not str or t=='integer' and type(value) is not int or t=='boolean' and type(value) is not bool or t=='number' and type(value) not in (int,float):
+        raise ValueError('Invalid argument type: '+path)
+    if t=='array':
+        if type(value) is not list:raise ValueError('Invalid array: '+path)
+        for i,v in enumerate(value):validate_capability_value(v,schema['items'],path+'['+str(i)+']')
+    if t=='object':
+        if type(value) is not dict or any(type(k) is not str for k in value):raise ValueError('Invalid object: '+path)
+        properties=schema.get('properties',{})
+        if any(k not in value for k in schema.get('required',[])):raise ValueError('Missing required arguments: '+path)
+        for key,v in value.items():
+            child=properties.get(key,schema.get('additionalProperties',True))
+            if child is False:raise ValueError('Unknown argument: '+path+'.'+key)
+            validate_capability_value(v,child,path+'.'+key)
+
+
+def capability_catalog():
+    """Discover names and typed arguments without requiring MCP schema changes."""
+    import inspect
+    result=[]
+    for name,fn in sorted(capability_registry().items()):
+        result.append({'name':name,'signature':str(inspect.signature(fn)),'input_schema':capability_input_schema(fn),
+                       'description':(inspect.getdoc(fn) or '').split('\n')[0]})
+    return {'contract_version':1,'capabilities':result,'execution':'existing scoped primitives; no new host authority'}
+
+
+def invoke_capability(name: str, arguments: dict):
+    """Invoke an explicitly registered capability with named arguments; no arbitrary dispatch."""
+    import inspect
+    if not isinstance(name,str) or not isinstance(arguments,dict) or len(json.dumps(arguments,ensure_ascii=False))>1_200_000:
+        raise ValueError('Invalid capability request')
+    fn=capability_registry().get(name)
+    if fn is None:raise ValueError('Unknown capability; call capability_catalog')
+    validate_capability_value(arguments,capability_input_schema(fn),'arguments')
+    try:bound=inspect.signature(fn).bind(**arguments)
+    except TypeError as exc:raise ValueError('Capability argument mismatch: '+str(exc)) from exc
+    return fn(*bound.args,**bound.kwargs)
+
+
 if __name__ == '__main__':
     recover_projects()
     recover_jobs()
+    recover_workflows()
     from mcp.server.fastmcp import FastMCP
     port=int(os.environ.get('DEV_HARNESS_PORT','8769'))
     if not 1024<=port<=65535:raise ValueError('Invalid local MCP port')
     mcp = FastMCP('WSL Dev Harness', host='127.0.0.1', port=port, stateless_http=True, json_response=True)
-    for tool in (server_info,list_projects,list_files,read_file,write_file,git_inspect,run_command,get_job_status,get_job_logs,cancel_job,delete_file,move_file,inspect_artifact,export_artifact,search_code,apply_changes,run_pipeline,continue_job,list_jobs,read_job_file,apply_job_changes,make_directory,git_commit_branch,run_terminal,terminal_write,terminal_resize,run_batch,wait_jobs,request_docker_build,get_docker_build_status,create_project,project_profile,run_project_action,create_task,get_task,update_task,run_web_check,run_with_dependencies,request_dependency_bundle,get_dependency_bundle_status,request_deployment,get_deployment_status):
+    for tool in (server_info,list_projects,list_files,read_file,write_file,git_inspect,run_command,get_job_status,get_job_logs,cancel_job,delete_file,move_file,inspect_artifact,export_artifact,search_code,apply_changes,run_pipeline,continue_job,list_jobs,read_job_file,apply_job_changes,make_directory,git_commit_branch,run_terminal,terminal_write,terminal_resize,run_batch,wait_jobs,request_docker_build,get_docker_build_status,create_project,project_profile,run_project_action,create_task,get_task,update_task,run_web_check,run_with_dependencies,request_dependency_bundle,get_dependency_bundle_status,request_deployment,get_deployment_status,capability_catalog,invoke_capability):
         mcp.tool()(tool)
     mcp.run(transport='streamable-http')
