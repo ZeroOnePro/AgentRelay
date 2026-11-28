@@ -35,15 +35,18 @@ async def integration(port,root):
                             return result
                     raise TimeoutError(job)
                 info=await call('server_info')
-                assert info['version']=='0.11.2',info
+                assert info['version']=='0.11.3',info
                 assert len((await session.list_tools()).tools)==44
                 catalog=await call('capability_catalog')
                 assert catalog['contract_version']==1
-                assert {'workflow.start','agent.start','agent.report','agent.resume','runtime.prepare','model.status','model.rollback'} <= {x['name'] for x in catalog['capabilities']}
+                assert {'workflow.start','agent.start','agent.report','agent.resume','runtime.prepare','model.status','model.rollback','device.ios.status','device.ios.syslog','device.ios.crashes','gradle.cache.status','gradle.cache.request'} <= {x['name'] for x in catalog['capabilities']}
                 async def invoke(capability,**args):return await call('invoke_capability',name=capability,arguments=args)
                 name='UniversalSmoke'
                 created=await invoke('workspace.create',name=name,description='Disposable integration project')
                 assert created['created'] and (root/name).is_dir()
+                for cap in ('device.ios.status','gradle.cache.status'):
+                    denied=await session.call_tool('invoke_capability',{'name':cap,'arguments':{'project':name}})
+                    assert denied.isError, (cap,denied)
                 task=await call('create_task',project=name,goal='Implement a new feature',steps=['Python tests','JS tests','Web integration'])
                 files={'app.py':'def add(a,b):\n    return a+b\n',
                        'test_app.py':'import unittest\nfrom app import add\nclass TestAdd(unittest.TestCase):\n    def test_add(self): self.assertEqual(add(2,3),5)\n',
