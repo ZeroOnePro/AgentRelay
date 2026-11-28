@@ -1,5 +1,6 @@
 """Local MCP development harness; no tunnel credentials are required by this process."""
 import concurrent.futures
+import contextlib
 import hashlib
 import errno
 import fcntl
@@ -185,7 +186,7 @@ def recover_jobs():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.6.0', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'isolated_web_check': True}
+    return {'name': 'wsl-dev-harness', 'version': '0.6.1', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'exact locally approved release only'}
 
 
 def list_projects():
@@ -894,7 +895,7 @@ def validate_job_request(project,argv,timeout_seconds,weight,cwd):
 
 def _enqueue(project, argv, timeout_seconds, weight=1, previous=None, cwd='.', interactive=False, rows=24, columns=100, dependency_request=None):
     base=validate_job_request(project,argv,timeout_seconds,weight,cwd)
-    with LOCK:
+    with LOCK,deployment_admission():
         if sum(j['status'] in ('queued','running') for j in JOBS.values()) >= WORKERS * 4: raise ValueError('Queue full')
         jid = uuid.uuid4().hex
         job = {'id': jid, 'project':project, 'status':'queued', 'created_at':time.time(), 'weight':weight, 'parent_job':previous,'cwd':cwd,'interactive':interactive}
@@ -904,6 +905,60 @@ def _enqueue(project, argv, timeout_seconds, weight=1, previous=None, cwd='.', i
         audit('job_queued', id=jid, project=project, executable=Path(argv[0]).name)
         POOL.submit(job_worker, job, base, argv, timeout_seconds, previous,cwd,interactive,rows,columns,dependency_request)
         return dict(job)
+
+
+def get_deployment_status(release_id: str):
+    """Read independent supervisor status for an exact release; no host commands."""
+    if not re.fullmatch(r'[a-f0-9]{64}',release_id):raise ValueError('Invalid release ID')
+    base=STATE/'deploy-queue';p=base/(release_id+'.json')
+    if base.is_symlink() or p.is_symlink() or not p.is_file() or p.stat().st_size>65536:
+        raise ValueError('Deployment request not found')
+    record=json.loads(p.read_text())
+    if record.get('id')!=release_id:raise ValueError('Invalid deployment record')
+    logbase=STATE/'deploy-logs';log=logbase/(release_id+'.log')
+    output=''
+    if not logbase.is_symlink() and not log.is_symlink() and log.is_file():
+        with log.open('rb') as f:
+            f.seek(max(0,log.stat().st_size-16000))
+            output=f.read(16000).decode('utf-8','replace')
+    return {'request':record,'log_tail':output}
+
+
+def request_deployment(release_id: str):
+    """Queue a previously locally approved exact release, never arbitrary source or host commands."""
+    if not re.fullmatch(r'[a-f0-9]{64}',release_id):raise ValueError('Invalid release ID')
+    root=STATE/'approved-releases';release=root/release_id;manifest=release/'manifest.json'
+    if any(p.is_symlink() for p in (root,release,manifest)) or not manifest.is_file() or manifest.stat().st_size>65536:
+        raise ValueError('Release has not been locally approved')
+    approved=json.loads(manifest.read_text())
+    if approved.get('id')!=release_id:raise ValueError('Invalid approval')
+    queue=STATE/'deploy-queue'
+    with LOCK:
+        queue.mkdir(mode=0o700,parents=True,exist_ok=True)
+        if queue.is_symlink():raise ValueError('Unsafe queue')
+        p=queue/(release_id+'.json')
+        if p.exists():return get_deployment_status(release_id)['request']
+        if len(list(queue.glob('*.json')))>=256:raise ValueError('Deployment history limit reached; local review required')
+        data={'id':release_id,'status':'queued','created_at':time.time(),'local_bootstrap':False}
+        try:
+            with p.open('x') as f:
+                json.dump(data,f);f.flush();os.fsync(f.fileno())
+        except FileExistsError:return get_deployment_status(release_id)['request']
+        audit('deployment_requested',release_id=release_id)
+        return data
+
+
+@contextlib.contextmanager
+def deployment_admission():
+    STATE.mkdir(mode=0o700,parents=True,exist_ok=True)
+    path=STATE/'deployment-admission.lock'
+    if path.is_symlink():raise ValueError('Unsafe admission lock')
+    with path.open('a') as guard:
+        fcntl.flock(guard,fcntl.LOCK_EX)
+        drain=STATE/'deployment-drain.json'
+        if drain.exists() or drain.is_symlink():
+            raise ValueError('Deployment draining; new jobs temporarily paused')
+        yield
 
 
 def get_job_status(job_id: str):
@@ -1515,6 +1570,6 @@ if __name__ == '__main__':
     port=int(os.environ.get('DEV_HARNESS_PORT','8769'))
     if not 1024<=port<=65535:raise ValueError('Invalid local MCP port')
     mcp = FastMCP('WSL Dev Harness', host='127.0.0.1', port=port, stateless_http=True, json_response=True)
-    for tool in (server_info,list_projects,list_files,read_file,write_file,git_inspect,run_command,get_job_status,get_job_logs,cancel_job,delete_file,move_file,inspect_artifact,export_artifact,search_code,apply_changes,run_pipeline,continue_job,list_jobs,read_job_file,apply_job_changes,make_directory,git_commit_branch,run_terminal,terminal_write,terminal_resize,run_batch,wait_jobs,request_docker_build,get_docker_build_status,create_project,project_profile,run_project_action,create_task,get_task,update_task,run_web_check,run_with_dependencies,request_dependency_bundle,get_dependency_bundle_status):
+    for tool in (server_info,list_projects,list_files,read_file,write_file,git_inspect,run_command,get_job_status,get_job_logs,cancel_job,delete_file,move_file,inspect_artifact,export_artifact,search_code,apply_changes,run_pipeline,continue_job,list_jobs,read_job_file,apply_job_changes,make_directory,git_commit_branch,run_terminal,terminal_write,terminal_resize,run_batch,wait_jobs,request_docker_build,get_docker_build_status,create_project,project_profile,run_project_action,create_task,get_task,update_task,run_web_check,run_with_dependencies,request_dependency_bundle,get_dependency_bundle_status,request_deployment,get_deployment_status):
         mcp.tool()(tool)
     mcp.run(transport='streamable-http')

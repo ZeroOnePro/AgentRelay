@@ -35,8 +35,8 @@ async def integration(port,root):
                             return result
                     raise TimeoutError(job)
                 info=await call('server_info')
-                assert info['version']=='0.6.0',info
-                assert len((await session.list_tools()).tools)==40
+                assert info['version']=='0.6.1',info
+                assert len((await session.list_tools()).tools)==42
                 name='UniversalSmoke'
                 created=await call('create_project',name=name,description='Disposable integration project')
                 assert created['created'] and (root/name).is_dir()

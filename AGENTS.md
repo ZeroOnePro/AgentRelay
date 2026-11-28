@@ -27,3 +27,7 @@
 - Request manifest-bound dependency bundles when an exact pip/npm lock exists, complete other unblocked work, and require local approval for network preparation. Never pretend the request downloaded packages. Reuse ready bundles without a restart.
 - Run detected build/test actions or explicit pipelines, use isolated loopback checks for web apps, and connect actual successful job IDs to task steps. Browser mode requires real browser execution evidence.
 - Publish only reviewed commits; creation of a new GitHub repo requires an explicit locally authenticated operation if no connected capability can do it. Existing workspaces are locally registered, never silently adopted.
+
+## Harness capability gaps and deployment
+
+If a requested operation is unsupported, first use existing generic workspace, sandbox, pipeline, dependency and Git primitives rather than changing the MCP schema. If a genuine core capability is missing, implement it and verify regressions and the release manifest in the current development task. Queue only independently approved exact releases through request_deployment. Preserve the original task checklist and resume it after verifying actual deployed version and remote tools. Do not self-approve new executable host code, modify the installed supervisor through a project operation, or claim client tool refresh without evidence. When local approval or client refresh is required, finish all independent work and report that precise blocker.
