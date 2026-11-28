@@ -55,3 +55,7 @@ Host file operations use explicitly registered project-scoped Desktop/Downloads 
 ## v0.11.1 host input data plane
 
 Host Broker -> SHA256-verified job-private staging -> individual read-only /inputs mounts -> offline build pipeline -> existing successful artifact export. The input data plane is distinct from the project snapshot and excludes generated directories exactly as before.
+
+## v0.11.2 trusted-main release discovery
+
+Independent local timer -> fixed GitHub main -> descendant check and pinned deployment-authority hashes -> immutable release manifest -> existing deployment queue -> idle/drain/preflight/rollback/readiness. Operator opt-in is separate from editable workspace and MCP. Agent/workflow/model activity is included in the idle gate; ordinary runtime releases are automatic after the grant. Supervisor and installation authority changes still require local review.

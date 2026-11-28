@@ -35,3 +35,7 @@ If a requested operation is unsupported, first use existing generic workspace, s
 ## Stable capability contract and generalization
 
 Prefer capability_catalog/invoke_capability for new capabilities; do not add project names, custom application test commands, or language-specific execution branches to the core. Treat project-specific test recipes as experiment documentation. Stage runtimes using declarative operator-reviewed profiles. Use workflow.start to keep a bounded explicit DAG running independently of the chat, and distinguish persisted execution evidence from model-driven planning. Do not claim an independent model agent or automatic approval.
+
+## Trusted-main deployment policy (v0.11.2)
+
+A locally opted-in independent supervisor may discover and queue exact descendant releases from the fixed approved GitHub main without per-release operator commands. Do not enable or alter that policy from MCP or project execution. Verify actual automatic discovery, deployment and live server version; never claim activation merely because source or remote main is updated. Changes to pinned deployment authority still require local review.

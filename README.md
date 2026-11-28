@@ -4,7 +4,7 @@
 
 ChatGPT에서 개발 목표와 수용 조건을 전달하면 WSL의 로컬 코딩 모델이 소스 분석, 제한된 수정, 빌드, 테스트 및 실패 분석을 반복한다. GPT는 설계와 어려운 문제에 대한 판단, 최종 리뷰를 담당한다. MCP는 개발 환경에 연결되는 안정적인 인터페이스이며, 자체 모델 추론은 선택 사항이다.
 
-> v0.11.1 소스 기준. 실제 배포 버전은 server_info로 확인한다. Codex와의 동등 성능, 로컬 모델 실기기 벤치마크 및 브라우저 상호작용 E2E는 아직 별도 검증 대상이다.
+> v0.11.2 소스 기준. 실제 배포 버전은 server_info로 확인한다. Codex와의 동등 성능, 로컬 모델 실기기 벤치마크 및 브라우저 상호작용 E2E는 아직 별도 검증 대상이다.
 
 ## 1. 시스템 구조
 
@@ -293,3 +293,7 @@ v0.9.1 소스는 이 실측 실패를 근거로 file.read 명칭 정리, 응답 
 ## v0.11.1 Host input bridge
 
 `job.run_with_host_inputs` passes explicitly selected Windows files directly into an offline job as `/inputs/<label>`. Unlike `host.import`, it does not rely on project snapshot inclusion. Each file is hash checked while copied into job-private read-only staging, with up to eight files / 4 GiB total; the staging copies are removed after execution. No Windows folder mount, no worker access, no project source change. Use for large IPA/ZIP files and their sidecars. Select inputs again for each new job. See SETUP for the contract.
+
+## v0.11.2 Trusted-main automatic deployment
+
+After one explicit local opt-in, the independent deployment timer checks the exact GitHub repository ZeroOnePro/WSL-Dev-Harness main every 60 seconds, fetches immutable commit blobs, stages the verified manifest, waits for active work, runs preflight and regression tests, deploys and checks readiness. Pinned supervisor, installer, startup and dependency files require renewed local review. Failed releases are not automatically replayed. See SETUP. The feature is disabled until local activation; trusting main means trusting its writers to deploy runtime code.
