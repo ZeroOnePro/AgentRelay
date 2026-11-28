@@ -213,7 +213,7 @@ def deployment_activity():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.4', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.5', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -651,7 +651,13 @@ with tempfile.TemporaryDirectory(prefix='offline-deps-') as d:
  else:
   for name in ('package.json','package-lock.json'):
    if pathlib.Path(name).read_bytes()!=(root/name).read_bytes():raise ValueError('npm manifest differs from reviewed bundle: '+name)
-  subprocess.run(['npm','ci','--offline','--ignore-scripts','--no-audit','--no-fund','--cache',str(root/'cache'),'--userconfig=/dev/null','--globalconfig=/dev/null'],check=True)
+  user_config=root/'user.npmrc';global_config=root/'global.npmrc'
+  user_config.touch(mode=0o600);global_config.touch(mode=0o600)
+  env.update(NPM_CONFIG_USERCONFIG=str(user_config),NPM_CONFIG_GLOBALCONFIG=str(global_config),
+             NPM_CONFIG_CACHE=str(root/'cache'),NPM_CONFIG_OFFLINE='true',NPM_CONFIG_IGNORE_SCRIPTS='true',
+             NPM_CONFIG_AUDIT='false',NPM_CONFIG_FUND='false')
+  subprocess.run(['npm','ci','--offline','--ignore-scripts','--no-audit','--no-fund','--cache',str(root/'cache'),
+                  '--userconfig='+str(user_config),'--globalconfig='+str(global_config)],env=env,check=True)
  for i,cmd in enumerate(a['commands']):
   print('STEP',i+1,cmd[0],flush=True)
   subprocess.run(cmd,env=env,check=True)

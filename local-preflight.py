@@ -263,6 +263,24 @@ def validate_npm_lock(package,lock):
         if key=='':continue
         if not key.startswith('node_modules/') or '..' in Path(key).parts or item.get('link'):
             raise ValueError('Local, linked or workspace package not supported')
+        # npm v3 records bundled children without their own tarball URL/hash.
+        # Permit only a direct declared bundle member of a separately pinned
+        # registry archive. The archive SHA512 covers the bundled bytes.
+        if item.get('inBundle') is True:
+            parent, separator, name = key.rpartition('/node_modules/')
+            owner = packages.get(parent)
+            if (lock['lockfileVersion'] != 3 or not separator or not isinstance(owner,dict)
+                    or owner.get('inBundle') or owner.get('link')
+                    or not re.fullmatch(r'(?:@[a-z0-9_.-]+/)?[a-z0-9_.-]+',name)
+                    or not isinstance(owner.get('bundleDependencies'),list)
+                    or name not in owner['bundleDependencies']
+                    or name not in owner.get('dependencies',{})
+                    or 'resolved' in item or 'integrity' in item
+                    or not isinstance(item.get('version'),str)
+                    or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?',item['version'])):
+                raise ValueError('Unverified npm bundled package: '+key)
+            # Every owner is independently validated by this same loop.
+            continue
         resolved=item.get('resolved','')
         u=urlsplit(resolved)
         if u.scheme!='https' or u.netloc!='registry.npmjs.org' or not u.path.startswith('/') or u.query or u.fragment:
@@ -299,9 +317,13 @@ def prepare_npm_bundle(package_path,lock_path,output,expected_lock_hash):
     with tempfile.TemporaryDirectory(prefix='harness-npm-bundle-') as tmp:
         root=Path(tmp);project=root/'project';project.mkdir();cache=root/'cache';cache.mkdir()
         (project/'package.json').write_bytes(package_bytes);(project/'package-lock.json').write_bytes(lock_bytes)
-        env=dict(SAFE_ENV,HOME=tmp,NPM_CONFIG_USERCONFIG=os.devnull,NPM_CONFIG_GLOBALCONFIG=os.devnull)
+        # npm rejects loading one path as both the user and global config.
+        # Isolate each with a different empty file instead of sharing /dev/null.
+        user_config=root/'user.npmrc';global_config=root/'global.npmrc'
+        user_config.touch(mode=0o600);global_config.touch(mode=0o600)
+        env=dict(SAFE_ENV,HOME=tmp,NPM_CONFIG_USERCONFIG=str(user_config),NPM_CONFIG_GLOBALCONFIG=str(global_config))
         cmd=['/usr/bin/npm','ci','--ignore-scripts','--no-audit','--no-fund','--registry=https://registry.npmjs.org/',
-             '--cache',str(cache),'--userconfig=/dev/null','--globalconfig=/dev/null']
+             '--cache',str(cache),'--userconfig='+str(user_config),'--globalconfig='+str(global_config)]
         print('Fetching reviewed npm lock:',count,'packages; lifecycle scripts disabled',flush=True)
         subprocess.run(cmd,cwd=project,env=env,check=True,timeout=900)
         files=[]
