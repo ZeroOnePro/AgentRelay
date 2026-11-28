@@ -69,14 +69,37 @@ def close_pending_request(request_id):
             server.write_build_record(folder,record)
 
 
-async def check_docker(call,project,root,folder):
+SMOKE_DOCKERFILE=b'FROM scratch\nCOPY docker-smoke.txt /docker-smoke.txt\n'
+SMOKE_PAYLOAD=b'WSL Dev Harness smoke\n'
+
+
+def approve_exact_smoke(summary):
+    """Explicit local CLI approval ONLY for the two fixed synthetic files."""
+    if summary.get('run_network') is not False or summary.get('run_network_mode')!='none':
+        raise ValueError('Smoke approval requires RUN network disabled')
+    if summary.get('dockerfile_sha256')!=server.digest(SMOKE_DOCKERFILE):
+        raise ValueError('Smoke Dockerfile hash mismatch')
+    stage=Path(summary['staged_context'])
+    expected={'Dockerfile':SMOKE_DOCKERFILE,'docker-smoke.txt':SMOKE_PAYLOAD}
+    if stage.is_symlink() or set(p.name for p in stage.iterdir())!=set(expected):
+        raise ValueError('Smoke context contains unexpected entries')
+    for name,data in expected.items():
+        path=stage/name
+        if path.is_symlink() or not path.is_file() or path.stat().st_nlink!=1 or path.read_bytes()!=data:
+            raise ValueError('Smoke context contents changed: '+name)
+    if server.fingerprint_context(stage)!=(summary['context_sha256'],2) or summary['file_count']!=2:
+        raise ValueError('Smoke context fingerprint mismatch')
+    print('APPROVED: explicit local CLI consent for exact synthetic smoke context',flush=True)
+    return True
+
+
+async def check_docker(call,project,root,folder,approve_smoke=False):
     dockerfile=folder/'Dockerfile'
-    text='FROM scratch\nCOPY docker-smoke.txt /docker-smoke.txt\n'
-    dockerfile.write_text(text)
-    (folder/'docker-smoke.txt').write_text('WSL Dev Harness smoke\n')
+    dockerfile.write_bytes(SMOKE_DOCKERFILE)
+    (folder/'docker-smoke.txt').write_bytes(SMOKE_PAYLOAD)
     got=await call('request_docker_build',{'project':project,
         'dockerfile':dockerfile.relative_to(root).as_posix(),
-        'expected_sha256':server.digest(text.encode()),
+        'expected_sha256':server.digest(SMOKE_DOCKERFILE),
         'context':folder.relative_to(root).as_posix(),'run_network':False})
     rid=got['id']
     try:
@@ -84,11 +107,14 @@ async def check_docker(call,project,root,folder):
         status=await call('get_docker_build_status',{'request_id':rid})
         assert status['request']['status']=='awaiting_approval',status
         print('PASS real local MCP Docker request and status')
-        approve=runpy.run_path(str(Path(__file__).with_name('local-docker-build.py')))['approve']
+        approve=approve_exact_smoke if approve_smoke else runpy.run_path(str(Path(__file__).with_name('local-docker-build.py')))['approve']
         # The same local-only approval gate as the regular build helper.
         result=server.execute_local_docker_build(rid,approve)
         status=await call('get_docker_build_status',{'request_id':rid})
         assert result['status']==status['request']['status'],status
+        if result['status']=='cancelled':
+            print('CANCELLED: approval was not granted; no Docker process started.',file=sys.stderr)
+            return False
         if result['status']!='succeeded':
             print('Docker result: '+json.dumps({k:result.get(k) for k in ('id','status','exit_code','log_bytes','error')},ensure_ascii=False))
             local=server.get_docker_build_status(rid,limit=65536)
@@ -130,8 +156,8 @@ async def main(args):
                         context=folder/'docker-context'
                         context.mkdir()
                         try:
-                            if not await check_docker(call,args.project,root,context):
-                                print('FAIL: Docker build failed; see Docker output above.',file=sys.stderr)
+                            if not await check_docker(call,args.project,root,context,args.approve_smoke):
+                                print('FAIL: Docker smoke did not complete; see status above.',file=sys.stderr)
                                 return 1
                         except server.DockerPreflightError as exc:
                             print('FAIL: '+str(exc),file=sys.stderr)
@@ -144,7 +170,9 @@ if __name__=='__main__':
     parser.add_argument('--project',default='WSL-Dev-Harness')
     parser.add_argument('--docker',action='store_true',help='Also request and interactively approve a tiny local Docker build')
     parser.add_argument('--docker-status',metavar='REQUEST_ID',help='Read an existing local Docker request; never runs a build')
+    parser.add_argument('--approve-smoke',action='store_true',help='Explicitly approve ONLY the fixed synthetic two-file Docker smoke context; no general build approval')
     args=parser.parse_args()
+    if args.approve_smoke and not args.docker: parser.error('--approve-smoke requires --docker')
     if args.docker_status:
         if args.docker: parser.error('--docker-status cannot be combined with --docker')
         record=server.get_docker_build_status(args.docker_status,limit=65536)

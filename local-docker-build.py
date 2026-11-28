@@ -14,7 +14,12 @@ def approve(summary):
         with open("/dev/tty","r",encoding="utf-8") as reader, open("/dev/tty","w",encoding="utf-8") as writer:
             writer.write("To approve this exact staged context, type "+token+": ")
             writer.flush()
-            return reader.readline().strip()==token
+            response=reader.readline()
+            if response.strip()==token:
+                print("Approval accepted.",flush=True)
+                return True
+            print("Approval not granted: "+("terminal input ended" if not response else "token did not match")+". No build started.",file=sys.stderr)
+            return False
     except OSError as exc:
         print("Interactive approval unavailable: "+str(exc),file=sys.stderr)
         return False

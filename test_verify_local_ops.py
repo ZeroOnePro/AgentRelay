@@ -100,4 +100,26 @@ class LocalOpsTest(unittest.TestCase):
         self.assertEqual(result.returncode,3,result.stderr.decode())
         self.assertIn(b'Interactive approval unavailable',result.stderr)
 
+
+    def test_explicit_smoke_approval_exact_context_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage=Path(tmp)
+            (stage/'Dockerfile').write_bytes(ops['SMOKE_DOCKERFILE'])
+            (stage/'docker-smoke.txt').write_bytes(ops['SMOKE_PAYLOAD'])
+            fingerprint,count=server.fingerprint_context(stage)
+            summary={'run_network':False,'run_network_mode':'none',
+                     'dockerfile_sha256':server.digest(ops['SMOKE_DOCKERFILE']),
+                     'staged_context':str(stage),'context_sha256':fingerprint,'file_count':count}
+            self.assertTrue(ops['approve_exact_smoke'](summary))
+            for changes in [{'run_network':True},{'run_network_mode':'default'},{'dockerfile_sha256':'bad'},{'context_sha256':'bad'},{'file_count':3}]:
+                with self.subTest(changes=changes),self.assertRaises(ValueError):
+                    ops['approve_exact_smoke']({**summary,**changes})
+            (stage/'extra').write_text('unexpected')
+            with self.assertRaises(ValueError):
+                ops['approve_exact_smoke'](summary)
+            (stage/'extra').unlink()
+            (stage/'docker-smoke.txt').write_bytes(b'changed')
+            with self.assertRaises(ValueError):
+                ops['approve_exact_smoke'](summary)
+
 if __name__=='__main__':unittest.main()

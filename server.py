@@ -1026,7 +1026,7 @@ def execute_local_docker_build(request_id,approve):
             network='default' if record['run_network'] else 'none'
             summary={**record,'context_sha256':fingerprint,'file_count':count,'staged_context':str(stage),'tag':tag,'run_network_mode':network,'socket':str(socket),'buildx_version':buildx_version,'daemon_version':daemon_version}
             if not approve(summary):
-                record.update(status='cancelled',finished_at=time.time())
+                record.update(status='cancelled',finished_at=time.time(),reason='Local operator approval not granted; Docker not started')
                 write_build_record(folder,record)
                 return record
             if fingerprint_context(stage)!=(fingerprint,count):
