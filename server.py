@@ -213,7 +213,7 @@ def deployment_activity():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.12', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.13', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -401,6 +401,419 @@ def create_task(project: str, goal: str, steps: list[str]):
         return task
 
 
+
+# Executable tasks own a reserved child ID. The reservation is durable before
+# either scheduler can perform work, including a lost MCP response.
+EXECUTION_TERMINAL = {'BLOCKED', 'ESCALATED', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'INTERRUPTED'}
+EXECUTION_TRANSITIONS = {
+    'CREATED': {'PLANNING', 'CANCELLED'},
+    'PLANNING': {'QUEUED', 'BLOCKED', 'ESCALATED', 'FAILED', 'CANCELLED'},
+    'QUEUED': {'RUNNING', 'VERIFYING', 'BLOCKED', 'ESCALATED', 'FAILED', 'CANCELLED', 'INTERRUPTED'},
+    'RUNNING': {'VERIFYING', 'BLOCKED', 'ESCALATED', 'FAILED', 'CANCELLED', 'INTERRUPTED'},
+    'VERIFYING': {'SUCCEEDED', 'ESCALATED', 'FAILED', 'CANCELLED', 'INTERRUPTED'},
+}
+
+
+def execution_transition(task, state, reason=''):
+    e = task['execution']
+    if state not in EXECUTION_TRANSITIONS.get(e['state'], ()):
+        raise ValueError('Invalid executable task transition')
+    now = time.time()
+    e.update(state=state, reason=reason, last_progress_at=now)
+    if state in EXECUTION_TERMINAL:
+        e['finished_at'] = now
+    e['events'].append({'state': state, 'at': now, 'reason': reason})
+    execution_save(task)
+
+
+def execution_save(task):
+    task['revision'] += 1
+    task['updated_at'] = time.time()
+    save_task(task)
+
+
+def execution_plan(project, runner, acceptance, workflow, acceptance_steps, outputs, write_paths, risks, max_steps, timeout_seconds):
+    if type(timeout_seconds) is not int or not 60 <= timeout_seconds <= 3600:
+        raise ValueError('Invalid execution timeout')
+    if runner == 'agent':
+        if workflow or acceptance_steps or len(acceptance) not in range(1, 11) or len(json.dumps(acceptance).encode()) > 4000:
+            raise ValueError('Agent requires bounded caller-owned acceptance commands')
+        if type(max_steps) is not int or not 1 <= max_steps <= 60:
+            raise ValueError('Invalid agent budget')
+        if len(write_paths) > 40 or len(write_paths) != len(set(write_paths)):
+            raise ValueError('Invalid write scope')
+        for path in write_paths:
+            path_for(project, path, missing=True)
+        for argv in acceptance:
+            validate_job_request(project, argv, 300, 1, '.')
+        gates = ['acceptance']
+    elif runner == 'workflow':
+        if acceptance or write_paths or risks:
+            raise ValueError('Workflow gates are explicit DAG steps')
+        steps = workflow_plan(project, workflow)
+        deps = {step['id']: step['depends_on'] for step in steps}
+        if not acceptance_steps or len(acceptance_steps) != len(set(acceptance_steps)) or any(g not in deps for g in acceptance_steps):
+            raise ValueError('Workflow requires valid acceptance step IDs')
+        covered = set()
+        remaining = list(acceptance_steps)
+        while remaining:
+            name = remaining.pop()
+            if name not in covered:
+                covered.add(name)
+                remaining.extend(deps[name])
+        if covered != set(deps):
+            raise ValueError('All workflow steps must feed an acceptance step')
+        gates = acceptance_steps
+    else:
+        raise ValueError('Runner must be agent or workflow')
+    if len(outputs) > 16:
+        raise ValueError('Too many required outputs')
+    seen = set()
+    for output in outputs:
+        if not isinstance(output, dict) or set(output) != {'step', 'path', 'sha256'} or any(type(value) is not str for value in output.values()):
+            raise ValueError('Output requires acceptance step, path and SHA-256')
+        p = Path(output['path'])
+        key = (output['step'], output['path'])
+        if output['step'] not in gates or key in seen or p.is_absolute() or p.as_posix() != output['path'] or not p.parts or '..' in p.parts or any(not allowed(part) for part in p.parts) or p.suffix.lower() not in ARTIFACT_SUFFIXES or not re.fullmatch(r'[a-f0-9]{64}', output['sha256']):
+            raise ValueError('Invalid acceptance output')
+        seen.add(key)
+    return {'runner': runner, 'acceptance': acceptance, 'workflow': workflow, 'gates': gates,
+            'outputs': outputs, 'write_paths': write_paths, 'risks': risks,
+            'max_steps': max_steps, 'timeout_seconds': timeout_seconds}
+
+
+def execute_task(project: str, goal: str, idempotency_key: str, runner: str, acceptance: list[list[str]]=None,
+                 workflow: list[dict]=None, acceptance_steps: list[str]=None, outputs: list[dict]=None,
+                 write_paths: list[str]=None, risks: list[str]=None, max_steps: int=24,
+                 timeout_seconds: int=900, task_id: str='', wait_for_user: str=''):
+    """Persist and schedule an executable task, or explicitly attach execution to a legacy checklist."""
+    project_root(project)
+    if not goal.strip() or len(goal) > 2000 or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,100}', idempotency_key):
+        raise ValueError('Invalid goal or idempotency key')
+    digest_input = json.dumps([project, idempotency_key], ensure_ascii=False).encode()
+    request_id = hashlib.sha256(b'task-execution\0' + digest_input).hexdigest()
+    task_id = task_id or request_id[:32]
+    payload = [runner, acceptance or [], workflow or [], acceptance_steps or [], outputs or [],
+               write_paths or [], risks or [], max_steps, timeout_seconds]
+    serialized = json.dumps([goal, *payload], ensure_ascii=False, sort_keys=True).encode()
+    serialized = json.dumps([serialized.decode(), wait_for_user], ensure_ascii=False).encode()
+    if len(serialized) > 48_000 or len(wait_for_user) > 500:
+        raise ValueError('Execution specification too large')
+    spec_hash = hashlib.sha256(serialized).hexdigest()
+    with LOCK:
+        for current in execution_records(project):
+            current_execution = current['execution']
+            if current_execution['request_id'] == request_id:
+                if current['id'] != task_id or current_execution['spec_hash'] != spec_hash:
+                    raise ValueError('Idempotency key already bound to another execution specification')
+                return execution_view(current)
+        if task_path(task_id).exists():
+            task = get_task(task_id)
+            if task['project'] != project or task['goal'] != goal or 'execution' in task:
+                raise ValueError('Existing task does not match this execution request')
+        else:
+            if task_id != request_id[:32]:
+                raise ValueError('Unknown legacy checklist')
+            task = {'id': task_id, 'project': project, 'goal': goal, 'created_at': time.time(), 'revision': -1,
+                    'steps': [{'description': 'Run caller-defined acceptance gates',
+                               'status': 'pending', 'job_ids': [], 'note': ''}]}
+        plan = execution_plan(project, *payload)
+        now = time.time()
+        task['execution'] = {'request_id': request_id, 'spec_hash': spec_hash, 'plan': plan,
+                             'attempt': 1, 'history': [], 'state': 'CREATED', 'reason': '',
+                             'wait_for_user': wait_for_user, 'last_progress_at': now, 'events': [{'state': 'CREATED', 'at': now, 'reason': ''}]}
+        execution_save(task)
+        EXECUTION_WAKE.set()
+        return execution_view(task)
+
+
+def execution_records(project=None):
+    for path in (STATE/'tasks').glob('*.json'):
+        try:
+            task = get_task(path.stem)
+        except (ValueError, OSError, KeyError):
+            continue
+        if 'execution' in task and (project is None or task['project'] == project):
+            yield task
+
+
+def execution_view(task):
+    e = task['execution']
+    return {**task, 'execution': {k: v for k, v in e.items() if k not in ('plan', 'request_id', 'spec_hash')}}
+
+
+def list_task_executions(project: str, limit: int=20):
+    """List executable task progress and evidence by project."""
+    project_root(project)
+    if not 1 <= limit <= 50:
+        raise ValueError('Invalid limit')
+    records = sorted(execution_records(project), key=lambda task: task['execution']['last_progress_at'], reverse=True)
+    return {'tasks': [execution_view(task) for task in records[:limit]], 'total': len(records)}
+
+
+def execution_child(task):
+    e = task['execution']
+    if e['plan']['runner'] == 'agent':
+        child_id = e['agent_id']
+        path, read = agent_path, agent_status
+    else:
+        child_id = e['workflow_id']
+        path, read = workflow_path, workflow_get
+    child_path = path(child_id)
+    if child_path.is_symlink():
+        raise ValueError('Unsafe execution reservation')
+    if not child_path.exists():
+        return None
+    child = read(child_id)
+    if child.get('execution_task_id') != task['id'] or child.get('project') != task['project']:
+        raise ValueError('Execution child does not belong to task')
+    return child
+
+
+def execution_dispatch(task):
+    e = task['execution']
+    plan = e['plan']
+    project, goal = task['project'], task['goal']
+    reservation = task['id'], e.get('agent_id') or e['workflow_id']
+    if any(
+        (workflow_get(w) if threads is WORKFLOW_THREADS else agent_status(w))['project'] == project
+        for threads in (WORKFLOW_THREADS, AGENT_THREADS) for w in threads
+    ):
+        raise ValueError('Project already has an executable worker')
+    if plan['runner'] == 'workflow':
+        workflow_create(project, goal, plan['workflow'], execution=reservation)
+    else:
+        route = supervisor_route(project, goal, plan['write_paths'], plan['risks'])
+        if route['route'] != 'local':
+            execution_transition(task, 'ESCALATED', 'Supervisor routing: ' + ', '.join(route['risks']))
+            return
+        _agent_start(project, goal, plan['acceptance'], plan['max_steps'], plan['timeout_seconds'],
+                     plan['write_paths'], execution=reservation)
+
+
+def execution_job_ids(child, runner):
+    if runner == 'agent':
+        return child['jobs']
+    return [step['job_id'] for step in child['steps'] if step.get('job_id')]
+
+
+def execution_acceptance(task, child):
+    e = task['execution']
+    plan = e['plan']
+    if plan['runner'] == 'agent':
+        gates = {'acceptance': child.get('acceptance_job')}
+    else:
+        gates = {step['id']: step.get('job_id') for step in child['steps'] if step['id'] in plan['gates']}
+    if set(gates) != set(plan['gates']):
+        raise ValueError('Required acceptance jobs missing')
+    evidence = {}
+    for gate, job_id in gates.items():
+        job = get_job_status(job_id)
+        if job['project'] != task['project'] or job['status'] != 'succeeded' or job.get('exit_code') != 0:
+            raise ValueError('Acceptance job did not exit successfully')
+        evidence[gate] = {'job_id': job_id, 'exit_code': 0, 'outputs': []}
+    for output in plan['outputs']:
+        item = evidence[output['step']]
+        actual = inspect_artifact(item['job_id'], output['path'])
+        if actual['sha256'] != output['sha256']:
+            raise ValueError('Required output hash mismatch: ' + output['path'])
+        item['outputs'].append(actual)
+    return evidence
+
+
+def execution_tick_locked(task):
+    e = task['execution']
+    state = e['state']
+    if state in EXECUTION_TERMINAL:
+        return None
+    if state == 'CREATED':
+        execution_transition(task, 'PLANNING')
+    if e['state'] == 'PLANNING':
+        if e.get('wait_for_user'):
+            execution_transition(task, 'BLOCKED', e['wait_for_user'])
+            return None
+        plan = e['plan']
+        key = plan['runner'] + '_id'
+        e[key] = hashlib.sha256(f"{task['id']}:{key}:{e['attempt']}".encode()).hexdigest()[:32]
+        e['deadline'] = time.time() + plan['timeout_seconds']
+        execution_transition(task, 'QUEUED')
+    child = execution_child(task)
+    if child is None:
+        if e['state'] != 'QUEUED':
+            execution_transition(task, 'INTERRUPTED', 'Reserved worker record is missing')
+        elif time.time() >= e['deadline']:
+            execution_transition(task, 'ESCALATED', 'Worker scheduling time budget exhausted')
+        elif time.time() >= e.get('next_dispatch_at', 0) and not (STATE/'deployment-drain.json').exists():
+            try:
+                execution_dispatch(task)
+            except (OSError, ValueError) as exc:
+                reason = str(exc)
+                if reason in {'Agent concurrency limit', 'Workflow concurrency limit reached',
+                              'Local model maintenance running; retry later',
+                              'Deployment draining; new jobs temporarily paused', 'Deployment draining',
+                              'Project already has an executable worker'}:
+                    count = e.get('dispatch_deferrals', 0) + 1
+                    e.update(dispatch_deferrals=count, next_dispatch_at=time.time() + min(30, 2 ** min(count, 5)))
+                    execution_save(task)
+                else:
+                    execution_transition(task, 'ESCALATED', reason[:500] if isinstance(exc, ValueError) else type(exc).__name__)
+        return None
+    runner = e['plan']['runner']
+    job_ids = execution_job_ids(child, runner)
+    status = child['status']
+    job_states = {}
+    for job_id in job_ids:
+        try:
+            job = get_job_status(job_id)
+        except ValueError:
+            job_states[job_id] = {'status': 'missing'}
+        else:
+            job_states[job_id] = {k: job[k] for k in ('status', 'exit_code') if k in job}
+    if e.get('job_states') != job_states:
+        e.update(job_ids=job_ids, job_states=job_states, last_progress_at=time.time())
+        execution_save(task)
+    if status != 'running' and e.get('cancel_requested'):
+        execution_transition(task, 'CANCELLED', 'Worker stopped after cancellation')
+    elif status != 'running' and e.get('timeout_signalled'):
+        execution_transition(task, 'ESCALATED', 'Execution time budget exhausted')
+    elif status == 'succeeded':
+        if e['state'] != 'VERIFYING':
+            execution_transition(task, 'VERIFYING')
+        return child
+    elif status == 'cancelled':
+        execution_transition(task, 'CANCELLED', 'Worker cancellation confirmed')
+    elif status == 'interrupted':
+        execution_transition(task, 'INTERRUPTED', str(child.get('summary') or child.get('reason') or 'Worker interrupted; existing job evidence retained')[:500])
+    elif status in ('failed', 'blocked'):
+        reason = escalation_reason(child) if runner == 'agent' else 'workflow_acceptance_or_dependency_failed'
+        execution_transition(task, 'ESCALATED', reason or 'worker_stopped')
+    elif status == 'running':
+        threads = AGENT_THREADS if runner == 'agent' else WORKFLOW_THREADS
+        worker = threads.get(child['id'])
+        if worker is None or not worker.is_alive():
+            execution_transition(task, 'INTERRUPTED', 'Running worker has no live scheduler lease')
+        elif time.time() >= e['deadline'] and not e.get('timeout_signalled'):
+            (agent_cancel if runner == 'agent' else workflow_cancel)(child['id'])
+            e['timeout_signalled'] = True
+            execution_save(task)
+        elif e['state'] == 'QUEUED':
+            execution_transition(task, 'RUNNING')
+        elif runner == 'agent' and child.get('updated_at', 0) > e['last_progress_at']:
+            e['last_progress_at'] = child['updated_at']
+            execution_save(task)
+    return None
+
+
+def execution_tick(task_id):
+    with LOCK:
+        task = get_task(task_id)
+        child = execution_tick_locked(task)
+    if child is None:
+        return
+    attempt = task['execution']['attempt']
+    try:
+        acceptance = execution_acceptance(task, child)
+    except (OSError, ValueError, KeyError) as exc:
+        state, reason = 'ESCALATED', 'Acceptance evidence rejected: ' + str(exc)[:350]
+        acceptance = None
+    else:
+        state, reason = 'SUCCEEDED', ''
+    with LOCK:
+        task = get_task(task_id)
+        e = task['execution']
+        if e['state'] == 'VERIFYING' and e['attempt'] == attempt:
+            if acceptance is not None:
+                e['acceptance_evidence'] = acceptance
+                if len(task['steps']) == 1 and task['steps'][0]['description'] == 'Run caller-defined acceptance gates':
+                    task['steps'][0].update(status='passed', job_ids=[x['job_id'] for x in acceptance.values()])
+            execution_transition(task, state, reason)
+
+
+EXECUTION_WAKE = threading.Event()
+
+
+def execution_worker():
+    while True:
+        for task in execution_records():
+            if task['execution']['state'] in EXECUTION_TERMINAL:
+                continue
+            try:
+                execution_tick(task['id'])
+            except (OSError, ValueError, KeyError) as exc:
+                with LOCK:
+                    try:
+                        current = get_task(task['id'])
+                        state = current['execution']['state']
+                        if 'FAILED' in EXECUTION_TRANSITIONS.get(state, ()):
+                            execution_transition(current, 'FAILED', 'Reconciliation failed: ' + type(exc).__name__)
+                    except (OSError, ValueError, KeyError):
+                        pass
+        EXECUTION_WAKE.wait(1)
+        EXECUTION_WAKE.clear()
+
+
+def cancel_task_execution(task_id: str):
+    """Request cancellation while preserving worker and acceptance evidence."""
+    with LOCK:
+        task = get_task(task_id)
+        e = task.get('execution')
+        if e is None:
+            raise ValueError('Task is a checklist')
+        if e['state'] in EXECUTION_TERMINAL:
+            return execution_view(task)
+        child = execution_child(task) if 'agent_id' in e or 'workflow_id' in e else None
+        if child and child['status'] == 'running':
+            (agent_cancel if e['plan']['runner'] == 'agent' else workflow_cancel)(child['id'])
+            e['cancel_requested'] = True
+            execution_save(task)
+        else:
+            execution_transition(task, 'CANCELLED', 'Cancellation requested')
+        return execution_view(task)
+
+
+def execution_handoff(task_id):
+    task = get_task(task_id)
+    e = task.get('execution')
+    if e is None or e['state'] not in ('BLOCKED', 'ESCALATED', 'FAILED', 'INTERRUPTED'):
+        raise ValueError('Executable task has no unresolved failure')
+    if e.get('supervisor_resolution'):
+        raise ValueError('Executable task already resolved')
+    return {'task_id': task_id, 'project': task['project'], 'goal': task['goal'], 'state': e['state'],
+            'reason': e['reason'], 'job_ids': e.get('job_ids', []), 'agent_id': e.get('agent_id'),
+            'workflow_id': e.get('workflow_id'), 'plan': e['plan'], 'events': e['events'],
+            'automatic_gpt_callback': False}
+
+
+def resume_task_execution(task_id: str):
+    """Resume an explicitly reviewed blocked or interrupted execution, retaining prior evidence."""
+    with LOCK:
+        task = get_task(task_id)
+        e = task.get('execution')
+        if not e or e['state'] not in ('BLOCKED', 'ESCALATED', 'FAILED', 'INTERRUPTED') or e['attempt'] >= 3:
+            raise ValueError('No remaining resumable attempts')
+        snapshot = {k: v for k, v in e.items() if k not in ('request_id', 'spec_hash', 'plan', 'history')}
+        task['execution'] = {k: e[k] for k in ('request_id', 'spec_hash', 'plan')}
+        now = time.time()
+        task['execution'].update(attempt=e['attempt'] + 1, state='CREATED', reason='', last_progress_at=now,
+                                 history=e['history'] + [snapshot], events=[{'state': 'CREATED', 'at': now, 'reason': 'Explicit resume'}])
+        execution_save(task)
+        EXECUTION_WAKE.set()
+        return execution_view(task)
+
+
+def execution_resolve(task_id, job_id, summary):
+    with LOCK:
+        task = get_task(task_id)
+        e = task['execution']
+        if not e['history'] or e['state'] != 'SUCCEEDED' or job_id not in {x['job_id'] for x in e['acceptance_evidence'].values()}:
+            raise ValueError('A resumed task with successful original acceptance evidence is required')
+        if e.get('supervisor_resolution'):
+            raise ValueError('Executable task already resolved')
+        e['supervisor_resolution'] = {'job_id': job_id, 'summary': summary, 'resolved_at': time.time()}
+        execution_save(task)
+        return e['supervisor_resolution']
+
+
 def update_task(task_id: str, expected_revision: int, step: int, status: str, job_ids: list[str], note: str = ''):
     """Record acceptance evidence with revision checking; passed jobs must actually have succeeded."""
     if status not in ('pending','running','passed','failed','blocked') or len(note)>1500 or len(job_ids)>20:
@@ -408,6 +821,8 @@ def update_task(task_id: str, expected_revision: int, step: int, status: str, jo
     with LOCK:
         task=get_task(task_id)
         if task['revision']!=expected_revision:raise ValueError('Task revision conflict')
+        if 'execution' in task and len(task['steps'])==1 and task['steps'][0]['description']=='Run caller-defined acceptance gates':
+            raise ValueError('Executable acceptance is updated by the orchestrator')
         if type(step) is not int or not 0<=step<len(task['steps']):raise ValueError('Invalid step index')
         states=[get_job_status(jid) for jid in job_ids]
         if any(j['project']!=task['project'] for j in states):raise ValueError('Evidence belongs to another project')
@@ -2092,7 +2507,7 @@ def workflow_retry(workflow_id: str):
     return workflow_create(previous['project'],previous['goal'],steps,retry_of=workflow_id)
 
 
-def workflow_create(project,goal,steps,retry_of=None):
+def workflow_create(project,goal,steps,retry_of=None,execution=None):
     if not isinstance(goal,str) or not goal.strip() or len(goal)>2000:raise ValueError('Invalid workflow goal')
     plan=workflow_plan(project,steps)
     with LOCK,deployment_admission():
@@ -2104,6 +2519,11 @@ def workflow_create(project,goal,steps,retry_of=None):
         record={'id':uuid.uuid4().hex,'project':project,'goal':goal,'created_at':time.time(),'status':'running','steps':plan,
                 'cancel_requested':False,'model_reasoning':False,'snapshot_policy':'independent step snapshots; dependent files need one pipeline'}
         if retry_of:record['retry_of']=retry_of
+        if execution:
+            record['execution_task_id'],record['id']=execution
+            if workflow_path(record['id']).exists():raise ValueError('Workflow reservation already used')
+        elif any(workflow_get(w).get('execution_task_id') and workflow_get(w)['project']==project for w in WORKFLOW_THREADS) or any(agent_status(a).get('execution_task_id') and agent_status(a)['project']==project for a in AGENT_THREADS):
+            raise ValueError('Project already has an executable worker')
         workflow_save(record)
         thread=threading.Thread(target=workflow_worker,args=(record['id'],),daemon=True,name='workflow-'+record['id'][:8])
         WORKFLOW_THREADS[record['id']]=thread;thread.start()
@@ -2872,10 +3292,16 @@ def supervisor_inbox(project: str,limit: int=20):
     items=[]
     for r in records:
         reason=escalation_reason(r)
-        if not reason or r['id'] in parents or r.get('supervisor_resolution'):continue
+        if not reason or r['id'] in parents or r.get('supervisor_resolution') or r.get('execution_task_id'):continue
         items.append({'agent_id':r['id'],'reason':reason,'goal':r.get('goal','')[:1000],
                       'status':r['status'],'summary':(r.get('summary') or '')[:1000],
                       'updated_at':r.get('finished_at',r.get('updated_at'))})
+    for task in execution_records(project):
+        e=task['execution']
+        if e['state'] not in ('BLOCKED','ESCALATED','FAILED','INTERRUPTED') or e.get('supervisor_resolution'):continue
+        items.append({'task_id':task['id'],'agent_id':e.get('agent_id'),'reason':e['reason'],
+                      'goal':task['goal'],'status':e['state'],'updated_at':e['last_progress_at']})
+    items.sort(key=lambda item:item.get('updated_at') or 0,reverse=True)
     return {'project':project,'items':items[:limit],'total':len(items),'automatic_gpt_callback':False}
 
 def supervisor_pending(limit: int=20):
@@ -2886,12 +3312,13 @@ def supervisor_pending(limit: int=20):
         inbox=supervisor_inbox(project,limit)
         total+=inbox['total']
         items.extend({'project':project,**item} for item in inbox['items'])
-    items.sort(key=lambda item:(item.get('updated_at') or 0,item['agent_id']),reverse=True)
+    items.sort(key=lambda item:(item.get('updated_at') or 0,item.get('task_id') or item['agent_id']),reverse=True)
     return {'items':items[:limit],'total':total,'automatic_gpt_callback':False}
 
 
 def supervisor_handoff(agent_id: str):
     """Return a bounded evidence package for GPT to diagnose or directly solve a stopped task."""
+    if task_path(agent_id).is_file():return execution_handoff(agent_id)
     r=agent_status(agent_id)
     reason=escalation_reason(r)
     if not reason:raise ValueError('Agent has no unresolved failure')
@@ -2937,6 +3364,7 @@ def supervisor_verify(agent_id: str):
 def supervisor_resolve(agent_id: str,job_id: str,summary: str):
     """Close a stopped worker's inbox item after an explicit successful same-project verification job."""
     if not isinstance(summary,str) or not summary.strip() or len(summary)>2000:raise ValueError('Resolution summary required')
+    if task_path(agent_id).is_file():return execution_resolve(agent_id,job_id,summary)
     with LOCK:
         r=agent_status(agent_id);job=get_job_status(job_id)
         if not escalation_reason(r) or r.get('supervisor_verification_job')!=job_id or job.get('project')!=r['project'] or job.get('status')!='succeeded':
@@ -3403,6 +3831,10 @@ def agent_worker(agent_id):
 
 def agent_start(project: str,goal: str,acceptance: list[list[str]],max_steps: int=24,timeout_seconds: int=900,write_paths: list[str]=None,parent_agent: str='',required_outputs: list[str]=None):
     """Start a bounded independent model loop with caller-owned acceptance commands."""
+    return _agent_start(project,goal,acceptance,max_steps,timeout_seconds,write_paths,parent_agent,required_outputs)
+
+
+def _agent_start(project,goal,acceptance,max_steps,timeout_seconds,write_paths,parent_agent='',required_outputs=None,execution=None):
     cfg=agent_policy(project)
     write_paths=[] if write_paths is None else write_paths
     if type(write_paths) is not list or len(write_paths)>40 or any(type(x) is not str for x in write_paths) or len(set(write_paths))!=len(write_paths):raise ValueError('Invalid write scope')
@@ -3429,6 +3861,11 @@ def agent_start(project: str,goal: str,acceptance: list[list[str]],max_steps: in
         r={'id':uuid.uuid4().hex,'project':project,'goal':goal,'acceptance':acceptance,'status':'running',
            'max_steps':max_steps,'deadline':time.time()+timeout_seconds,'jobs':[],'history':[],
            'cancel_requested':False,'delegates':0,'created_at':time.time(),'write_paths':write_paths,'required_outputs':required_outputs,'changes':{},'metrics':{},'num_ctx':cfg.get('num_ctx',8192),'parent_agent':parent_agent,'model_pin':{k:cfg[k] for k in ('model','provider','model_digest') if k in cfg}}
+        if execution:
+            r['execution_task_id'],r['id']=execution
+            if agent_path(r['id']).exists():raise ValueError('Agent reservation already used')
+        elif any(workflow_get(w).get('execution_task_id') and workflow_get(w)['project']==project for w in WORKFLOW_THREADS):
+            raise ValueError('Project already has an executable worker')
         agent_save(r)
         t=threading.Thread(target=agent_worker,args=(r['id'],),daemon=True,name='agent-'+r['id'][:8])
         AGENT_THREADS[r['id']]=t;t.start()
@@ -4449,6 +4886,8 @@ def capability_registry():
         'dependency.run':run_with_dependencies,
         'workflow.start':workflow_start,'workflow.retry':workflow_retry,'workflow.status':workflow_get,'workflow.list':workflow_list,'workflow.cancel':workflow_cancel,
         'task.create':create_task,'task.status':get_task,'task.update':update_task,
+        'task.execute':execute_task,'task.executions':list_task_executions,
+        'task.cancel_execution':cancel_task_execution,'task.resume_execution':resume_task_execution,
         'web.check':run_web_check,'web.e2e':web_e2e,'web.runtime_check':runtime_check_browser,'deployment.request':request_deployment,'deployment.status':get_deployment_status,'deployment.auto_status':deployment_auto_status,'deployment.activity':deployment_activity,
         'job.run':run_command,'job.pipeline':run_pipeline,'job.batch':run_batch,'job.status':get_job_status,'job.logs':get_job_logs,
         'job.wait':wait_jobs,'job.cancel':cancel_job,'job.continue':continue_job,
@@ -4532,6 +4971,7 @@ if __name__ == '__main__':
     recover_jobs()
     recover_workflows()
     recover_agents()
+    threading.Thread(target=execution_worker,daemon=True,name='task-orchestrator').start()
     if model_update_policy() is not None:
         threading.Thread(target=model_update_worker,daemon=True,name='model-updater').start()
     from mcp.server.fastmcp import FastMCP

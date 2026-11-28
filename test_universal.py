@@ -71,6 +71,130 @@ class UniversalTest(unittest.TestCase):
         self.assertEqual(s.get_task(t['id'])['steps'][1]['job_ids'],[jid])
         with self.assertRaises(ValueError):s.update_task(t['id'],0,1,'passed',[jid])
 
+
+    def drive_execution(self, task_id, timeout=10):
+        import time
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            s.execution_tick(task_id)
+            execution = s.get_task(task_id)['execution']
+            if execution['state'] in s.EXECUTION_TERMINAL:
+                return execution
+            time.sleep(.05)
+        self.fail('Execution did not reach a terminal state')
+
+    def test_executable_agent_starts_and_requires_original_acceptance(self):
+        s.create_project('Demo')
+        cmd = [['python3', '-c', 'assert 2 + 2 == 4']]
+        with patch.object(s, 'agent_policy', return_value={'provider': 'openai', 'model': 'test'}), \
+             patch.object(s, 'agent_model', return_value={'action': 'finish'}), \
+             patch.object(s, 'model_runtime_result'), patch.object(s, 'admission_capacity', return_value=1):
+            first = s.invoke_capability('task.execute', {'project': 'Demo', 'goal': 'Verify a change',
+                                                          'idempotency_key': 'agent', 'runner': 'agent', 'acceptance': cmd})
+            e = self.drive_execution(first['id'])
+            self.assertEqual(e['state'], 'SUCCEEDED', e)
+            self.assertEqual(s.agent_status(e['agent_id'])['execution_task_id'], first['id'])
+            job_id = e['acceptance_evidence']['acceptance']['job_id']
+            self.assertEqual(s.get_job_status(job_id)['exit_code'], 0)
+            self.assertIn('VERIFYING', [event['state'] for event in e['events']])
+
+    def test_execution_recovers_unlinked_reservation_and_never_runs_checklist(self):
+        s.create_project('Demo')
+        checklist = s.create_task('Demo', 'Verify a change', ['legacy acceptance'])
+        steps = [{'id': 'verify', 'commands': [['true']]}]
+        call = ('Demo', checklist['goal'], 'legacy-reconnect', 'workflow')
+        task = s.execute_task(*call, workflow=steps, acceptance_steps=['verify'], task_id=checklist['id'])
+        with patch.object(s, 'execution_dispatch'):
+            s.execution_tick(task['id'])
+        queued = s.get_task(task['id'])['execution']
+        self.assertEqual(queued['state'], 'QUEUED')
+        self.assertFalse(s.workflow_path(queued['workflow_id']).exists())
+        replay = s.execute_task(*call, workflow=steps, acceptance_steps=['verify'], task_id=checklist['id'])
+        self.assertEqual(replay['execution']['workflow_id'], queued['workflow_id'])
+        with self.assertRaises(ValueError):
+            s.execute_task(*call, workflow=[{'id': 'verify', 'commands': [['false']]}],
+                           acceptance_steps=['verify'], task_id=checklist['id'])
+        other = s.create_task('Demo', 'just a checklist', ['do this'])
+        self.assertNotIn('execution', s.get_task(other['id']))
+        with patch.object(s.threading.Thread, 'start'):
+            s.execution_tick(task['id'])
+        self.assertTrue(s.workflow_path(queued['workflow_id']).is_file())
+        self.assertEqual(s.workflow_get(queued['workflow_id'])['execution_task_id'], task['id'])
+        s.WORKFLOW_THREADS.pop(queued['workflow_id'])
+
+    def test_execution_workflow_uses_exit_status_and_hashes(self):
+        s.create_project('Demo')
+        for label, code, expected_hash, good in (
+                ('pass', 'open("receipt.txt","w").write("ok")',
+                 s.digest(b'ok'), True),
+                ('bad-hash', 'open("receipt.txt","w").write("wrong")',
+                 s.digest(b'ok'), False),
+                ('missing', 'pass', s.digest(b'ok'), False),
+                ('exit', 'raise SystemExit(3)', s.digest(b'ok'), False)):
+            with self.subTest(label=label), patch.object(s, 'admission_capacity', return_value=1):
+                task = s.execute_task('Demo', 'Verify candidate', label, 'workflow',
+                                      workflow=[{'id': 'verify', 'commands': [['python3', '-c', code]]}],
+                                      acceptance_steps=['verify'],
+                                      outputs=[{'step': 'verify', 'path': 'receipt.txt', 'sha256': expected_hash}])
+                e = self.drive_execution(task['id'])
+                self.assertEqual(e['state'], 'SUCCEEDED' if good else 'ESCALATED', e)
+                if good:
+                    self.assertEqual(e['acceptance_evidence']['verify']['outputs'][0]['sha256'], expected_hash)
+                else:
+                    self.assertNotIn('acceptance_evidence', e)
+                    self.assertEqual(s.supervisor_handoff(task['id'])['task_id'], task['id'])
+                    self.assertTrue(any(item.get('task_id') == task['id'] for item in s.supervisor_pending()['items']))
+
+    def test_execution_failures_and_explicit_user_wait(self):
+        s.create_project('Demo')
+        waiting = s.execute_task('Demo', 'Check evidence', 'wait', 'agent', acceptance=[['true']],
+                                 wait_for_user='Local input needed')
+        with patch.object(s, '_agent_start') as start:
+            self.assertEqual(self.drive_execution(waiting['id'])['state'], 'BLOCKED')
+            s.execution_tick(waiting['id'])
+            start.assert_not_called()
+        failed = s.execute_task('Demo', 'Check evidence', 'provider', 'agent', acceptance=[['true']])
+        with patch.object(s, '_agent_start', side_effect=ValueError('Model unavailable')):
+            self.assertEqual(self.drive_execution(failed['id'])['state'], 'ESCALATED')
+        self.assertEqual(s.supervisor_handoff(failed['id'])['reason'], 'Model unavailable')
+        self.assertFalse(s.supervisor_handoff(failed['id'])['automatic_gpt_callback'])
+
+    def test_execution_recovers_dead_workflow_and_retains_evidence(self):
+        s.create_project('Demo')
+        task = s.execute_task('Demo', 'Check evidence', 'crash', 'workflow',
+                              workflow=[{'id': 'check', 'commands': [['true']]}], acceptance_steps=['check'])
+        with patch.object(s.threading.Thread, 'start'):
+            s.execution_tick(task['id'])
+        old = s.get_task(task['id'])['execution']['workflow_id']
+        s.recover_workflows()
+        s.execution_tick(task['id'])
+        self.assertEqual(s.get_task(task['id'])['execution']['state'], 'INTERRUPTED')
+        s.WORKFLOW_THREADS.pop(old)
+        next_attempt = s.resume_task_execution(task['id'])
+        self.assertEqual(next_attempt['execution']['history'][0]['workflow_id'], old)
+        with patch.object(s.threading.Thread, 'start'):
+            s.execution_tick(task['id'])
+        reserved = s.get_task(task['id'])['execution']['workflow_id']
+        s.WORKFLOW_THREADS.pop(reserved)
+        self.assertNotEqual(reserved, old)
+        self.assertEqual(self.drive_execution(task['id'])['state'], 'INTERRUPTED')
+
+    def test_execution_preserves_queue_during_deployment(self):
+        s.create_project('Demo')
+        task = s.execute_task('Demo', 'Check evidence', 'drain', 'workflow',
+                              workflow=[{'id': 'check', 'commands': [['true']]}], acceptance_steps=['check'])
+        marker = self.state/'deployment-drain.json'
+        marker.write_text('{}')
+        s.execution_tick(task['id'])
+        execution = s.get_task(task['id'])['execution']
+        self.assertEqual(execution['state'], 'QUEUED')
+        self.assertFalse(s.workflow_path(execution['workflow_id']).exists())
+        marker.unlink()
+        with patch.object(s.threading.Thread, 'start'):
+            s.execution_tick(task['id'])
+        self.assertTrue(s.workflow_path(execution['workflow_id']).is_file())
+        s.WORKFLOW_THREADS.pop(execution['workflow_id'])
+
     def test_web_check_executes_real_loopback_http(self):
         s.create_project('WebDemo')
         p=self.root/'WebDemo';(p/'index.html').write_text('<h1>DEMO_OK</h1>')
