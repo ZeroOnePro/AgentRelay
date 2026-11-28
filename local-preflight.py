@@ -672,6 +672,25 @@ def enable_fifa_install():
     atomic_json(server.ios_install_policy_path(),{'identity':p['identity'],'device_hash':server.digest(p['udid'].encode()),'bundle':server.FIFA_DIAGNOSTIC_BUNDLE,'tool_hashes':server.ios_install_fingerprint([Path(x) for x in tools.values()]),'material_hashes':server.ios_install_fingerprint(materials)})
     print('Approved exact-device FIFA updates from HarnessOutputs; no uninstall or arbitrary app.')
 
+def show_fifa_install_progress():
+    import server
+    server.recover_projects()
+    records=[]
+    for path in (server.STATE/'broker-requests').glob('*.json'):
+        try:
+            value=server.broker_status_request(path.stem)
+            if value.get('kind')=='ios_install':records.append(value)
+        except (OSError,ValueError):continue
+    if not records:
+        print('No FIFA installation requested.');return
+    record=max(records,key=lambda v:v['created_at'])
+    pct=record.get('percent')
+    print('FIFA16 installation: '+record['status'])
+    print('Stage: '+record.get('stage','unknown'))
+    print('Progress: '+(str(pct)+'%' if type(pct) is int else 'not reported by tool'))
+    print('Request: '+record['id'])
+    if record.get('reason'):print(record['reason'])
+
 def revoke_fifa_install():
     import server
     server.ios_install_policy_path().unlink(missing_ok=True)
@@ -797,6 +816,7 @@ def main():
     g.add_argument('--register-ios-device',nargs=3,metavar=('PROJECT','UDID','PROCESS'))
     g.add_argument('--register-fifa-diagnostics',action='store_true')
     g.add_argument('--enable-fifa-install',action='store_true')
+    g.add_argument('--fifa-install-progress',action='store_true')
     g.add_argument('--revoke-fifa-install',action='store_true')
     g.add_argument('--revoke-ios-device',metavar='PROJECT')
     g.add_argument('--approve-gradle-cache',nargs=2,metavar=('REQUEST_ID','MODULES_2_PATH'))
@@ -805,6 +825,7 @@ def main():
         if a.register_ios_device:register_ios_device(*a.register_ios_device);return 0
         if a.register_fifa_diagnostics:register_fifa_diagnostics();return 0
         if a.enable_fifa_install:enable_fifa_install();return 0
+        if a.fifa_install_progress:show_fifa_install_progress();return 0
         if a.revoke_fifa_install:revoke_fifa_install();return 0
         if a.revoke_ios_device:revoke_ios_device(a.revoke_ios_device);return 0
         if a.approve_gradle_cache:

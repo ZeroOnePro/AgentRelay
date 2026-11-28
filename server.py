@@ -3943,130 +3943,7 @@ def ios_install_worker(record):
                     ios_install_progress(record,'transfer' if phase in ('copying','uploading','transferring') else 'installing',int(match[2]),reported_phase=phase)
                 elif re.search(r'\b(?:Installing|Upgrading)\b',line,re.I):
                     if record.get('stage')!='installing':ios_install_progress(record,'installing',None)
-                if re.search(r'\b(?:Upgrade|Install|Installation)\s+Complete\b|^\s*Complete\s*
-    """Report the staged Gradle read-only dependency cache, without exposing host paths."""
-    project_root(project)
-    if PROJECT_CONFIG.get(project,{}).get('java_runtime') is not True:raise ValueError('Java runtime not staged for project')
-    root=runtime_root(project);cache=root/'dependency-cache';modules=cache/'modules-2'
-    if cache.is_symlink() or modules.is_symlink():raise ValueError('Unsafe staged Gradle cache')
-    result={'project':project,'ready':modules.is_dir(),'offline_builds':True}
-    marker=cache/'harness-refresh.json'
-    if marker.is_file() and not marker.is_symlink() and marker.stat().st_size<=4096:
-        value=json.loads(marker.read_text())
-        for key in ('updated_at','files','bytes','request_id'):
-            if key in value:result[key]=value[key]
-    return result
-
-def gradle_cache_request(project: str):
-    """Request a locally approved import of a prepared Gradle modules-2 cache; never enable worker network."""
-    gradle_cache_status(project)
-    root=runtime_root(project);st=root.stat()
-    return broker_request({'kind':'gradle_cache','operation':'refresh_read_only_cache','project':project,'project_identity':dynamic_identity(project_root(project)),'runtime_identity':[st.st_dev,st.st_ino]})
-
-
-def capability_registry():
-    # Stable namespace, curated typed functions. Only explicitly registered functions can run.
-    return {
-        'workspace.create':create_project,'workspace.profile':project_profile,'workspace.list':list_projects,
-        'runtime.inventory':runtime_inventory,'runtime.action':run_project_action,'runtime.prepare':runtime_prepare,
-        'agent.start':agent_start,'agent.status':agent_status,'agent.cancel':agent_cancel,'agent.report':agent_report,'agent.resume':agent_resume,'supervisor.route':supervisor_route,'supervisor.submit':supervisor_submit,'supervisor.inbox':supervisor_inbox,'supervisor.handoff':supervisor_handoff,'supervisor.verify':supervisor_verify,'supervisor.resolve':supervisor_resolve,'supervisor.metrics':supervisor_metrics,'context.search':context_search,'context.memory':context_memory,'context.pack':context_pack,'model.status':model_status,'model.rollback':model_rollback,'model.evaluate':model_evaluate,'model.runtime':model_runtime,
-        'dependency.request':request_dependency_bundle,'dependency.status':get_dependency_bundle_status,
-        'dependency.run':run_with_dependencies,
-        'workflow.start':workflow_start,'workflow.status':workflow_get,'workflow.list':workflow_list,'workflow.cancel':workflow_cancel,
-        'task.create':create_task,'task.status':get_task,'task.update':update_task,
-        'web.check':run_web_check,'web.e2e':web_e2e,'web.runtime_check':runtime_check_browser,'deployment.request':request_deployment,'deployment.status':get_deployment_status,'deployment.auto_status':deployment_auto_status,'deployment.activity':deployment_activity,
-        'job.run':run_command,'job.pipeline':run_pipeline,'job.batch':run_batch,'job.status':get_job_status,'job.logs':get_job_logs,
-        'job.wait':wait_jobs,'job.cancel':cancel_job,'job.continue':continue_job,
-        'file.list':list_files,'file.read':read_file,'file.write':write_file,'file.search':search_code,
-        'file.apply':apply_changes,'file.mkdir':make_directory,'file.delete':delete_file,'file.move':move_file,
-        'job.file':read_job_file,'job.apply':apply_job_changes,'git.inspect':git_inspect,'git.commit':git_commit_branch,
-        'artifact.inspect':inspect_artifact,'artifact.export':export_artifact,
-        'broker.status':broker_status,'broker.request_status':broker_status_request,'host.list':host_list,'host.inspect':host_inspect,'host.read':host_read,'host.create':host_create,'host.import':host_import,'host.export':host_export,'job.run_with_host_inputs':run_with_host_inputs,'host.request':host_request,'host.replace_request':host_replace_request,'git.conflicts':git_conflicts,'git.resolve_request':git_resolve_request,'git.remote.refs':git_remote_refs,'git.remote.fetch':git_remote_fetch,'git.remote.request':git_remote_request,
-        'docker.request':request_docker_build,'docker.status':get_docker_build_status,
-        'device.ios.status':ios_status,'device.ios.syslog':ios_syslog,'device.ios.crashes':ios_crashes,'device.ios.documents':ios_documents,'device.ios.install.start':ios_install_start,'device.ios.install.status':ios_install_status,'device.ios.install.readiness':ios_install_readiness,'gradle.cache.status':gradle_cache_status,'gradle.cache.request':gradle_cache_request,
-        'terminal.run':run_terminal,'terminal.write':terminal_write,'terminal.resize':terminal_resize
-    }
-
-
-def capability_type_schema(annotation):
-    from typing import get_origin,get_args
-    origin=get_origin(annotation)
-    if annotation in (str,int,bool,float):
-        return {'type':{str:'string',int:'integer',bool:'boolean',float:'number'}[annotation]}
-    if annotation is list or origin is list:
-        args=get_args(annotation)
-        return {'type':'array','items':capability_type_schema(args[0]) if args else {}}
-    if annotation is dict or origin is dict:
-        args=get_args(annotation)
-        if args and args[0] is not str:raise TypeError('Only string object keys supported')
-        return {'type':'object','additionalProperties':capability_type_schema(args[1]) if args else True}
-    raise TypeError('Unsupported capability annotation: '+str(annotation))
-
-
-def capability_input_schema(fn):
-    import inspect
-    parameters=inspect.signature(fn).parameters
-    return {'type':'object','properties':{name:capability_type_schema(p.annotation) for name,p in parameters.items()},
-            'required':[name for name,p in parameters.items() if p.default is inspect.Parameter.empty],
-            'additionalProperties':False}
-
-
-def validate_capability_value(value,schema,path):
-    if not schema or schema is True:return
-    t=schema.get('type')
-    if t=='string' and type(value) is not str or t=='integer' and type(value) is not int or t=='boolean' and type(value) is not bool or t=='number' and type(value) not in (int,float):
-        raise ValueError('Invalid argument type: '+path)
-    if t=='array':
-        if type(value) is not list:raise ValueError('Invalid array: '+path)
-        for i,v in enumerate(value):validate_capability_value(v,schema['items'],path+'['+str(i)+']')
-    if t=='object':
-        if type(value) is not dict or any(type(k) is not str for k in value):raise ValueError('Invalid object: '+path)
-        properties=schema.get('properties',{})
-        if any(k not in value for k in schema.get('required',[])):raise ValueError('Missing required arguments: '+path)
-        for key,v in value.items():
-            child=properties.get(key,schema.get('additionalProperties',True))
-            if child is False:raise ValueError('Unknown argument: '+path+'.'+key)
-            validate_capability_value(v,child,path+'.'+key)
-
-
-def capability_catalog():
-    """Discover names and typed arguments without requiring MCP schema changes."""
-    import inspect
-    result=[]
-    for name,fn in sorted(capability_registry().items()):
-        result.append({'name':name,'signature':str(inspect.signature(fn)),'input_schema':capability_input_schema(fn),
-                       'description':(inspect.getdoc(fn) or '').split('\n')[0]})
-    return {'contract_version':1,'capabilities':result,'execution':'existing scoped primitives; no new host authority'}
-
-
-def invoke_capability(name: str, arguments: dict):
-    """Invoke an explicitly registered capability with named arguments; no arbitrary dispatch."""
-    import inspect
-    if not isinstance(name,str) or not isinstance(arguments,dict) or len(json.dumps(arguments,ensure_ascii=False))>1_200_000:
-        raise ValueError('Invalid capability request')
-    fn=capability_registry().get(name)
-    if fn is None:raise ValueError('Unknown capability; call capability_catalog')
-    validate_capability_value(arguments,capability_input_schema(fn),'arguments')
-    try:bound=inspect.signature(fn).bind(**arguments)
-    except TypeError as exc:raise ValueError('Capability argument mismatch: '+str(exc)) from exc
-    return fn(*bound.args,**bound.kwargs)
-
-
-if __name__ == '__main__':
-    recover_projects()
-    recover_jobs()
-    recover_workflows()
-    recover_agents()
-    if model_update_policy() is not None:
-        threading.Thread(target=model_update_worker,daemon=True,name='model-updater').start()
-    from mcp.server.fastmcp import FastMCP
-    port=int(os.environ.get('DEV_HARNESS_PORT','8769'))
-    if not 1024<=port<=65535:raise ValueError('Invalid local MCP port')
-    mcp = FastMCP('WSL Dev Harness', host='127.0.0.1', port=port, stateless_http=True, json_response=True)
-    for tool in (server_info,list_projects,list_files,read_file,write_file,git_inspect,run_command,get_job_status,get_job_logs,cancel_job,delete_file,move_file,inspect_artifact,export_artifact,search_code,apply_changes,run_pipeline,continue_job,list_jobs,read_job_file,apply_job_changes,make_directory,git_commit_branch,run_terminal,terminal_write,terminal_resize,run_batch,wait_jobs,request_docker_build,get_docker_build_status,create_project,project_profile,run_project_action,create_task,get_task,update_task,run_web_check,run_with_dependencies,request_dependency_bundle,get_dependency_bundle_status,request_deployment,get_deployment_status,capability_catalog,invoke_capability):
-        mcp.tool()(tool)
-    mcp.run(transport='streamable-http')
-,line,re.I):complete=True
+                if re.search(r'\b(?:Upgrade|Install|Installation)[: ]+Complete\b|^\s*Complete\s*$',line,re.I):complete=True
             # The Ubuntu legacy CLI supports upgrade. Never uninstall or fall back to install.
             rc=ios_install_run_tool([tools['installer'],'-u',p['udid'],'-g',str(signed)],work,1800,progress)
             if rc!=0 or failed or not complete:raise ValueError('Installer completion not confirmed')
@@ -4156,7 +4033,7 @@ def capability_registry():
         'artifact.inspect':inspect_artifact,'artifact.export':export_artifact,
         'broker.status':broker_status,'broker.request_status':broker_status_request,'host.list':host_list,'host.inspect':host_inspect,'host.read':host_read,'host.create':host_create,'host.import':host_import,'host.export':host_export,'job.run_with_host_inputs':run_with_host_inputs,'host.request':host_request,'host.replace_request':host_replace_request,'git.conflicts':git_conflicts,'git.resolve_request':git_resolve_request,'git.remote.refs':git_remote_refs,'git.remote.fetch':git_remote_fetch,'git.remote.request':git_remote_request,
         'docker.request':request_docker_build,'docker.status':get_docker_build_status,
-        'device.ios.status':ios_status,'device.ios.syslog':ios_syslog,'device.ios.crashes':ios_crashes,'device.ios.documents':ios_documents,'gradle.cache.status':gradle_cache_status,'gradle.cache.request':gradle_cache_request,
+        'device.ios.status':ios_status,'device.ios.syslog':ios_syslog,'device.ios.crashes':ios_crashes,'device.ios.documents':ios_documents,'device.ios.install.start':ios_install_start,'device.ios.install.status':ios_install_status,'device.ios.install.readiness':ios_install_readiness,'gradle.cache.status':gradle_cache_status,'gradle.cache.request':gradle_cache_request,
         'terminal.run':run_terminal,'terminal.write':terminal_write,'terminal.resize':terminal_resize
     }
 
