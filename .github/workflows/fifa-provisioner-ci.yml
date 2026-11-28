@@ -1,7 +1,7 @@
 name: FIFA provisioning candidate CI
 on:
   push:
-    branches: [harness/fifa-provisioner-v02-ci-dbus]
+    branches: [harness/fifa-provisioner-v02-ci-features]
 permissions:
   contents: read
 jobs:
