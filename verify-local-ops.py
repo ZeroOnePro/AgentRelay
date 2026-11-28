@@ -147,7 +147,7 @@ async def main(args):
                     if isinstance(value,dict) and set(value)=={'result'}:value=value['result']
                     return value
                 info=await call('server_info',{})
-                assert info['version'] in ('0.5.0','0.5.1'),info
+                assert info['version'] in ('0.5.0','0.5.1','0.6.0'),info
                 with tempfile.TemporaryDirectory(prefix='harness-smoke-',dir=root) as tmp:
                     folder=Path(tmp)
                     await check_git(call,args.project,root,folder)
@@ -172,6 +172,7 @@ if __name__=='__main__':
     parser.add_argument('--docker-status',metavar='REQUEST_ID',help='Read an existing local Docker request; never runs a build')
     parser.add_argument('--approve-smoke',action='store_true',help='Explicitly approve ONLY the fixed synthetic two-file Docker smoke context; no general build approval')
     args=parser.parse_args()
+    server.recover_projects()
     if args.approve_smoke and not args.docker: parser.error('--approve-smoke requires --docker')
     if args.docker_status:
         if args.docker: parser.error('--docker-status cannot be combined with --docker')

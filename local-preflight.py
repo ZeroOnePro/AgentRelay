@@ -138,6 +138,200 @@ def prepare_wheelhouse(lock,output):
     return output
 
 
+TOOLCHAINS={
+    'python':('python3','python3-venv','python3-pip'),
+    'javascript':('nodejs','npm'),
+    'native':('build-essential','cmake','ninja-build','pkg-config'),
+    'rust':('rustc','cargo'),
+    'go':('golang-go',),
+    'java':('default-jdk','maven'),
+    'ruby':('ruby','ruby-bundler'),
+    'lua':('lua5.1',),
+}
+
+
+def register_existing(config,project):
+    """Local operator explicitly adopts one existing project, never recursively discovers it."""
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}',project) or not allowed_name(project):
+        raise ValueError('Invalid project name')
+    c=json.loads(config.read_text());root=Path(c['workspace']).expanduser().resolve()
+    p=root/project
+    if p.is_symlink() or not p.is_dir() or p.resolve().parent!=root:
+        raise ValueError('Existing project must be a direct, non-symlink workspace child')
+    c.setdefault('projects',{}).setdefault(project,{'snapshot_exclude':[]})
+    atomic_json(config,c)
+    return p
+
+
+def clone_github(config,repository,project):
+    """Local, explicit public GitHub clone; no credentials, submodules or hooks."""
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repository) or any(x in ('.','..') for x in repository.split('/')):
+        raise ValueError('Expected GitHub owner/repository')
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}',project) or not allowed_name(project):
+        raise ValueError('Invalid new project name')
+    c=json.loads(config.read_text());root=Path(c['workspace']).expanduser().resolve()
+    dest=root/project
+    if dest.exists() or dest.is_symlink() or project in c.get('projects',{}):raise ValueError('Destination already exists')
+    with tempfile.TemporaryDirectory(prefix='harness-git-home-') as tmp:
+        env=dict(SAFE_ENV,HOME=tmp,GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null',GIT_TERMINAL_PROMPT='0')
+        subprocess.run(['/usr/bin/git','-c','core.hooksPath=/dev/null','-c','credential.helper=','clone',
+                        '--no-recurse-submodules','--no-tags','--template=','--','https://github.com/'+repository+'.git',str(dest)],
+                       env=env,check=True,timeout=300)
+    return register_existing(config,project)
+
+
+def publish_new_github(config,project,branch,expected_commit,repository):
+    """Explicit local publication of one exact commit to a NEW private GitHub repository."""
+    import server
+    server.recover_projects()
+    path=server.project_root(project)
+    if not re.fullmatch(r'harness/[A-Za-z0-9][A-Za-z0-9_-]{0,79}',branch) or not re.fullmatch(r'[a-f0-9]{40}|[a-f0-9]{64}',expected_commit):
+        raise ValueError('Expected a reviewed harness/* branch and exact commit hash')
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repository) or any(x in ('.','..') for x in repository.split('/')):
+        raise ValueError('Expected GitHub owner/repository')
+    git=['/usr/bin/git','-c','core.hooksPath=/dev/null','-C',str(path)]
+    actual=subprocess.check_output([*git,'rev-parse','--verify','refs/heads/'+branch],
+                                   text=True,env=server.ENV,timeout=20).strip()
+    if actual!=expected_commit:raise ValueError('Branch changed since review; no repository created')
+    gh=shutil.which('gh')
+    if not gh:raise ValueError('Install and authenticate GitHub CLI locally first')
+    print('Creating NEW PRIVATE GitHub repository:',repository,'from exact commit:',expected_commit,flush=True)
+    subprocess.run([gh,'repo','create',repository,'--private'],check=True,timeout=120)
+    try:
+        remote=json.loads(subprocess.check_output([gh,'repo','view',repository,'--json','nameWithOwner,visibility'],text=True,timeout=30))
+        if remote.get('nameWithOwner','').lower()!=repository.lower() or remote.get('visibility')!='PRIVATE':
+            raise ValueError('New remote identity or privacy mismatch')
+        subprocess.run([*git,'push','--porcelain','https://github.com/'+repository+'.git',
+                        expected_commit+':refs/heads/main'],check=True,timeout=180)
+    except BaseException:
+        print('Repository may already have been created; no automatic deletion or force-push performed.',file=sys.stderr)
+        raise
+    print('Published exact commit to new private repository:',repository,flush=True)
+    return repository
+
+
+def validate_npm_lock(package,lock):
+    """Limit the network fetch to integrity-pinned npm registry packages, no Git/file/workspace dependencies."""
+    from urllib.parse import urlsplit
+    if not isinstance(package,dict) or not isinstance(lock,dict) or lock.get('lockfileVersion') not in (2,3):
+        raise ValueError('npm lockfile v2/v3 required')
+    packages=lock.get('packages')
+    if not isinstance(packages,dict) or '' not in packages or len(packages)>10000 or package.get('workspaces'):
+        raise ValueError('Expected a bounded non-workspace npm lockfile')
+    def validate_specs(obj):
+        for field in ('dependencies','devDependencies','optionalDependencies','peerDependencies'):
+            specs=obj.get(field,{})
+            if not isinstance(specs,dict):raise ValueError('Invalid npm dependency map')
+            for name,spec in specs.items():
+                if not isinstance(spec,str) or not re.fullmatch(r'[0-9A-Za-z*^~<>=|.+ -]+',spec) or spec.startswith('.'):
+                    raise ValueError('Non-registry npm dependency spec: '+name)
+        if obj.get('overrides'):raise ValueError('npm overrides require separate review')
+    validate_specs(package)
+    for key,item in packages.items():
+        if not isinstance(item,dict):raise ValueError('Invalid npm lock entry')
+        validate_specs(item)
+        if key=='':continue
+        if not key.startswith('node_modules/') or '..' in Path(key).parts or item.get('link'):
+            raise ValueError('Local, linked or workspace package not supported')
+        resolved=item.get('resolved','')
+        u=urlsplit(resolved)
+        if u.scheme!='https' or u.netloc!='registry.npmjs.org' or not u.path.startswith('/') or u.query or u.fragment:
+            raise ValueError('Only npm registry HTTPS tarballs are allowed: '+key)
+        if not isinstance(item.get('integrity'),str) or not re.fullmatch(r'sha512-[A-Za-z0-9+/]+={0,2}',item['integrity']):
+            raise ValueError('SHA512 integrity required: '+key)
+    # v2 may contain a duplicate legacy dependency tree. Reject inconsistent
+    # or unreviewed URLs there rather than allowing npm to interpret them.
+    def validate_legacy(tree,depth=0):
+        if not isinstance(tree,dict) or depth>30:raise ValueError('Invalid legacy npm lock tree')
+        for name,item in tree.items():
+            if not isinstance(item,dict):raise ValueError('Invalid legacy npm entry')
+            resolved=item.get('resolved')
+            if resolved:
+                u=urlsplit(resolved)
+                if u.scheme!='https' or u.netloc!='registry.npmjs.org' or u.query or u.fragment:
+                    raise ValueError('Unreviewed legacy npm URL: '+name)
+                if not re.fullmatch(r'sha512-[A-Za-z0-9+/]+={0,2}',item.get('integrity','')):
+                    raise ValueError('Unpinned legacy npm dependency: '+name)
+            if 'dependencies' in item:validate_legacy(item['dependencies'],depth+1)
+    if 'dependencies' in lock:validate_legacy(lock['dependencies'])
+    return len(packages)-1
+
+
+def prepare_npm_bundle(package_path,lock_path,output,expected_lock_hash):
+    package_path=regular_input(package_path);lock_path=regular_input(lock_path)
+    output=Path(output).expanduser().absolute()
+    if output.suffix!='.zip' or output.exists() or output.is_symlink() or not output.parent.is_dir():
+        raise ValueError('Choose a new .zip output in an existing directory')
+    if max(package_path.stat().st_size,lock_path.stat().st_size)>16_000_000:raise ValueError('npm manifest too large')
+    package_bytes=package_path.read_bytes();lock_bytes=lock_path.read_bytes()
+    if hashlib.sha256(lock_bytes).hexdigest()!=expected_lock_hash:raise ValueError('Reviewed npm lock hash mismatch')
+    count=validate_npm_lock(json.loads(package_bytes),json.loads(lock_bytes))
+    with tempfile.TemporaryDirectory(prefix='harness-npm-bundle-') as tmp:
+        root=Path(tmp);project=root/'project';project.mkdir();cache=root/'cache';cache.mkdir()
+        (project/'package.json').write_bytes(package_bytes);(project/'package-lock.json').write_bytes(lock_bytes)
+        env=dict(SAFE_ENV,HOME=tmp,NPM_CONFIG_USERCONFIG=os.devnull,NPM_CONFIG_GLOBALCONFIG=os.devnull)
+        cmd=['/usr/bin/npm','ci','--ignore-scripts','--no-audit','--no-fund','--registry=https://registry.npmjs.org/',
+             '--cache',str(cache),'--userconfig=/dev/null','--globalconfig=/dev/null']
+        print('Fetching reviewed npm lock:',count,'packages; lifecycle scripts disabled',flush=True)
+        subprocess.run(cmd,cwd=project,env=env,check=True,timeout=900)
+        files=[]
+        if (cache/'_cacache').is_dir():
+            for p in sorted((cache/'_cacache').rglob('*')):
+                if p.is_symlink():raise ValueError('Unexpected symlink in npm cache')
+                if p.is_file():
+                    if p.stat().st_nlink!=1:raise ValueError('Unexpected hard link in npm cache')
+                    files.append(p)
+        if len(files)>60000 or sum(p.stat().st_size for p in files)>1_000_000_000:
+            raise ValueError('npm cache exceeds bundle limit')
+        with output.open('xb') as stream:
+            with zipfile.ZipFile(stream,'w',compression=zipfile.ZIP_STORED) as z:
+                z.writestr('package.json',package_bytes);z.writestr('package-lock.json',lock_bytes)
+                for p in files:z.write(p,'cache/'+p.relative_to(cache).as_posix())
+    print('npm offline bundle:',output)
+    print('SHA256:',sha(output))
+    return output
+
+
+def approve_dependency_request(request_id):
+    """Local invocation explicitly approves one frozen request; no general network grant."""
+    import fcntl
+    import time
+    import server
+    server.recover_projects()
+    folder=server.dependency_folder(request_id)
+    with (folder/'operator.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        record=server.get_dependency_bundle_status(request_id)
+        if record['status']!='awaiting_approval':raise ValueError('Request is not pending')
+        expected_names=('requirements.lock',) if record['manager']=='pip' else ('package.json','package-lock.json')
+        expected_paths={(Path(record['directory'])/n).as_posix() for n in expected_names}
+        if set(record['manifest_hashes'])!=expected_paths:raise ValueError('Invalid request manifests')
+        with tempfile.TemporaryDirectory(prefix='harness-dependency-review-') as tmp:
+            review=Path(tmp)
+            for relative,expected in record['manifest_hashes'].items():
+                info=server.read_file(record['project'],relative)
+                if info['sha256']!=expected:raise ValueError('Manifest changed since request: '+relative)
+                (review/Path(relative).name).write_bytes(info['text'].encode())
+            print('APPROVED: local operator invocation for exact manifest hashes:',json.dumps(record['manifest_hashes']),flush=True)
+            record.update(status='preparing',started_at=time.time())
+            server.write_build_record(folder,record)
+            try:
+                bundle=folder/'bundle.zip'
+                if record['manager']=='pip':
+                    prepare_wheelhouse(str(review/'requirements.lock'),str(bundle))
+                else:
+                    expected=record['manifest_hashes'][(Path(record['directory'])/'package-lock.json').as_posix()]
+                    prepare_npm_bundle(str(review/'package.json'),str(review/'package-lock.json'),str(bundle),expected)
+                record.update(status='ready',bundle_sha256=sha(bundle),bundle_label='dependency-'+request_id+'.zip',finished_at=time.time())
+                server.write_build_record(folder,record)
+                print('READY: '+record['bundle_label']+'; no MCP restart required',flush=True)
+                return record
+            except BaseException as exc:
+                record.update(status='failed',reason=type(exc).__name__,finished_at=time.time())
+                server.write_build_record(folder,record)
+                raise
+
+
 def run_status(argv,timeout=15):
     try:
         r=subprocess.run(argv,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=timeout)
@@ -219,6 +413,13 @@ def main():
     g=p.add_mutually_exclusive_group(required=True)
     g.add_argument('--check',action='store_true')
     g.add_argument('--install-system',action='store_true',help='Explicitly install fixed Ubuntu APT toolchain packages (sudo)')
+    g.add_argument('--install-toolchain',choices=sorted(TOOLCHAINS),help='Explicit local APT install for a generic language profile')
+    g.add_argument('--register-existing',metavar='PROJECT',help='Explicit local adoption of an existing direct workspace child')
+    g.add_argument('--clone-github',nargs=2,metavar=('OWNER_REPO','NEW_PROJECT'))
+    g.add_argument('--publish-new-github',nargs=4,metavar=('PROJECT','BRANCH','COMMIT_SHA','OWNER_REPO'),help='Explicit local publication of exact reviewed commit to new private repo')
+    g.add_argument('--approve-dependency-request',metavar='REQUEST_ID',help='Explicit local consent to fetch one manifest-bound dependency bundle')
+    g.add_argument('--dependency-request-status',metavar='REQUEST_ID',help='Review exact request metadata without network access')
+    g.add_argument('--npm-bundle',nargs=4,metavar=('PACKAGE_JSON','LOCK','NEW_ZIP','LOCK_SHA256'))
     g.add_argument('--register-input',nargs=4,metavar=('PROJECT','LABEL','FILE','SHA256'))
     g.add_argument('--approve-java-source',nargs=3,metavar=('PROJECT','REVIEWED_PATH','SHA256'),help='Explicit local approval of exact reviewed Java source bytes for offline snapshots only')
     g.add_argument('--wheelhouse',nargs=2,metavar=('LOCK','NEW_ZIP'))
@@ -227,13 +428,25 @@ def main():
     a=p.parse_args()
     try:
         if a.check:return host_check()
-        if a.install_system:
+        if a.install_system or a.install_toolchain:
             osinfo=Path('/etc/os-release').read_text()
             if not re.search(r'^ID="?ubuntu"?$',osinfo,re.M):raise ValueError('Ubuntu only')
             subprocess.run(['sudo','apt-get','update'],check=True)
-            subprocess.run(['sudo','apt-get','install','-y',*SYSTEM_PACKAGES],check=True)
+            subprocess.run(['sudo','apt-get','install','-y',*(TOOLCHAINS[a.install_toolchain] if a.install_toolchain else SYSTEM_PACKAGES)],check=True)
             print('System toolchain packages installed; existing user runtimes untouched.')
             return 0
+        if a.register_existing:
+            print('Registered existing project:',register_existing(CONF,a.register_existing));return 0
+        if a.publish_new_github:
+            publish_new_github(CONF,*a.publish_new_github);return 0
+        if a.clone_github:
+            print('Cloned and registered:',clone_github(CONF,*a.clone_github));return 0
+        if a.dependency_request_status:
+            import server
+            server.recover_projects()
+            print(json.dumps(server.get_dependency_bundle_status(a.dependency_request_status),indent=2));return 0
+        if a.approve_dependency_request:approve_dependency_request(a.approve_dependency_request);return 0
+        if a.npm_bundle:prepare_npm_bundle(*a.npm_bundle);return 0
         if a.register_input:
             path=register_input(CONF,*a.register_input)
             print('Registered read-only input:',path)

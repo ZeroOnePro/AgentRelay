@@ -66,12 +66,54 @@ def allowed(name):
     return n not in DENY and not n.startswith('.env') and Path(n).suffix not in SECRET_SUFFIX and not any(s in n for s in ('credentials', 'id_rsa', 'id_ed25519', 'secrets', 'service-account'))
 
 
+# Dynamic entries are only created by this server in previously absent directories.
+# Existing directories require explicit local configuration; never auto-discover the home.
+DYNAMIC_PROJECTS={}
+
+
+def valid_project_name(name):
+    return isinstance(name,str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}',name) is not None and allowed(name)
+
+
+def dynamic_record_path(name):
+    if not valid_project_name(name):raise ValueError('Invalid project name')
+    return STATE/'dynamic-projects'/(name+'.json')
+
+
+def dynamic_identity(path):
+    if path.is_symlink() or not path.is_dir() or path.resolve().parent!=ROOT:
+        raise ValueError('Dynamic workspace unavailable or replaced')
+    info=path.stat()
+    return {'device':info.st_dev,'inode':info.st_ino}
+
+
+def project_names():
+    return tuple(dict.fromkeys([*PROJECTS,*DYNAMIC_PROJECTS]))
+
+
+def recover_projects():
+    directory=STATE/'dynamic-projects'
+    if not directory.is_dir() or directory.is_symlink():return 0
+    with LOCK:
+        for entry in sorted(directory.glob('*.json'))[:256]:
+            try:
+                if entry.is_symlink() or not valid_project_name(entry.stem) or entry.stat().st_size>4096:continue
+                record=json.loads(entry.read_text())
+                if entry.stem in PROJECTS or record.get('name')!=entry.stem:continue
+                if record.get('root')!=str(ROOT) or dynamic_identity(ROOT/entry.stem)!=record.get('identity'):continue
+                DYNAMIC_PROJECTS[entry.stem]=record
+            except (OSError,ValueError,AttributeError):continue
+    return len(DYNAMIC_PROJECTS)
+
+
 def project_root(project):
-    if project not in PROJECTS or Path(project).name != project:
+    if project not in project_names() or Path(project).name != project:
         raise ValueError('Project not allowlisted')
     p = ROOT / project
     if p.is_symlink() or not p.is_dir() or p.resolve().parent != ROOT:
         raise ValueError('Project unavailable or symlinked')
+    if project in DYNAMIC_PROJECTS and dynamic_identity(p)!=DYNAMIC_PROJECTS[project]['identity']:
+        raise ValueError('Dynamic project identity changed; local review required')
     return p
 
 
@@ -131,7 +173,7 @@ def recover_jobs():
             if path.is_symlink() or not valid_job_id(path.stem) or path.stat().st_size>16384: continue
             try: job=json.loads(path.read_text())
             except (OSError,ValueError): continue
-            if not isinstance(job,dict) or job.get('id')!=path.stem or job.get('project') not in PROJECTS: continue
+            if not isinstance(job,dict) or job.get('id')!=path.stem or job.get('project') not in project_names(): continue
             if job.get('status') in ('queued','running'):
                 job.update(status='interrupted',finished_at=time.time(),error='Server restarted; command was not automatically replayed')
                 persist_job(job)
@@ -143,12 +185,378 @@ def recover_jobs():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.5.1', 'projects': list(PROJECTS), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in PROJECTS if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only'}
+    return {'name': 'wsl-dev-harness', 'version': '0.6.0', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'isolated_web_check': True}
 
 
 def list_projects():
     """List allowlisted projects that currently exist in WSL."""
-    return [p for p in PROJECTS if (ROOT / p).is_dir() and not (ROOT / p).is_symlink()]
+    result=[]
+    for p in project_names():
+        try:project_root(p)
+        except (OSError,ValueError):continue
+        result.append(p)
+    return result
+
+
+def create_project(name: str, description: str = ''):
+    """Create a new empty managed Git workspace; never adopt or overwrite existing directories."""
+    if not valid_project_name(name) or len(description)>1000 or '\0' in description:
+        raise ValueError('Invalid project name or description')
+    with LOCK:
+        if not ROOT.is_dir() or ROOT.is_symlink():raise ValueError('Workspace root unavailable')
+        if len(DYNAMIC_PROJECTS)>=64:raise ValueError('Dynamic workspace limit reached; local administration required')
+        path=ROOT/name
+        registry=dynamic_record_path(name)
+        if name in project_names() or path.exists() or path.is_symlink() or registry.exists() or registry.is_symlink():
+            raise ValueError('Project or directory already exists; use explicit local registration for existing work')
+        path.mkdir(mode=0o700)
+        identity=dynamic_identity(path)
+        # Fixed Git commands and built-in files only. No project code, templates, hooks or remote URLs.
+        env=dict(ENV,GIT_AUTHOR_NAME='WSL Dev Harness',GIT_AUTHOR_EMAIL='harness@localhost',
+                 GIT_COMMITTER_NAME='WSL Dev Harness',GIT_COMMITTER_EMAIL='harness@localhost')
+        def git(*args):
+            return subprocess.run(['/usr/bin/git','-c','core.hooksPath=/dev/null','-c','commit.gpgsign=false','-C',str(path),*args],
+                                  env=env,check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
+        try:
+            git('init','--initial-branch=main','--template=')
+            (path/'README.md').write_text('# '+name+'\n\n'+description.strip()+'\n',encoding='utf-8')
+            (path/'.gitignore').write_text('__pycache__/\n.venv/\nnode_modules/\nbuild/\ndist/\n.env*\n',encoding='utf-8')
+            (path/'AGENTS.md').write_text('# Development workflow\n\nInspect manifests and tests; plan the complete requested outcome. Preserve user changes, test in isolated jobs, apply reviewed changes by hash, and report actual verification separately from unverified integration. Do not store credentials in source.\n',encoding='utf-8')
+            git('add','--','README.md','.gitignore','AGENTS.md')
+            git('commit','-m','Initialize managed workspace')
+            head=git('rev-parse','HEAD').stdout.decode().strip()
+            record={'name':name,'root':str(ROOT),'identity':identity,'created_at':time.time()}
+            registry.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+            if registry.parent.is_symlink():raise ValueError('Registry directory is a symlink')
+            with registry.open('x',encoding='utf-8') as out:
+                json.dump(record,out);out.flush();os.fsync(out.fileno())
+            DYNAMIC_PROJECTS[name]=record
+        except BaseException:
+            # Preserve partially created directories for explicit local inspection; never recursively delete.
+            raise
+        audit('project_created',project=name)
+        return {'project':name,'head':head,'created':True,'managed':True}
+
+
+def project_profile(project: str, directory: str = '.'):
+    """Detect development stacks from safe manifests; suggest offline commands, never execute them."""
+    root=path_for(project,directory)
+    if not root.is_dir():raise ValueError('Expected a project directory')
+    def present(name):
+        p=root/name
+        return not p.is_symlink() and p.is_file() and p.stat().st_nlink==1
+    def json_manifest(name):
+        if not present(name):return {}
+        p=root/name
+        if p.stat().st_size>MAX_FILE:raise ValueError('Manifest exceeds limit: '+name)
+        value=json.loads(p.read_text())
+        if not isinstance(value,dict):raise ValueError('Invalid manifest: '+name)
+        return value
+    plans=[]
+    def plan(stack,manifest,tools,actions,dependency=None,details=None):
+        plans.append({'stack':stack,'manifest':manifest,'tools':tools,'actions':actions,
+                      'dependency':dependency,'details':details or {}})
+    if present('package.json'):
+        manifest=json_manifest('package.json')
+        scripts=manifest.get('scripts',{})
+        if not isinstance(scripts,dict):raise ValueError('Invalid package scripts')
+        manager=manifest.get('packageManager','')
+        if present('pnpm-lock.yaml') or (isinstance(manager,str) and manager.startswith('pnpm@')):
+            manager='pnpm'
+        elif present('yarn.lock') or (isinstance(manager,str) and manager.startswith('yarn@')):
+            manager='yarn'
+        else:manager='npm'
+        actions={}
+        for action in ('test','build','lint','typecheck','check'):
+            if isinstance(scripts.get(action),str):
+                actions[action]=[[manager,'run',action]]
+        deps={**(manifest.get('dependencies') if isinstance(manifest.get('dependencies'),dict) else {}),
+              **(manifest.get('devDependencies') if isinstance(manifest.get('devDependencies'),dict) else {})}
+        framework=[x for x in ('react','next','vue','nuxt','svelte','@angular/core','express','vite','nestjs','@nestjs/core') if x in deps]
+        dep={'manager':manager,'lockfile':next((x for x in ('npm-shrinkwrap.json','package-lock.json','pnpm-lock.yaml','yarn.lock') if present(x)),None),
+             'offline_prepare':['npm','ci','--offline','--ignore-scripts','--no-audit','--no-fund'] if manager=='npm' and (present('package-lock.json') or present('npm-shrinkwrap.json')) else None}
+        plan('javascript','package.json',['node',manager],actions,dep,{'frameworks':framework,'engines':manifest.get('engines',{})})
+    if any(present(n) for n in ('pyproject.toml','requirements.txt','requirements.lock','setup.py','setup.cfg','Pipfile','uv.lock')) or any(p.is_file() and not p.is_symlink() for p in root.glob('*.py')):
+        manifest=next((n for n in ('pyproject.toml','requirements.lock','requirements.txt','setup.py','setup.cfg','Pipfile','uv.lock') if present(n)),None)
+        actions={'test':[['python3','-m','unittest','discover']]}
+        if present('pytest.ini') or (present('pyproject.toml') and (root/'pyproject.toml').stat().st_size<=MAX_FILE and '[tool.pytest' in (root/'pyproject.toml').read_text()):
+            actions={'test':[['python3','-m','pytest']]}
+        plan('python',manifest,['python3'],actions,{'manager':'pip','lockfile':'requirements.lock' if present('requirements.lock') else None,'offline_prepare':None})
+    if present('build.gradle') or present('build.gradle.kts'):
+        plan('gradle','build.gradle' if present('build.gradle') else 'build.gradle.kts',['java','gradle'],
+             {'test':[['gradle','--offline','--no-daemon','test']],'build':[['gradle','--offline','--no-daemon','build']]},
+             {'manager':'gradle','lockfile':'gradle.lockfile' if present('gradle.lockfile') else None})
+    if present('pom.xml'):
+        plan('maven','pom.xml',['java','mvn'],{'test':[['mvn','-o','test']],'build':[['mvn','-o','package']]},{'manager':'maven'})
+    if present('Cargo.toml'):
+        plan('rust','Cargo.toml',['cargo','rustc'],{'test':[['cargo','test','--offline','--locked']],'build':[['cargo','build','--offline','--locked']]},{'manager':'cargo','lockfile':'Cargo.lock' if present('Cargo.lock') else None})
+    if present('go.mod'):
+        plan('go','go.mod',['go'],{'test':[['env','GOPROXY=off','GOSUMDB=off','GOTOOLCHAIN=local','go','test','-mod=readonly','./...']],'build':[['env','GOPROXY=off','GOSUMDB=off','GOTOOLCHAIN=local','go','build','-mod=readonly','./...']]},{'manager':'go','lockfile':'go.sum' if present('go.sum') else None})
+    if present('CMakeLists.txt'):
+        plan('cmake','CMakeLists.txt',['cmake','ctest'],{'build':[['cmake','-S','.','-B','build'],['cmake','--build','build']],'test':[['cmake','-S','.','-B','build'],['cmake','--build','build'],['ctest','--test-dir','build','--output-on-failure']]})
+    elif present('Makefile') or present('makefile'):
+        plan('make','Makefile' if present('Makefile') else 'makefile',['make'],{'build':[['make']]})
+    if any(present(p.name) for p in root.glob('*.csproj')):
+        manifest=next(p.name for p in sorted(root.glob('*.csproj')) if present(p.name))
+        plan('dotnet',manifest,['dotnet'],{'build':[['dotnet','build','--no-restore',manifest]],'test':[['dotnet','test','--no-restore',manifest]]},{'manager':'nuget'})
+    if present('Gemfile'):
+        plan('ruby','Gemfile',['ruby','bundle'],{'test':[['bundle','exec','rake','test']]},{'manager':'bundler','lockfile':'Gemfile.lock' if present('Gemfile.lock') else None})
+    if present('Dockerfile'):
+        plan('docker','Dockerfile',['docker'],{}, {'manager':'local-approved-docker'})
+    if present('index.html') and not any(p['stack']=='javascript' for p in plans):
+        plan('static-web','index.html',['python3'],{})
+    # Only report executables available in the sandbox system path or a configured staged runtime.
+    available={}
+    for tool in sorted({t for p in plans for t in p['tools']}):
+        available[tool]=bool(shutil.which(tool,path='/usr/bin:/bin'))
+    if PROJECT_CONFIG.get(project,{}).get('java_runtime'):
+        available.update(java=True,gradle=True)
+    return {'project':project,'directory':directory,'stacks':plans,'system_tools':available,
+            'managed':project in DYNAMIC_PROJECTS,'network':'disabled in jobs',
+            'input_labels':sorted(PROJECT_CONFIG.get(project,{}).get('inputs',{})),
+            'note':'Plans are suggestions; custom test commands and unavailable dependencies require explicit selection.'}
+
+
+def run_project_action(project: str, stack: str, action: str, directory: str = '.', timeout_seconds: int = 300):
+    """Run an explicit detected stack action in one offline disposable snapshot."""
+    profile=project_profile(project,directory)
+    matched=[p for p in profile['stacks'] if p['stack']==stack]
+    if len(matched)!=1 or action not in matched[0]['actions']:
+        raise ValueError('No detected action; use explicit run_pipeline commands')
+    plan=matched[0]
+    missing=[t for t in plan['tools'] if not profile['system_tools'].get(t)]
+    if missing:raise ValueError('Missing sandbox toolchain: '+', '.join(missing))
+    return run_pipeline(project,plan['actions'][action],timeout_seconds,cwd=directory)
+
+
+def task_path(task_id):
+    if not valid_job_id(task_id):raise ValueError('Invalid task ID')
+    return STATE/'tasks'/(task_id+'.json')
+
+
+def save_task(record):
+    path=task_path(record['id'])
+    path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if path.parent.is_symlink() or path.is_symlink():raise ValueError('Unsafe task path')
+    fd,tmp=tempfile.mkstemp(dir=path.parent,prefix='.task-')
+    try:
+        with os.fdopen(fd,'w') as out:
+            json.dump(record,out,ensure_ascii=False);out.flush();os.fsync(out.fileno())
+        os.replace(tmp,path)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+
+
+def get_task(task_id: str):
+    """Read persistent task checklist and job evidence after a reconnect; no commands are replayed."""
+    p=task_path(task_id)
+    if p.is_symlink() or not p.is_file() or p.stat().st_size>100000:raise ValueError('Unknown task')
+    task=json.loads(p.read_text())
+    if task.get('id')!=task_id:raise ValueError('Invalid task record')
+    project_root(task['project'])
+    return task
+
+
+def create_task(project: str, goal: str, steps: list[str]):
+    """Persist an explicit acceptance checklist for a multi-step development task."""
+    project_root(project)
+    if not goal.strip() or len(goal)>2000 or len(steps)<1 or len(steps)>30 or any(not isinstance(x,str) or not x.strip() or len(x)>500 for x in steps):
+        raise ValueError('Invalid goal or checklist')
+    with LOCK:
+        task={'id':uuid.uuid4().hex,'project':project,'goal':goal,'created_at':time.time(),'revision':0,
+              'steps':[{'description':x,'status':'pending','job_ids':[],'note':''} for x in steps]}
+        save_task(task)
+        return task
+
+
+def update_task(task_id: str, expected_revision: int, step: int, status: str, job_ids: list[str], note: str = ''):
+    """Record acceptance evidence with revision checking; passed jobs must actually have succeeded."""
+    if status not in ('pending','running','passed','failed','blocked') or len(note)>1500 or len(job_ids)>20:
+        raise ValueError('Invalid task status/evidence')
+    with LOCK:
+        task=get_task(task_id)
+        if task['revision']!=expected_revision:raise ValueError('Task revision conflict')
+        if type(step) is not int or not 0<=step<len(task['steps']):raise ValueError('Invalid step index')
+        states=[get_job_status(jid) for jid in job_ids]
+        if any(j['project']!=task['project'] for j in states):raise ValueError('Evidence belongs to another project')
+        if status=='passed' and (not states or any(j['status']!='succeeded' for j in states)):
+            raise ValueError('Passed step requires successful job evidence')
+        task['steps'][step].update(status=status,job_ids=job_ids,note=note)
+        task['revision']+=1;task['updated_at']=time.time()
+        save_task(task)
+        return task
+
+
+def run_web_check(project: str, argv: list[str], port: int, path: str = '/', expected_text: str = '', browser: bool = False, cwd: str = '.', timeout_seconds: int = 90):
+    """Start an app and verify loopback HTTP (or headless browser DOM) in one isolated job."""
+    if type(port) is not int or not 1024<=port<=65535 or not path.startswith('/') or path.startswith('//') or any(c in path for c in '\r\n\0') or len(path)>1000:
+        raise ValueError('Invalid local web endpoint')
+    validate_job_request(project,argv,timeout_seconds,1,cwd)
+    if len(expected_text)>2000:raise ValueError('Expected text too large')
+    # The app, HTTP probe and optional browser all share the isolated network namespace.
+    # No host port mapping, external URL, or weakened browser sandbox.
+    runner="""import json,os,shutil,subprocess,sys,tempfile,time,urllib.request
+a=json.loads(sys.argv[1]);url='http://127.0.0.1:'+str(a['port'])+a['path']
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+ def redirect_request(self,*args,**kwargs):raise RuntimeError('Redirect not allowed')
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+with tempfile.TemporaryDirectory() as d:
+ with open(os.path.join(d,'app.log'),'w+') as log:
+  app=subprocess.Popen(a['argv'],stdout=log,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL)
+  try:
+   end=time.monotonic()+min(35,a['timeout']-5)
+   while True:
+    if app.poll() is not None:raise RuntimeError('App exited '+str(app.returncode))
+    try:
+     with opener.open(url,timeout=2) as r:
+      body=r.read(2000001);status=r.status
+     break
+    except OSError:
+     if time.monotonic()>=end:raise
+     time.sleep(.2)
+   if len(body)>2000000:raise RuntimeError('HTTP response too large')
+   assert 200<=status<300,status
+   print('HTTP PASS',status,len(body),flush=True)
+   if a['browser']:
+    exe=next((shutil.which(x) for x in ('chromium','chromium-browser','google-chrome') if shutil.which(x)),None)
+    if not exe:raise RuntimeError('Headless Chromium not installed in sandbox')
+    cmd=[exe,'--headless','--disable-gpu','--no-first-run','--user-data-dir='+os.path.join(d,'browser'),'--dump-dom',url]
+    result=subprocess.run(cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=max(3,a['timeout']-40),check=True)
+    body=result.stdout
+    if len(body)>2000000:raise RuntimeError('DOM too large')
+    print('BROWSER DOM PASS',len(body),flush=True)
+   if a['expected'] and a['expected'].encode() not in body:raise AssertionError('Expected text absent')
+   print('WEB CHECK PASS',flush=True)
+  finally:
+   if app.poll() is None:
+    app.terminate()
+    try:app.wait(timeout=3)
+    except subprocess.TimeoutExpired:app.kill();app.wait()
+   log.seek(0);print(log.read(12000),flush=True)
+"""
+    payload=json.dumps({'argv':argv,'port':port,'path':path,'expected':expected_text,'browser':browser,'timeout':timeout_seconds})
+    if len(payload)>8192:raise ValueError('Web check payload too large')
+    if timeout_seconds<15:raise ValueError('Web check needs at least 15 seconds')
+    return _enqueue(project,['python3','-c',runner,payload],timeout_seconds,cwd=cwd)
+
+
+def dependency_folder(request_id):
+    if not valid_job_id(request_id):raise ValueError('Invalid dependency request ID')
+    base=STATE/'dependency-requests';folder=base/request_id
+    if base.is_symlink() or folder.is_symlink() or not folder.is_dir():
+        raise ValueError('Dependency request not found')
+    return folder
+
+
+def get_dependency_bundle_status(request_id: str):
+    """Inspect a local dependency-preparation request; never performs a network fetch."""
+    folder=dependency_folder(request_id);path=folder/'request.json'
+    if path.is_symlink() or not path.is_file() or path.stat().st_size>32768:
+        raise ValueError('Invalid dependency record')
+    record=json.loads(path.read_text())
+    if record.get('id')!=request_id or record.get('manager') not in ('pip','npm'):
+        raise ValueError('Invalid dependency record')
+    project_root(record['project'])
+    return record
+
+
+def request_dependency_bundle(project: str, manager: str, directory: str = '.'):
+    """Queue a reviewable manifest-bound dependency request. Only the local operator can fetch."""
+    if manager not in ('pip','npm'):raise ValueError('Supported dependency managers: pip, npm')
+    directory=Path(directory).as_posix()
+    root=path_for(project,directory)
+    if not root.is_dir():raise ValueError('Expected manifest directory')
+    names=('requirements.lock',) if manager=='pip' else ('package.json','package-lock.json')
+    files={}
+    for name in names:
+        relative=(Path(directory)/name).as_posix()
+        info=read_file(project,relative)
+        files[relative]=info['sha256']
+    with LOCK:
+        base=STATE/'dependency-requests';base.mkdir(mode=0o700,parents=True,exist_ok=True)
+        if base.is_symlink():raise ValueError('Invalid dependency request directory')
+        entries=list(base.iterdir())
+        if len(entries)>=256:raise ValueError('Dependency request limit reached; local retention review required')
+        for folder in entries:
+            if not valid_job_id(folder.name):continue
+            try: existing=get_dependency_bundle_status(folder.name)
+            except (OSError,ValueError,KeyError):continue
+            if existing.get('project')==project and existing.get('manager')==manager and existing.get('manifest_hashes')==files and existing.get('status') in ('awaiting_approval','ready'):
+                return existing
+        rid=uuid.uuid4().hex;folder=base/rid;folder.mkdir(mode=0o700)
+        record={'id':rid,'project':project,'manager':manager,'directory':directory,'manifest_hashes':files,
+                'status':'awaiting_approval','created_at':time.time()}
+        write_build_record(folder,record)
+    audit('dependency_requested',id=rid,project=project,manager=manager)
+    return record
+
+
+def approved_dependency_bundle(request_id,project,manager=None):
+    record=get_dependency_bundle_status(request_id)
+    if record['project']!=project or (manager and record['manager']!=manager) or record['status']!='ready':
+        raise ValueError('Dependency bundle is not locally approved for this project/manager')
+    p=dependency_folder(request_id)/'bundle.zip'
+    if p.is_symlink() or not p.is_file() or p.stat().st_nlink!=1 or p.stat().st_size>1_100_000_000:
+        raise ValueError('Invalid approved dependency bundle')
+    expected=record.get('bundle_sha256','')
+    if not re.fullmatch(r'[a-f0-9]{64}',expected):raise ValueError('Missing bundle digest')
+    return p,expected
+
+
+def run_with_dependencies(project: str, manager: str, bundle_label: str, commands: list[list[str]], cwd: str = '.', timeout_seconds: int = 600):
+    """Install hash-pinned local wheel/npm bundles offline and execute explicit commands in one sandbox."""
+    if manager not in ('pip','npm') or not valid_label(bundle_label):
+        raise ValueError('Supported dependency bundles: pip or npm')
+    config=PROJECT_CONFIG.get(project,{})
+    request_id=None
+    match=re.fullmatch(r'dependency-([a-f0-9]{32})\.zip',bundle_label)
+    if match:
+        request_id=match.group(1)
+        approved_dependency_bundle(request_id,project,manager)
+        record=get_dependency_bundle_status(request_id)
+        if Path(cwd).as_posix()!=record['directory']:raise ValueError('Bundle belongs to another manifest directory')
+    elif bundle_label not in config.get('inputs',{}) or not re.fullmatch(r'[a-f0-9]{64}',config.get('input_hashes',{}).get(bundle_label,'')):
+        raise ValueError('Bundle must be a locally registered, SHA256-pinned input')
+    if not commands or len(commands)>20:
+        raise ValueError('Select 1–20 commands')
+    for cmd in commands:validate_job_request(project,cmd,timeout_seconds,1,cwd)
+    runner="""import json,os,pathlib,shutil,stat,subprocess,sys,tempfile,zipfile
+a=json.loads(sys.argv[1])
+with tempfile.TemporaryDirectory(prefix='offline-deps-') as d:
+ root=pathlib.Path(d)
+ with zipfile.ZipFile('/inputs/'+a['label']) as z:
+  entries=z.infolist()
+  if len(entries)>60000 or sum(x.file_size for x in entries)>1000000000:raise ValueError('Bundle too large')
+  seen=set()
+  for entry in entries:
+   p=pathlib.PurePosixPath(entry.filename);mode=(entry.external_attr>>16)&0xffff
+   if p.is_absolute() or '..' in p.parts or not p.parts or entry.filename in seen or stat.S_ISLNK(mode) or '\\\\\\\\' in entry.filename:raise ValueError('Unsafe bundle entry')
+   if a['manager']=='pip':
+    valid=(entry.filename=='requirements.lock' or (len(p.parts)==2 and p.parts[0]=='wheels' and p.suffix=='.whl'))
+   else:
+    valid=(entry.filename in ('package.json','package-lock.json') or (len(p.parts)>2 and p.parts[:2]==('cache','_cacache')))
+   if not valid or entry.is_dir():raise ValueError('Unexpected bundle entry '+entry.filename)
+   seen.add(entry.filename)
+   target=root.joinpath(*p.parts);target.parent.mkdir(parents=True,exist_ok=True)
+   with z.open(entry) as src,target.open('xb') as dst:shutil.copyfileobj(src,dst)
+ env=dict(os.environ)
+ if a['manager']=='pip':
+  def normalized(p):return '\\n'.join(x.strip() for x in p.read_text().splitlines() if x.strip() and not x.strip().startswith('#'))
+  if not pathlib.Path('requirements.lock').is_file() or normalized(pathlib.Path('requirements.lock'))!=normalized(root/'requirements.lock'):raise ValueError('Python lock differs from bundle')
+  deps=root/'installed'
+  subprocess.run(['python3','-m','pip','--isolated','install','--no-index','--find-links',str(root/'wheels'),'--require-hashes','--target',str(deps),'-r',str(root/'requirements.lock')],check=True)
+  env['PYTHONPATH']=str(deps)+os.pathsep+env.get('PYTHONPATH','')
+ else:
+  for name in ('package.json','package-lock.json'):
+   if pathlib.Path(name).read_bytes()!=(root/name).read_bytes():raise ValueError('npm manifest differs from reviewed bundle: '+name)
+  subprocess.run(['npm','ci','--offline','--ignore-scripts','--no-audit','--no-fund','--cache',str(root/'cache'),'--userconfig=/dev/null','--globalconfig=/dev/null'],check=True)
+ for i,cmd in enumerate(a['commands']):
+  print('STEP',i+1,cmd[0],flush=True)
+  subprocess.run(cmd,env=env,check=True)
+"""
+    payload=json.dumps({'manager':manager,'label':bundle_label,'commands':commands})
+    if len(payload)>8192:raise ValueError('Dependency pipeline payload too large')
+    return _enqueue(project,['python3','-c',runner,payload],timeout_seconds,cwd=cwd,dependency_request=request_id)
 
 
 def list_files(project: str, directory: str = '.', limit: int = 200):
@@ -387,7 +795,7 @@ def run_pty(job_id,cmd,timeout,log,rows,columns):
         if proc is not None and proc.poll() is None: stop_process(proc)
 
 
-def job_worker(job, base, argv, timeout, previous=None, cwd='.', interactive=False, rows=24, columns=100):
+def job_worker(job, base, argv, timeout, previous=None, cwd='.', interactive=False, rows=24, columns=100, dependency_request=None):
     global ACTIVE_WEIGHT
     acquired = False
     weight = job.get('weight', 1)
@@ -432,6 +840,11 @@ def job_worker(job, base, argv, timeout, previous=None, cwd='.', interactive=Fal
                 if not re.fullmatch(r'[a-f0-9]{64}',approved_hash) or actual_hash!=approved_hash:
                     raise ValueError('Approved input hash changed: '+label)
             cmd += ['--ro-bind', str(src.resolve()), '/inputs/' + label]
+        if dependency_request:
+            source,expected=approved_dependency_bundle(dependency_request,job['project'])
+            with source.open('rb') as stream: actual=hashlib.file_digest(stream,'sha256').hexdigest()
+            if actual!=expected:raise ValueError('Approved dependency bundle digest changed')
+            cmd += ['--ro-bind',str(source),'/inputs/dependency-'+dependency_request+'.zip']
         runtime_mounts,runtime_env = java_runtime_args(job['project'])
         cmd += runtime_mounts + ['--chdir',relative_job_cwd(work,cwd),'--clearenv','--setenv','PATH','/usr/bin:/bin','--setenv','HOME','/tmp','--setenv','LANG','C.UTF-8'] + runtime_env + ['--',*argv]
         if interactive:
@@ -479,7 +892,7 @@ def validate_job_request(project,argv,timeout_seconds,weight,cwd):
     return base
 
 
-def _enqueue(project, argv, timeout_seconds, weight=1, previous=None, cwd='.', interactive=False, rows=24, columns=100):
+def _enqueue(project, argv, timeout_seconds, weight=1, previous=None, cwd='.', interactive=False, rows=24, columns=100, dependency_request=None):
     base=validate_job_request(project,argv,timeout_seconds,weight,cwd)
     with LOCK:
         if sum(j['status'] in ('queued','running') for j in JOBS.values()) >= WORKERS * 4: raise ValueError('Queue full')
@@ -489,7 +902,7 @@ def _enqueue(project, argv, timeout_seconds, weight=1, previous=None, cwd='.', i
         JOBS[jid]=job
         CANCEL[jid]=threading.Event()
         audit('job_queued', id=jid, project=project, executable=Path(argv[0]).name)
-        POOL.submit(job_worker, job, base, argv, timeout_seconds, previous,cwd,interactive,rows,columns)
+        POOL.submit(job_worker, job, base, argv, timeout_seconds, previous,cwd,interactive,rows,columns,dependency_request)
         return dict(job)
 
 
@@ -927,7 +1340,7 @@ def read_build_record(request_id):
     if p.is_symlink() or not p.is_file() or p.stat().st_size>32768:
         raise ValueError('Invalid build record')
     record=json.loads(p.read_text())
-    if record.get('id')!=request_id or record.get('project') not in PROJECTS:
+    if record.get('id')!=request_id or record.get('project') not in project_names():
         raise ValueError('Invalid build record')
     return folder,record
 
@@ -1096,9 +1509,12 @@ def execute_local_docker_build(request_id,approve):
 
 
 if __name__ == '__main__':
+    recover_projects()
     recover_jobs()
     from mcp.server.fastmcp import FastMCP
-    mcp = FastMCP('WSL Dev Harness', host='127.0.0.1', port=8769, stateless_http=True, json_response=True)
-    for tool in (server_info,list_projects,list_files,read_file,write_file,git_inspect,run_command,get_job_status,get_job_logs,cancel_job,delete_file,move_file,inspect_artifact,export_artifact,search_code,apply_changes,run_pipeline,continue_job,list_jobs,read_job_file,apply_job_changes,make_directory,git_commit_branch,run_terminal,terminal_write,terminal_resize,run_batch,wait_jobs,request_docker_build,get_docker_build_status):
+    port=int(os.environ.get('DEV_HARNESS_PORT','8769'))
+    if not 1024<=port<=65535:raise ValueError('Invalid local MCP port')
+    mcp = FastMCP('WSL Dev Harness', host='127.0.0.1', port=port, stateless_http=True, json_response=True)
+    for tool in (server_info,list_projects,list_files,read_file,write_file,git_inspect,run_command,get_job_status,get_job_logs,cancel_job,delete_file,move_file,inspect_artifact,export_artifact,search_code,apply_changes,run_pipeline,continue_job,list_jobs,read_job_file,apply_job_changes,make_directory,git_commit_branch,run_terminal,terminal_write,terminal_resize,run_batch,wait_jobs,request_docker_build,get_docker_build_status,create_project,project_profile,run_project_action,create_task,get_task,update_task,run_web_check,run_with_dependencies,request_dependency_bundle,get_dependency_bundle_status):
         mcp.tool()(tool)
     mcp.run(transport='streamable-http')

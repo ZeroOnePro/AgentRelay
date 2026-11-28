@@ -20,3 +20,10 @@
 3. Source docs and MCP discovery probe agree with registered tool schema.
 4. Remote repository commit is verified if publishing was requested.
 5. Deployment, remote MCP calls and project builds are verified separately; do not hide remaining blockers.
+
+## Universal project workflow
+
+- Use create_project for a new workspace, project_profile for detected stack/tool availability, and a persistent create_task checklist for substantial work. Do not special-case project names.
+- Request manifest-bound dependency bundles when an exact pip/npm lock exists, complete other unblocked work, and require local approval for network preparation. Never pretend the request downloaded packages. Reuse ready bundles without a restart.
+- Run detected build/test actions or explicit pipelines, use isolated loopback checks for web apps, and connect actual successful job IDs to task steps. Browser mode requires real browser execution evidence.
+- Publish only reviewed commits; creation of a new GitHub repo requires an explicit locally authenticated operation if no connected capability can do it. Existing workspaces are locally registered, never silently adopted.

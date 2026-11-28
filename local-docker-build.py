@@ -25,6 +25,7 @@ def approve(summary):
         return False
 
 if __name__=="__main__":
+    server.recover_projects()
     if len(sys.argv)!=2:
         raise SystemExit("Usage: python3 local-docker-build.py REQUEST_ID")
     try:
