@@ -891,6 +891,22 @@ class UniversalTest(unittest.TestCase):
             self.assertEqual(cap.call_args.args[0][-4:],[s.FIFA_DIAGNOSTIC_BUNDLE,'FIFA16_LocalUT.log','0','4'])
         self.assertNotIn('device.ios.documents',s.agent_tools())
 
+    def test_ios_install_denies_unapproved_and_arbitrary_inputs(self):
+        s.create_project('fifa16')
+        self.assertEqual(s.ios_install_readiness('fifa16'),{'status':'local_setup_required'})
+        for project,path in [('Other','HarnessOutputs/FIFA16_Offline_Test130.ipa'),('fifa16','../FIFA16_Offline_Test130.ipa'),('fifa16','HarnessOutputs/Other.ipa'),('fifa16','HarnessOutputs/FIFA16_Offline_Test130.ipa')]:
+            with self.assertRaises(ValueError):s.ios_install_start(project,path,'a'*64)
+        self.assertNotIn('device.ios.install.start',s.agent_tools())
+        self.assertIn('device.ios.install.status',{x['name'] for x in s.capability_catalog()['capabilities']})
+
+    def test_ios_install_status_persists_real_stage(self):
+        record=s.broker_request({'kind':'ios_install','project':'fifa16','path':'HarnessOutputs/FIFA16_Offline_Test130.ipa','sha256':'a'*64})
+        s.ios_install_progress(record,'installing',37)
+        with patch.object(s,'IOS_INSTALL_ACTIVE',True):
+            self.assertEqual(s.ios_install_status(record['id'])['percent'],37)
+            self.assertEqual(s.deployment_activity()['active_jobs'],1)
+        self.assertEqual(s.ios_install_status(record['id'])['status'],'interrupted')
+
     def test_gradle_cache_refresh_atomic_and_offline(self):
         s.create_project('Demo')
         s.PROJECT_CONFIG['Demo']={'java_runtime':True}
