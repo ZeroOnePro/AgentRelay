@@ -24,7 +24,7 @@ async def main():
                         value=value["result"]
                     return value
                 info=await call("server_info",{})
-                assert info["version"]=="0.11.10",info
+                assert info["version"]=="0.11.11",info
                 assert {"run_batch","wait_jobs","run_terminal","terminal_write","terminal_resize","request_docker_build","get_docker_build_status","create_project","project_profile","run_project_action","create_task","get_task","update_task","run_web_check","run_with_dependencies","request_dependency_bundle","get_dependency_bundle_status","request_deployment","get_deployment_status","capability_catalog","invoke_capability"}<=names,names
                 ids=[]
                 async def wait(ids_to_wait):

@@ -24,5 +24,11 @@
       "gpu_candidate_gb": 13
     },
     "embedding_model": null
+  },
+  "job_resources": {
+    "enabled": false,
+    "cpu_percent_per_weight": 100,
+    "memory_mib_per_weight": 1536,
+    "tasks_per_weight": 256
   }
 }
