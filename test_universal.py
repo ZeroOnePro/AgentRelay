@@ -848,4 +848,62 @@ class UniversalTest(unittest.TestCase):
         self.assertIn('job.run_with_host_inputs',{x['name'] for x in s.capability_catalog()['capabilities']})
 
 
+
+    def test_ios_scope_and_syslog_filter(self):
+        self.create_ios_fixture()
+        self.assertNotIn('device.ios.syslog',s.agent_tools())
+        with self.assertRaises(ValueError):s.ios_status('Other')
+        with self.assertRaises(ValueError):s.ios_syslog('Demo',seconds=16)
+        with patch.object(s,'ios_tool',side_effect=lambda name:'/usr/bin/'+name),patch.object(s,'ios_capture',side_effect=[(b'a'*40+b'\n','exit',0),(b'','exit',0),(b'Nov 28 12:00:01 fifa[123] <Notice>: loading\nNov 28 12:00:02 Mail[7] <Notice>: private\nNov 28 12:00:03 fifa[123] partial','duration',-9)]) as cap:
+            got=s.ios_syslog('Demo')
+            self.assertEqual(got['lines'],1)
+            self.assertIn('loading',got['log'])
+            self.assertNotIn('private',got['log'])
+            self.assertNotIn('partial',got['log'])
+            self.assertEqual(cap.call_args.args[0],['/usr/bin/idevicesyslog','-u','a'*40,'-p','fifa','-x'])
+        self.assertTrue(s.ios_crash_matches(b'{"app_name":"fifa"}\n{}','fifa'))
+        self.assertFalse(s.ios_crash_matches(b'{"app_name":"Mail"}\n{}','fifa'))
+
+    def create_ios_fixture(self):
+        s.create_project('Demo');s.create_project('Other')
+        ops['register_ios_device']('Demo','a'*40,'fifa')
+        self.assertEqual(s.ios_policy('Demo')['process'],'fifa')
+
+    def test_ios_unfiltered_crashes_refused(self):
+        self.create_ios_fixture()
+        with patch.object(s,'ios_connection',return_value={'status':'ready'}),patch.object(s,'ios_tool',return_value='/usr/bin/idevicecrashreport'),patch.object(s,'ios_capture',return_value=(b'--keep','exit',0)) as cap:
+            self.assertEqual(s.ios_crashes('Demo')['status'],'filtered_crash_tool_required')
+            cap.assert_called_once()
+        self.assertIn('device.ios.crashes',{x['name'] for x in s.capability_catalog()['capabilities']})
+
+    def test_gradle_cache_refresh_atomic_and_offline(self):
+        s.create_project('Demo')
+        s.PROJECT_CONFIG['Demo']={'java_runtime':True}
+        runtime=Path(self.tmp.name)/'runtime';runtime.mkdir()
+        old=runtime/'dependency-cache';(old/'modules-2').mkdir(parents=True)
+        (old/'modules-2'/'old.jar').write_bytes(b'old')
+        source=Path(self.tmp.name)/'modules-2';source.mkdir()
+        (source/'new.jar').write_bytes(b'new')
+        (source/'modules-2.lock').write_bytes(b'lock')
+        with patch.object(s,'runtime_root',return_value=runtime):
+            req=s.gradle_cache_request('Demo')
+            self.assertEqual(req['status'],'approval_required')
+            got=ops['approve_gradle_cache'](req['id'],str(source))
+            self.assertEqual(got['status'],'succeeded')
+            self.assertTrue(got['result']['previous_cache_preserved'])
+            self.assertEqual((old/'modules-2'/'new.jar').read_bytes(),b'new')
+            self.assertFalse((old/'modules-2'/'modules-2.lock').exists())
+            backups=list(runtime.glob('.gradle-refresh-*'))
+            self.assertEqual(len(backups),1)
+            self.assertEqual((backups[0]/'modules-2'/'old.jar').read_bytes(),b'old')
+            self.assertEqual(s.gradle_cache_status('Demo')['request_id'],req['id'])
+            self.assertNotIn('gradle.cache.request',s.agent_tools())
+            with self.assertRaises(ValueError):ops['approve_gradle_cache'](req['id'],str(source))
+            (source/'bad.jar').symlink_to(source/'new.jar')
+            req2=s.gradle_cache_request('Demo')
+            with self.assertRaises(OSError):ops['approve_gradle_cache'](req2['id'],str(source))
+            self.assertEqual((old/'modules-2'/'new.jar').read_bytes(),b'new')
+            self.assertEqual(s.broker_status_request(req2['id'])['status'],'failed')
+
+
 if __name__=='__main__':unittest.main()
