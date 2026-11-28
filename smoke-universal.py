@@ -35,11 +35,11 @@ async def integration(port,root):
                             return result
                     raise TimeoutError(job)
                 info=await call('server_info')
-                assert info['version']=='0.7.0',info
+                assert info['version']=='0.11.1',info
                 assert len((await session.list_tools()).tools)==44
                 catalog=await call('capability_catalog')
                 assert catalog['contract_version']==1
-                assert 'workflow.start' in {x['name'] for x in catalog['capabilities']}
+                assert {'workflow.start','agent.start','agent.report','agent.resume','runtime.prepare','model.status','model.rollback'} <= {x['name'] for x in catalog['capabilities']}
                 async def invoke(capability,**args):return await call('invoke_capability',name=capability,arguments=args)
                 name='UniversalSmoke'
                 created=await invoke('workspace.create',name=name,description='Disposable integration project')
