@@ -31,6 +31,9 @@ ARTIFACT_SUFFIXES = {'.ipa', '.apk', '.aab', '.jar', '.zip', '.tar', '.gz', '.js
 JOBS = {}
 LOCK = threading.RLock()
 CANCEL = {}
+ACTIVE_WEIGHT = 0
+SCHEDULE = threading.Condition(LOCK)
+TERMINAL = {'succeeded', 'failed', 'cancelled', 'timeout', 'log_limit'}
 
 def worker_capacity():
     cpu = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
@@ -93,7 +96,7 @@ def digest(data):
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.2.1', 'projects': list(PROJECTS), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'job_mode': 'isolated disposable snapshot; no network; no host shell'}
+    return {'name': 'wsl-dev-harness', 'version': '0.3.0', 'projects': list(PROJECTS), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in PROJECTS if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell'}
 
 
 def list_projects():
@@ -162,7 +165,7 @@ def write_file(project: str, path: str, text: str, expected_sha256: str):
 
 def git_inspect(project: str, mode: str = 'status'):
     """Inspect Git status, diff or recent history; never commit or push."""
-    variants = {'status': ['status', '--short', '--branch'], 'diff': ['diff', '--no-ext-diff', '--no-textconv'], 'staged': ['diff', '--cached', '--no-ext-diff', '--no-textconv'], 'log': ['log', '-10', '--oneline']}
+    variants = {'status': ['status', '--short', '--branch'], 'diff': ['diff', '--no-ext-diff', '--no-textconv'], 'staged': ['diff', '--cached', '--no-ext-diff', '--no-textconv'], 'log': ['log', '-10', '--oneline'], 'head': ['rev-parse','HEAD'], 'branch': ['branch','--show-current'], 'untracked': ['ls-files','--others','--exclude-standard']}
     if mode not in variants: raise ValueError('Invalid Git mode')
     base = project_root(project)
     cmd = ['/usr/bin/git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', str(base), *variants[mode]]
@@ -198,19 +201,48 @@ def snapshot(src, dst, exclude=(), cancel=None):
             shutil.copy2(p, target / filename)
 
 
-def job_worker(job, base, argv, timeout):
+def java_runtime_args(project):
+    # Operator-prepared per-project directory, outside the MCP-visible workspace.
+    # No general host-directory bind; never mount ~/.gradle or credentials.
+    if not PROJECT_CONFIG.get(project, {}).get('java_runtime', False): return [], []
+    runtime = Path.home() / '.local/share/wsl-dev-harness-runtime' / project
+    if runtime.is_symlink() or not runtime.is_dir() or not runtime.resolve().is_relative_to((Path.home()/'.local/share/wsl-dev-harness-runtime').resolve()):
+        raise ValueError('Java runtime not prepared by local operator')
+    jdk = runtime/'jdk'
+    gradle = runtime/'gradle'
+    cache = runtime/'dependency-cache'
+    for directory, marker in ((jdk,'bin/java'),(gradle,'bin/gradle')):
+        if directory.is_symlink() or not directory.is_dir() or not (directory/marker).is_file():
+            raise ValueError('Missing staged toolchain: '+directory.name)
+    mounts=['--dir','/toolchains','--ro-bind',str(jdk),'/toolchains/jdk','--ro-bind',str(gradle),'/toolchains/gradle']
+    env=['--setenv','JAVA_HOME','/toolchains/jdk','--setenv','PATH','/toolchains/jdk/bin:/toolchains/gradle/bin:/usr/bin:/bin','--setenv','GRADLE_USER_HOME','/tmp/gradle']
+    if cache.exists():
+        if cache.is_symlink() or not cache.is_dir(): raise ValueError('Invalid staged dependency cache')
+        mounts += ['--ro-bind',str(cache),'/toolchains/dependency-cache']
+        env += ['--setenv','GRADLE_RO_DEP_CACHE','/toolchains/dependency-cache']
+    return mounts,env
+
+
+def job_worker(job, base, argv, timeout, previous=None):
+    global ACTIVE_WEIGHT
+    acquired = False
+    weight = job.get('weight', 1)
     jid = job['id']
     folder = STATE / 'jobs' / jid
     log = folder / 'output.log'
     try:
-        with LOCK:
+        with SCHEDULE:
+            while not CANCEL[jid].is_set() and ACTIVE_WEIGHT + weight > WORKERS:
+                SCHEDULE.wait(timeout=0.5)
             if CANCEL[jid].is_set():
                 job['status'] = 'cancelled'
                 return
+            ACTIVE_WEIGHT += weight
+            acquired = True
             job.update(status='running', started_at=time.time())
         folder.mkdir(mode=0o700, parents=True)
         work = folder / 'work'
-        snapshot(base, work, PROJECT_CONFIG.get(job['project'], {}).get('snapshot_exclude', []), CANCEL[jid])
+        snapshot(base if previous is None else STATE / 'jobs' / previous / 'work', work, PROJECT_CONFIG.get(job['project'], {}).get('snapshot_exclude', []) if previous is None else [], CANCEL[jid])
         if CANCEL[jid].is_set(): raise InterruptedError('cancelled')
         sandbox = shutil.which('bwrap')
         if not sandbox: raise RuntimeError('bubblewrap required; no unsafe fallback')
@@ -226,7 +258,8 @@ def job_worker(job, base, argv, timeout):
             if any(not allowed(part) for part in src.parts[1:]):
                 raise ValueError('Configured input includes restricted path')
             cmd += ['--ro-bind', str(src.resolve()), '/inputs/' + label]
-        cmd += ['--chdir','/work','--clearenv','--setenv','PATH','/usr/bin:/bin','--setenv','HOME','/tmp','--setenv','LANG','C.UTF-8','--',*argv]
+        runtime_mounts,runtime_env = java_runtime_args(job['project'])
+        cmd += runtime_mounts + ['--chdir','/work','--clearenv','--setenv','PATH','/usr/bin:/bin','--setenv','HOME','/tmp','--setenv','LANG','C.UTF-8'] + runtime_env + ['--',*argv]
         with log.open('wb') as out:
             proc = subprocess.Popen(cmd, env=ENV, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
             deadline = time.monotonic() + timeout
@@ -244,24 +277,32 @@ def job_worker(job, base, argv, timeout):
     except Exception as exc:
         with LOCK: job.update(status='cancelled' if CANCEL[jid].is_set() else 'failed', error=str(exc))
     finally:
-        with LOCK: job['finished_at'] = time.time()
+        with SCHEDULE:
+            job['finished_at'] = time.time()
+            if acquired: ACTIVE_WEIGHT -= weight
+            SCHEDULE.notify_all()
         audit('job_finished', id=jid, status=job['status'])
 
 
-def run_command(project: str, argv: list[str], timeout_seconds: int = 120):
-    """Queue an argv command in a disposable copy of a project, with bubblewrap, no network and no host credentials. Changes never propagate to the original project."""
+def run_command(project: str, argv: list[str], timeout_seconds: int = 120, weight: int = 1):
+    """Queue a sandbox command; weight reserves worker slots for resource-heavy builds."""
+    return _enqueue(project, argv, timeout_seconds, weight)
+
+
+def _enqueue(project, argv, timeout_seconds, weight=1, previous=None):
     base = project_root(project)
     if not shutil.which('bwrap'): raise ValueError('bubblewrap not installed; command execution disabled')
     if not argv or len(argv)>80 or any(not a or len(a)>8192 or '\0' in a for a in argv): raise ValueError('Invalid argv')
+    if type(weight) is not int or not 1 <= weight <= WORKERS: raise ValueError('Invalid worker weight')
     if not 1 <= timeout_seconds <= 1800: raise ValueError('Timeout must be 1–1800 seconds')
     with LOCK:
         if sum(j['status'] in ('queued','running') for j in JOBS.values()) >= WORKERS * 4: raise ValueError('Queue full')
         jid = uuid.uuid4().hex
-        job = {'id': jid, 'project':project, 'status':'queued', 'created_at':time.time()}
+        job = {'id': jid, 'project':project, 'status':'queued', 'created_at':time.time(), 'weight':weight, 'parent_job':previous}
         JOBS[jid]=job
         CANCEL[jid]=threading.Event()
         audit('job_queued', id=jid, project=project, executable=Path(argv[0]).name)
-        POOL.submit(job_worker, job, base, argv, timeout_seconds)
+        POOL.submit(job_worker, job, base, argv, timeout_seconds, previous)
         return dict(job)
 
 
@@ -289,6 +330,7 @@ def cancel_job(job_id: str):
         if job['status'] not in ('queued', 'running'):
             return job
         CANCEL[job_id].set()
+        SCHEDULE.notify_all()
         audit('cancel_job', id=job_id)
         return dict(job, cancellation_requested=True)
 
@@ -381,9 +423,114 @@ def export_artifact(job_id: str, path: str, name: str, expected_sha256: str):
     return {'name': name, 'sha256': h.hexdigest(), 'bytes': size}
 
 
+
+def search_code(project: str, query: str, directory: str = '.', limit: int = 100):
+    """Search literal text in bounded UTF-8 project files; returns paths and line numbers."""
+    if not query or len(query) > 512 or '\n' in query: raise ValueError('Invalid query')
+    root = project_root(project)
+    start = path_for(project, directory)
+    if not start.is_dir(): raise ValueError('Not a directory')
+    cap = min(max(limit, 1), 300)
+    matches = []; scanned = 0; scanned_bytes = 0
+    exclusions = set(PROJECT_CONFIG.get(project, {}).get('snapshot_exclude', []))
+    for directory_path, dirs, files in os.walk(start, followlinks=False):
+        base = Path(directory_path)
+        dirs[:] = sorted(d for d in dirs if allowed(d) and not (base/d).is_symlink() and (base != root or d not in exclusions))
+        for name in sorted(files):
+            if scanned >= 15000 or scanned_bytes >= 64*1024**2:
+                return {'matches':matches,'scanned':scanned,'truncated':True}
+            candidate = base/name
+            if not allowed(name) or candidate.is_symlink() or (base == root and name in exclusions): continue
+            try:
+                st = candidate.stat()
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX_FILE: continue
+                scanned += 1; scanned_bytes += st.st_size
+                data = candidate.read_bytes()
+                if b'\0' in data: continue
+                contents = data.decode('utf-8')
+            except (OSError, UnicodeError): continue
+            for number,line in enumerate(contents.splitlines(),1):
+                if query in line:
+                    matches.append({'path':str(candidate.relative_to(root)),'line':number,'text':line[:500]})
+                    if len(matches) >= cap: return {'matches':matches,'scanned':scanned,'truncated':True}
+    return {'matches':matches,'scanned':scanned,'truncated':False}
+
+
+def apply_changes(project: str, changes: list[dict[str,str]]):
+    """Apply a batch of guarded text writes/deletes with preflight and best-effort rollback. No directory creation."""
+    if not changes or len(changes)>50: raise ValueError('Batch must contain 1–50 changes')
+    with LOCK:
+        prepared=[]; seen=set(); total=0
+        for change in changes:
+            action=change.get('action','write'); relative=change['path']; expected=change['expected_sha256']
+            if action not in ('write','delete'): raise ValueError('Invalid action')
+            p=path_for(project,relative,missing=True)
+            if p in seen or not p.parent.is_dir(): raise ValueError('Duplicate path or missing parent')
+            seen.add(p)
+            old=None; mode=0o600
+            if p.exists():
+                before=read_file(project,relative)
+                if before['sha256']!=expected: raise ValueError('Batch preflight SHA256 conflict: '+relative)
+                old=before['text']; mode=stat.S_IMODE(p.stat().st_mode)
+            elif expected!='NEW' or action=='delete': raise ValueError('Batch preflight missing path: '+relative)
+            if action=='write' and 'text' not in change: raise ValueError('Missing write text')
+            new=change['text'] if action=='write' else None
+            if new is not None and (len(new.encode())>MAX_FILE or '\0' in new): raise ValueError('Invalid text')
+            total+=len((old or '').encode())+len((new or '').encode())
+            if total>8*MAX_FILE: raise ValueError('Batch size limit')
+            prepared.append((relative,p,expected,old,new,mode))
+        applied=[]
+        try:
+            for relative,p,expected,old,new,mode in prepared:
+                if new is None: delete_file(project,relative,expected)
+                else: write_file(project,relative,new,expected)
+                applied.append((relative,p,old,new,mode))
+        except Exception as exc:
+            failures=[]
+            for relative,p,old,new,mode in reversed(applied):
+                try:
+                    if old is None: delete_file(project,relative,digest(new.encode()))
+                    else:
+                        restored=write_file(project,relative,old,'NEW' if new is None else digest(new.encode()))
+                        os.chmod(p,mode)
+                except Exception as restore: failures.append({'path':relative,'error':str(restore)})
+            audit('batch_failed',project=project,rollback_failures=failures)
+            raise RuntimeError(f'Batch failed: {exc}; rollback failures: {failures}') from exc
+        audit('batch_applied',project=project,count=len(applied))
+        return {'applied':len(applied),'paths':[x[0] for x in applied]}
+
+
+def run_pipeline(project: str, commands: list[list[str]], timeout_seconds: int = 300, weight: int = 1):
+    """Execute multiple argv commands sequentially in one isolated snapshot, stop on first nonzero exit."""
+    if not commands or len(commands)>20: raise ValueError('Pipeline must contain 1–20 commands')
+    if any(not cmd or len(cmd)>80 or any(not isinstance(a,str) or not a or '\0' in a or len(a)>8192 for a in cmd) for cmd in commands):
+        raise ValueError('Invalid pipeline argv')
+    payload=json.dumps(commands,ensure_ascii=False)
+    if len(payload)>8192: raise ValueError('Pipeline payload too large')
+    runner = "import json,sys,subprocess\nfor i,c in enumerate(json.loads(sys.argv[1])):\n print('STEP',i+1,c[0],flush=True)\n r=subprocess.run(c)\n if r.returncode: sys.exit(r.returncode)"
+    return _enqueue(project,['python3','-c',runner,payload],timeout_seconds,weight)
+
+
+def continue_job(job_id: str, argv: list[str], timeout_seconds: int = 300, weight: int = 1):
+    """Fork a completed job workspace into a new sandbox, retaining generated files without changing source."""
+    with LOCK:
+        previous=get_job_status(job_id)
+        if previous['status'] not in ('succeeded','failed') or 'exit_code' not in previous or not (STATE/'jobs'/job_id/'work').is_dir():
+            raise ValueError('Only completed executed jobs can be continued')
+        return _enqueue(previous['project'],argv,timeout_seconds,weight,job_id)
+
+
+def list_jobs(project: str = '', limit: int = 50):
+    """List recent jobs and scheduler occupancy in this server session."""
+    if project: project_root(project)
+    with LOCK:
+        jobs=[dict(j) for j in reversed(list(JOBS.values())) if not project or j['project']==project]
+        return {'jobs':jobs[:min(max(limit,1),200)],'worker_slots':WORKERS,'active_weight':ACTIVE_WEIGHT,'active_jobs':sum(j['status'] in ('queued','running') for j in JOBS.values())}
+
+
 if __name__ == '__main__':
     from mcp.server.fastmcp import FastMCP
     mcp = FastMCP('WSL Dev Harness', host='127.0.0.1', port=8769, stateless_http=True, json_response=True)
-    for tool in (server_info,list_projects,list_files,read_file,write_file,git_inspect,run_command,get_job_status,get_job_logs,cancel_job,delete_file,move_file,inspect_artifact,export_artifact):
+    for tool in (server_info,list_projects,list_files,read_file,write_file,git_inspect,run_command,get_job_status,get_job_logs,cancel_job,delete_file,move_file,inspect_artifact,export_artifact,search_code,apply_changes,run_pipeline,continue_job,list_jobs):
         mcp.tool()(tool)
     mcp.run(transport='streamable-http')

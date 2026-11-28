@@ -92,4 +92,80 @@ class HarnessTest(unittest.TestCase):
         self.assertGreaterEqual(s.worker_capacity(),1)
         self.assertLessEqual(s.worker_capacity(),32)
 
+
+    def test_search_code(self):
+        (self.p/'a.py').write_text('alpha\nneedle beta\n')
+        (self.p/'.env').write_text('needle secret')
+        (self.p/'binary').write_bytes(b'\0needle')
+        got=s.search_code('demo','needle')
+        self.assertEqual(got['matches'],[{'path':'a.py','line':2,'text':'needle beta'}])
+    def test_batch_preflight(self):
+        a=s.write_file('demo','a.py','one','NEW')
+        with self.assertRaises(ValueError):
+            s.apply_changes('demo',[{'path':'a.py','text':'two','expected_sha256':a['sha256']},{'path':'b.py','text':'bad','expected_sha256':'bad'}])
+        self.assertEqual(s.read_file('demo','a.py')['text'],'one')
+        self.assertFalse((self.p/'b.py').exists())
+    def test_batch_success_and_rollback(self):
+        a=s.write_file('demo','a.py','one','NEW')
+        b=s.write_file('demo','b.py','two','NEW')
+        original=s.write_file
+        def fail_second(project,path,text,expected_sha256):
+            if path=='b.py' and text=='changed': raise OSError('injected failure')
+            return original(project,path,text,expected_sha256)
+        changes=[{'path':'a.py','text':'new','expected_sha256':a['sha256']},{'path':'b.py','text':'changed','expected_sha256':b['sha256']}]
+        with patch.object(s,'write_file',side_effect=fail_second),self.assertRaises(RuntimeError):
+            s.apply_changes('demo',changes)
+        self.assertEqual(s.read_file('demo','a.py')['text'],'one')
+        self.assertEqual(s.apply_changes('demo',changes)['applied'],2)
+        self.assertEqual(s.read_file('demo','b.py')['text'],'changed')
+    def test_pipeline_payload_and_weight(self):
+        with patch.object(s,'_enqueue',return_value={'id':'test'}) as enqueue:
+            s.run_pipeline('demo',[['echo','first'],['echo','second']],45,2)
+            args=enqueue.call_args.args
+            self.assertEqual(args[0],'demo')
+            self.assertEqual(args[2:],(45,2))
+            compile(args[1][2],'<pipeline>','exec')
+        with self.assertRaises(ValueError): s.run_pipeline('demo',[[]])
+    def test_continue_job_guard(self):
+        with patch.object(s,'JOBS',{'a':{'id':'a','project':'demo','status':'running'}}):
+            with self.assertRaises(ValueError):s.continue_job('a',['echo','test'])
+        work=self.state/'jobs'/'a'/'work';work.mkdir(parents=True)
+        with patch.object(s,'JOBS',{'a':{'id':'a','project':'demo','status':'failed','exit_code':1}}),patch.object(s,'_enqueue',return_value={'id':'b'}) as enqueue:
+            s.continue_job('a',['echo','test'],30,1)
+            self.assertEqual(enqueue.call_args.args,('demo',['echo','test'],30,1,'a'))
+    def test_job_list(self):
+        jobs={'a':{'project':'demo','id':'a','status':'running'},'b':{'project':'other','id':'b','status':'succeeded'}}
+        with patch.object(s,'JOBS',jobs):
+            self.assertEqual(s.list_jobs('demo')['jobs'],[jobs['a']])
+            self.assertEqual(s.list_jobs('demo')['active_jobs'],1)
+
+
+
+    def test_java_runtime_disabled(self):
+        with patch.object(s,'PROJECT_CONFIG',{}):
+            self.assertEqual(s.java_runtime_args('demo'),([],[]))
+    def test_java_runtime_mounts(self):
+        home=Path(self.tmp.name)/'home'; base=home/'.local/share/wsl-dev-harness-runtime/demo'
+        for directory,exe in [('jdk','java'),('gradle','gradle')]:
+            (base/directory/'bin').mkdir(parents=True)
+            (base/directory/'bin'/exe).write_text('runtime')
+        (base/'dependency-cache').mkdir()
+        with patch.object(s.Path,'home',return_value=home),patch.object(s,'PROJECT_CONFIG',{'demo':{'java_runtime':True}}):
+            mounts,env=s.java_runtime_args('demo')
+            self.assertIn('/toolchains/jdk',mounts)
+            self.assertIn('GRADLE_RO_DEP_CACHE',env)
+            self.assertNotIn(str(home),mounts)
+            (base/'dependency-cache').rmdir()
+            (base/'dependency-cache').symlink_to(home)
+            with self.assertRaises(ValueError):s.java_runtime_args('demo')
+    def test_pipeline_stops_on_failure(self):
+        import subprocess,sys
+        with patch.object(s,'_enqueue',return_value={'id':'test'}) as enqueue:
+            s.run_pipeline('demo',[[sys.executable,'-c','print("first")'],[sys.executable,'-c','raise SystemExit(7)'],[sys.executable,'-c','print("unreachable")']])
+            argv=enqueue.call_args.args[1]
+        result=subprocess.run([sys.executable,*argv[1:]],capture_output=True,text=True)
+        self.assertEqual(result.returncode,7)
+        self.assertIn('first',result.stdout)
+        self.assertNotIn('unreachable',result.stdout)
+
 if __name__=='__main__':unittest.main()

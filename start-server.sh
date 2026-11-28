@@ -4,6 +4,9 @@ umask 077
 BASE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 STATE="$HOME/.local/state/wsl-dev-harness"
 mkdir -p "$STATE"
+if systemctl --user is-active --quiet wsl-dev-harness.service 2>/dev/null; then
+  echo 'systemd MCP service is already running; refusing duplicate start.' >&2; exit 1
+fi
 if [[ -f "$STATE/server.pid" ]] && kill -0 "$(cat "$STATE/server.pid")" 2>/dev/null; then
   echo 'Existing PID is live; refusing duplicate start.' >&2; exit 1
 fi

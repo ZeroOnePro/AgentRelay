@@ -20,3 +20,15 @@ Troubleshooting: `~/.local/share/wsl-dev-harness/.venv/bin/python ~/.local/share
 ## Optional Windows input and output
 
 Create a dedicated directory yourself, for example `/mnt/c/Users/YOUR_USER/Desktop/HarnessOutputs`. Add `--export-directory /mnt/c/Users/YOUR_USER/Desktop/HarnessOutputs` to the configure command. To make one input IPA available in a FIFA16 build, add `--input fifa16:base.ipa:/absolute/path/to/base.ipa`; jobs can read it at `/inputs/base.ipa`. Choose only non-secret inputs. `inspect_artifact` hashes an output of a successful job, and `export_artifact` copies it into the dedicated output directory with an expected SHA256 and no overwrite. This is not a general Windows filesystem mount.
+
+## Java/Gradle offline build profile (v0.3.0)
+
+Find the installed JDK and the exact cached Gradle distribution matching the project's wrapper properties. Run locally: `bash prepare-java.sh PROJECT /absolute/path/to/jdk /absolute/path/to/gradle-VERSION ~/.gradle/caches/modules-2`. Omit the fourth argument if no cache exists. The script stages a copy, validates Java, and preserves other config fields. Restart the MCP server after jobs finish. Use `gradle --offline --no-daemon test` rather than the wrapper, which may attempt a download. If a dependency is absent, provision it locally with your normal trusted build process; the MCP sandbox remains network-disabled. Do not stage credentials. Gradle read-only cache documentation: https://docs.gradle.org/current/userguide/dependency_caching.html.
+
+## Optional auto-start (systemd user services)
+
+After all jobs finish, stop the old manually started server (verify its PID first) and foreground tunnel (Ctrl+C). Run `bash enable-services.sh` locally. Enter the existing tunnel ID and runtime API key locally only. The script writes a protected credential file and enables user services. Inspect `systemctl --user status wsl-dev-harness.service wsl-dev-harness-tunnel.service`, then run the local probe and verify tunnel readiness. Requires a functioning WSL systemd user manager. Windows boot alone does not guarantee WSL launch. Stop both units before an upgrade: `systemctl --user stop wsl-dev-harness-tunnel.service wsl-dev-harness.service`. Restart with `systemctl --user start wsl-dev-harness.service wsl-dev-harness-tunnel.service`. See https://learn.microsoft.com/en-us/windows/wsl/systemd/.
+
+## Upgrade without replacing local configuration
+
+Run `bash deploy.sh` from a trusted updated source checkout. It verifies the local service is reachable and has no queued/running jobs (when the installed version supports `list_jobs`), tests the staged source, stops only the recorded server or its systemd unit, upgrades, restarts, and probes. For v0.2.1, inspect all active jobs before invoking it with `--legacy-idle-confirmed`. No tunnel restart or config rewrite is needed for manual service mode. Do not run during another development session. Review any rollback message before retrying.
