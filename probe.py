@@ -1,8 +1,16 @@
 import asyncio
-from mcp import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+import sys
+import traceback
+
+
+def retryable_connection_error(exc, types):
+    if isinstance(exc, BaseExceptionGroup):
+        return bool(exc.exceptions) and all(retryable_connection_error(e, types) for e in exc.exceptions)
+    return isinstance(exc, types)
 
 async def main():
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
     async with asyncio.timeout(5):
         async with streamablehttp_client('http://127.0.0.1:8769/mcp') as (read, write, _):
             async with ClientSession(read, write) as session:
@@ -16,4 +24,21 @@ async def main():
                 assert not result.isError, result
                 print('Local list_projects:', result.model_dump_json())
 
-if __name__ == '__main__': asyncio.run(main())
+def cli():
+    import argparse
+    import httpx
+    parser = argparse.ArgumentParser(description='Verify MCP readiness and discovery')
+    parser.add_argument('--verbose', action='store_true', help='Show full traceback for transient connection errors')
+    args = parser.parse_args()
+    try:
+        asyncio.run(main())
+        return 0
+    except Exception as exc:
+        if not args.verbose and retryable_connection_error(exc, (httpx.ConnectError, httpx.ConnectTimeout, ConnectionRefusedError, TimeoutError)):
+            print('MCP not ready: connection failed or timed out; retrying is safe.', file=sys.stderr)
+        else:
+            traceback.print_exc()
+        return 1
+
+if __name__ == '__main__': sys.exit(cli())
+

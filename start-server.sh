@@ -19,5 +19,7 @@ for _ in {1..15}; do
   if ! kill -0 "$(cat "$STATE/server.pid")" 2>/dev/null; then break; fi
   sleep 1
 done
+echo "MCP startup failed; final diagnostic:" >&2
+"$BASE/.venv/bin/python" "$BASE/probe.py" --verbose >&2 || true
 tail -n 35 "$STATE/server.log" >&2
 exit 1

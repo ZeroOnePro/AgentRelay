@@ -71,6 +71,8 @@ probe_server() {
     "$DEST/.venv/bin/python" "$DEST/probe.py" && return 0
     sleep 1
   done
+  echo 'MCP readiness failed after 15 attempts; final diagnostic:' >&2
+  "$DEST/.venv/bin/python" "$DEST/probe.py" --verbose >&2 || true
   return 1
 }
 probe_tunnel() {
