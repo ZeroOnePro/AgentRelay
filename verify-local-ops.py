@@ -147,7 +147,7 @@ async def main(args):
                     if isinstance(value,dict) and set(value)=={'result'}:value=value['result']
                     return value
                 info=await call('server_info',{})
-                assert info['version'] in ('0.5.0','0.5.1','0.6.0','0.6.1','0.7.0'),info
+                assert info['version'] in ('0.5.0','0.5.1','0.6.0','0.6.1','0.7.0','0.8.0','0.9.0','0.9.1','0.9.2','0.10.0','0.11.0','0.11.1'),info
                 with tempfile.TemporaryDirectory(prefix='harness-smoke-',dir=root) as tmp:
                     folder=Path(tmp)
                     await check_git(call,args.project,root,folder)

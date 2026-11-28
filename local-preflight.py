@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 BASE=Path(__file__).resolve().parent
@@ -437,6 +438,211 @@ def boot_check(record,mode,boot_id=None,check=host_check,windows=None):
     return 0
 
 
+
+def register_host_root(alias,absolute_path,projects):
+    """Local-only consent: Desktop/Downloads roots, explicit project scope."""
+    import server
+    server.recover_projects()
+    if not server.valid_label(alias) or alias.startswith('.'):raise ValueError('Invalid host root alias')
+    path=Path(absolute_path)
+    # No home root, drive root, or arbitrary system directory.
+    if not path.is_absolute() or path.parts[:4]!=('/','mnt','c','Users') or len(path.parts) not in (6,7) or path.name not in ('Desktop','Downloads') or '..' in path.parts or (len(path.parts)==7 and path.parts[-2]!='OneDrive'):
+        raise ValueError('Choose the actual Windows user Desktop or Downloads directory')
+    names=projects.split(',')
+    if not names or len(set(names))!=len(names):raise ValueError('Explicit distinct project list required')
+    for name in names:server.project_root(name)
+    with server.broker_dir(path) as fd:
+        st=os.fstat(fd);identity=[st.st_dev,st.st_ino]
+    policy=server.broker_policy()
+    if alias in policy['roots']:raise ValueError('Alias already registered; revoke it before changing scope')
+    if len(policy['roots'])>=8:raise ValueError('Host root limit')
+    policy['roots'][alias]={'path':str(path),'identity':identity,'projects':names}
+    atomic_json(server.STATE/'broker-policy.json',policy)
+    return {'root':alias,'projects':names,'path':str(path),'restart_required':False}
+
+
+def register_git_remote(project,repository,auth):
+    """Local-only consent: bind an existing normal repository to its exact GitHub origin."""
+    import server
+    server.recover_projects()
+    base=server.project_root(project)
+    if not re.fullmatch(server.GIT_REPO_PATTERN,repository) or repository.endswith('.git') or auth not in ('public','gh','ssh'):
+        raise ValueError('Expected owner/repository without .git and public, gh or ssh authentication')
+    if (base/'.git').is_symlink() or not (base/'.git').is_dir():raise ValueError('Normal Git repository required')
+    urls=subprocess.check_output(['/usr/bin/git','-C',str(base),'remote','get-url','--all','origin'],env=server.ENV,text=True,timeout=20).splitlines()
+    expected={'https://github.com/'+repository,'https://github.com/'+repository+'.git','git@github.com:'+repository,'git@github.com:'+repository+'.git','ssh://git@github.com/'+repository,'ssh://git@github.com/'+repository+'.git'}
+    if len(urls)!=1 or urls[0] not in expected:raise ValueError('Origin does not match the exact approved GitHub repository')
+    push_urls=subprocess.check_output(['/usr/bin/git','-C',str(base),'remote','get-url','--push','--all','origin'],env=server.ENV,text=True,timeout=20).splitlines()
+    if len(push_urls)!=1 or push_urls[0] not in expected:raise ValueError('Push origin does not match the approved GitHub repository')
+    policy=server.broker_policy()
+    if project in policy['git']:raise ValueError('Remote already registered; revoke before changing destination')
+    if len(policy['git'])>=32:raise ValueError('Remote registration limit')
+    st=base.stat();policy['git'][project]={'repository':repository,'auth':auth,'identity':[st.st_dev,st.st_ino]}
+    atomic_json(server.STATE/'broker-policy.json',policy)
+    return {'project':project,'repository':repository,'auth':auth,'restart_required':False}
+
+
+def register_git_origin(project,auth):
+    """Derive the exact GitHub repository from this project's existing origin."""
+    import server
+    server.recover_projects()
+    base=server.project_root(project)
+    url=subprocess.check_output(['/usr/bin/git','-C',str(base),'remote','get-url','origin'],env=server.ENV,text=True,stderr=subprocess.DEVNULL,timeout=20).strip()
+    match=re.fullmatch(r'(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)('+server.GIT_REPO_PATTERN+r')',url)
+    if not match:raise ValueError('Origin is not a plain GitHub URL; no registration')
+    repository=match.group(1)
+    if repository.endswith('.git'):repository=repository[:-4]
+    return register_git_remote(project,repository,auth)
+
+
+def revoke_broker_scope(kind,name):
+    import server
+    policy=server.broker_policy()
+    if kind not in ('roots','git') or name not in policy[kind]:raise ValueError('Unknown broker scope')
+    del policy[kind][name]
+    atomic_json(server.STATE/'broker-policy.json',policy)
+    return {'revoked':name,'kind':kind}
+
+
+def _host_execute(server,record):
+    project=record['project'];root=record['root'];parts=server.broker_path_parts(record['path'])
+    server.broker_file_name(parts[-1]);expected=record['expected_sha256']
+    with server.broker_host_dir(project,root,parts[:-1]) as fd,server.broker_open_read(fd,parts[-1]) as source:
+        initial=os.fstat(source.fileno())
+        def unchanged():
+            current=os.stat(parts[-1],dir_fd=fd,follow_symlinks=False)
+            if (current.st_dev,current.st_ino,current.st_size,current.st_mtime_ns,current.st_ctime_ns)!=(initial.st_dev,initial.st_ino,initial.st_size,initial.st_mtime_ns,initial.st_ctime_ns):
+                raise ValueError('Source changed during approval/execution')
+        if hashlib.file_digest(source,'sha256').hexdigest()!=expected:raise ValueError('Source bytes changed since approval')
+        unchanged()
+        if record['operation']=='move':
+            dest=server.broker_path_parts(record['destination']);server.broker_file_name(dest[-1])
+            if Path(parts[-1]).suffix.lower()!=Path(dest[-1]).suffix.lower():raise ValueError('Destination extension mismatch')
+            source.seek(0)
+            with server.broker_host_dir(project,record['destination_root'],dest[:-1]) as dst:
+                server.broker_copy(source,dst,dest[-1],expected)
+            # If the source has changed, keep both copies; never remove new bytes.
+            source.seek(0)
+            if hashlib.file_digest(source,'sha256').hexdigest()!=expected:raise ValueError('Source changed after copy; both files preserved')
+            unchanged()
+        elif record['operation']=='replace_text':
+            import io
+            server.broker_file_name(parts[-1],True)
+            data=record['text'].encode()
+            if len(data)>16000 or b'\0' in data or server.digest(data)!=record['new_sha256']:raise ValueError('Replacement bytes changed')
+            temp='.harness-replace-'+server.uuid.uuid4().hex
+            server.broker_copy(io.BytesIO(data),fd,temp,record['new_sha256'])
+            try:
+                source.seek(0)
+                if hashlib.file_digest(source,'sha256').hexdigest()!=expected:raise ValueError('Source bytes changed before replacement')
+                unchanged()
+                os.replace(temp,parts[-1],src_dir_fd=fd,dst_dir_fd=fd)
+            finally:
+                try:os.unlink(temp,dir_fd=fd)
+                except FileNotFoundError:pass
+            return {'operation':'replace_text','old_sha256':expected,'new_sha256':record['new_sha256']}
+        elif record['operation']!='delete':raise ValueError('Invalid host operation')
+        os.unlink(parts[-1],dir_fd=fd)
+    return {'operation':record['operation'],'sha256':expected,'source_removed':True}
+
+
+def _git_execute(server,record):
+    project=record['project'];policy=server.git_broker_config(project)
+    if policy['repository']!=record['repository']:raise ValueError('Remote approval changed')
+    base=server.project_root(project);branch=server.git_broker_branch(record['branch'])
+    oid=server.git_broker_oid(record['expected_commit'])
+    cache=server.git_broker_cache(project)
+    local=['/usr/bin/git','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-c','protocol.allow=never','-c','protocol.file.allow=always','-c','protocol.ext.allow=never','-c','fetch.recurseSubmodules=false','-c','gc.auto=0']
+    work=[*local,'-C',str(base)]
+    run=server.git_broker_run
+    if record['operation']=='pull':
+        head=server.git_broker_oid(record['expected_head'])
+        if run([*work,'rev-parse','--verify','HEAD'],server.ENV,20)!=head or run([*work,'branch','--show-current'],server.ENV,20)!=branch:
+            raise ValueError('Local branch or HEAD changed')
+        if run([*work,'status','--porcelain','--untracked-files=normal'],server.ENV,20):raise ValueError('Worktree/index not clean; resolve or commit changes first')
+        if run([*local,'--git-dir='+str(cache),'rev-parse','--verify','refs/heads/'+branch],server.ENV,20)!=oid:
+            raise ValueError('Fetched commit changed; review a new request')
+        # Transfer only the exact cached ref. No remote network during merge.
+        run([*work,'fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','--no-auto-gc','--refmap=','--',str(cache),'refs/heads/'+branch],server.ENV)
+        if run([*work,'rev-parse','--verify','HEAD'],server.ENV,20)!=head or run([*work,'status','--porcelain','--untracked-files=normal'],server.ENV,20):
+            raise ValueError('Local state changed during fetch')
+        run([*work,'merge','--ff-only','--no-edit',oid],server.ENV)
+        actual=run([*work,'rev-parse','--verify','HEAD'],server.ENV,20)
+        if actual!=oid:raise ValueError('Fast-forward result mismatch')
+        return {'operation':'pull','head':actual}
+    if record['operation']!='push':raise ValueError('Invalid Git operation')
+    ref='refs/heads/'+branch
+    if run([*work,'rev-parse','--verify',ref],server.ENV,20)!=oid:raise ValueError('Local branch changed')
+    # Transfer the reviewed commit into the protected transport cache, not
+    # an arbitrary repository configuration. The network push is non-force.
+    transfer='refs/harness-push/'+record['id']
+    run([*local,'--git-dir='+str(cache),'fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','--no-auto-gc','--refmap=','--',str(base),ref+':'+transfer],server.ENV)
+    if run([*local,'--git-dir='+str(cache),'rev-parse','--verify',transfer],server.ENV,20)!=oid:raise ValueError('Transferred commit differs from approval')
+    args,env,url=server.git_broker_env(policy)
+    run([*args,'--git-dir='+str(cache),'push','--porcelain','--',url,oid+':'+ref],env,180)
+    verified=run([*args,'--git-dir='+str(cache),'ls-remote','--heads','--',url,ref],env,60)
+    if verified!=oid+'\t'+ref:raise ValueError('Remote verification mismatch; inspect remote before retrying')
+    return {'operation':'push','commit':oid,'remote_verified':True}
+
+
+def _git_resolve_execute(server,record):
+    project=record['project'];base=server.project_root(project)
+    if server.git_inspect(project,'head')['output'].strip()!=record['expected_head']:raise ValueError('HEAD changed')
+    unresolved=set(server.git_conflicts(project)['paths'])
+    paths=[]
+    for item in record['files']:
+        path=item['path']
+        if path not in unresolved or path in paths:raise ValueError('Index conflict state changed')
+        info=server.read_file(project,path)
+        if info['sha256']!=item['expected_sha256'] or re.search(r'^(<<<<<<< |=======\s*$|>>>>>>> )',info['text'],re.M):
+            raise ValueError('Resolved file changed or still contains conflict markers')
+        paths.append(path)
+    # Only the selected conflict paths, literal pathspec, never stage all files.
+    server.git_broker_run(['/usr/bin/git','--literal-pathspecs','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-C',str(base),'add','--',*paths],server.ENV,30)
+    remaining=server.git_conflicts(project)['paths']
+    if any(path in remaining for path in paths):raise ValueError('Selected conflicts still unresolved')
+    return {'operation':'stage_resolved','paths':paths,'remaining_conflicts':remaining,'committed':False}
+
+
+def approve_broker_request(request_id,confirm=None):
+    """Only a local operator may execute a destructive file or Git write request."""
+    import server,fcntl
+    server.recover_projects()
+    path=server.broker_request_path(request_id)
+    lock=path.with_suffix('.lock')
+    if lock.is_symlink():raise ValueError('Unsafe broker approval lock')
+    with lock.open('a') as guard:
+        fcntl.flock(guard,fcntl.LOCK_EX)
+        record=server.broker_status_request(request_id)
+        if record.get('status')!='approval_required' or record.get('id')!=request_id:raise ValueError('Request already executed, interrupted, or invalid')
+        if time.time()-record['created_at']>86400:raise ValueError('Approval expired; create a fresh request')
+        print(json.dumps(record,ensure_ascii=False,indent=2),flush=True)
+        if confirm is None:
+            with open('/dev/tty','r+') as tty:
+                tty.write('Approve exactly this operation? Type APPROVE: ');tty.flush()
+                approved=tty.readline().strip()=='APPROVE'
+        else:approved=confirm(record)
+        if not approved:raise ValueError('Approval declined')
+        # No automatic replay: an interruption after execution begins requires
+        # inspecting the real source/ref state before issuing a new request.
+        with server.deployment_admission():
+            record.update(status='executing',started_at=time.time());server.broker_save(record)
+            try:
+                if record['kind']=='host':result=_host_execute(server,record)
+                elif record['kind']=='git':result=_git_execute(server,record)
+                elif record['kind']=='git_resolution':result=_git_resolve_execute(server,record)
+                else:raise ValueError('Invalid request kind')
+                record.update(status='succeeded',result=result)
+            except Exception as exc:
+                record.update(status='failed',error=type(exc).__name__,detail=str(exc)[:300])
+                raise
+            finally:
+                record.pop('text',None)
+                record['finished_at']=time.time();server.broker_save(record)
+                server.audit('broker_approved_execution',id=request_id,kind=record['kind'],project=record['project'],status=record['status'])
+        return record
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     g=p.add_mutually_exclusive_group(required=True)
@@ -449,6 +655,11 @@ def main():
     g.add_argument('--approve-dependency-request',metavar='REQUEST_ID',help='Explicit local consent to fetch one manifest-bound dependency bundle')
     g.add_argument('--dependency-request-status',metavar='REQUEST_ID',help='Review exact request metadata without network access')
     g.add_argument('--npm-bundle',nargs=4,metavar=('PACKAGE_JSON','LOCK','NEW_ZIP','LOCK_SHA256'))
+    g.add_argument('--register-host-root',nargs=3,metavar=('ALIAS','WINDOWS_PATH','PROJECTS_CSV'),help='Locally authorize Desktop/Downloads access for named projects')
+    g.add_argument('--register-git-origin',nargs=2,metavar=('PROJECT','AUTH'),help='Locally authorize the existing exact GitHub origin')
+    g.add_argument('--register-git-remote',nargs=3,metavar=('PROJECT','OWNER_REPO','AUTH'),help='Locally authorize exact existing GitHub origin; public, gh or ssh')
+    g.add_argument('--revoke-broker-scope',nargs=2,metavar=('KIND','NAME'),help='Revoke roots or git registration')
+    g.add_argument('--approve-broker-request',metavar='REQUEST_ID',help='Review and execute one exact host move/delete or Git pull/push')
     g.add_argument('--register-input',nargs=4,metavar=('PROJECT','LABEL','FILE','SHA256'))
     g.add_argument('--register-runtime-profile',nargs=3,metavar=('PROJECT','PROFILE_NAME','PROFILE_JSON'),help='Register an already staged, locally reviewed toolchain declaration')
     g.add_argument('--approve-source',nargs=3,metavar=('PROJECT','REVIEWED_PATH','SHA256'),help='Explicit local approval of exact reviewed source code bytes')
@@ -478,6 +689,16 @@ def main():
             print(json.dumps(server.get_dependency_bundle_status(a.dependency_request_status),indent=2));return 0
         if a.approve_dependency_request:approve_dependency_request(a.approve_dependency_request);return 0
         if a.npm_bundle:prepare_npm_bundle(*a.npm_bundle);return 0
+        if a.register_host_root:
+            print(json.dumps(register_host_root(*a.register_host_root),ensure_ascii=False,indent=2));return 0
+        if a.register_git_origin:
+            print(json.dumps(register_git_origin(*a.register_git_origin),indent=2));return 0
+        if a.register_git_remote:
+            print(json.dumps(register_git_remote(*a.register_git_remote),indent=2));return 0
+        if a.revoke_broker_scope:
+            print(json.dumps(revoke_broker_scope(*a.revoke_broker_scope),indent=2));return 0
+        if a.approve_broker_request:
+            print(json.dumps(approve_broker_request(a.approve_broker_request),ensure_ascii=False,indent=2));return 0
         if a.register_input:
             path=register_input(CONF,*a.register_input)
             print('Registered read-only input:',path)
