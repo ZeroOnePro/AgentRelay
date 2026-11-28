@@ -22,6 +22,10 @@ def approve(summary):
 if __name__=="__main__":
     if len(sys.argv)!=2:
         raise SystemExit("Usage: python3 local-docker-build.py REQUEST_ID")
-    result=server.execute_local_docker_build(sys.argv[1],approve)
+    try:
+        result=server.execute_local_docker_build(sys.argv[1],approve)
+    except server.DockerPreflightError as exc:
+        print("FAIL: "+str(exc),file=sys.stderr)
+        raise SystemExit(1)
     print(json.dumps(result,indent=2,ensure_ascii=False))
     raise SystemExit(0 if result["status"]=="succeeded" else 1)

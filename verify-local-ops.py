@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -90,9 +91,10 @@ async def check_docker(call,project,root,folder):
         assert result['status']==status['request']['status'],status
         if result['status']!='succeeded':
             print(status['output'][-3000:])
-            raise RuntimeError('Docker build did not succeed: '+result['status'])
+            return False
         print('PASS real Docker image build:',result['tag'])
         print('The uniquely tagged test image remains local; remove it if desired:',result['tag'])
+        return True
     finally:
         close_pending_request(rid)
 
@@ -124,7 +126,13 @@ async def main(args):
                     if args.docker:
                         context=folder/'docker-context'
                         context.mkdir()
-                        await check_docker(call,args.project,root,context)
+                        try:
+                            if not await check_docker(call,args.project,root,context):
+                                print('FAIL: Docker build failed; see Docker output above.',file=sys.stderr)
+                                return 1
+                        except server.DockerPreflightError as exc:
+                            print('FAIL: '+str(exc),file=sys.stderr)
+                            return 1
                 print('SUCCESS: LOCAL OPERATIONS')
 
 
@@ -132,4 +140,4 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--project',default='WSL-Dev-Harness')
     parser.add_argument('--docker',action='store_true',help='Also request and interactively approve a tiny local Docker build')
-    asyncio.run(main(parser.parse_args()))
+    sys.exit(asyncio.run(main(parser.parse_args())))

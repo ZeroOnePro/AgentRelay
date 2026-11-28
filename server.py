@@ -960,6 +960,26 @@ def fingerprint_context(base):
     return h.hexdigest(),count
 
 
+class DockerPreflightError(RuntimeError):
+    """An expected local Docker prerequisite is missing or unusable."""
+
+
+def check_docker_buildx(docker,socket,isolated_config,env):
+    cmd=[docker,'--host','unix://'+str(socket),'--config',str(isolated_config),'buildx','version']
+    try:
+        result=subprocess.run(cmd,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT,timeout=15)
+    except (OSError,subprocess.TimeoutExpired) as exc:
+        raise DockerPreflightError('Buildx preflight failed: '+str(exc)) from exc
+    if result.returncode:
+        detail=result.stdout.decode('utf-8','replace')[:2000].strip()
+        raise DockerPreflightError(
+            'Buildx is unavailable in the isolated Docker config. Install a system-wide Buildx plugin '
+            '(Ubuntu docker.io: docker-buildx; Docker CE: docker-buildx-plugin). '
+            'No build was started and no approval is needed yet.\n'+detail)
+    return result.stdout.decode('utf-8','replace').strip()[:500]
+
+
 def execute_local_docker_build(request_id,approve):
     """LOCAL OPERATOR ONLY. Not registered as an MCP tool. One approval of one staged context."""
     folder,record=read_build_record(request_id)
@@ -971,10 +991,10 @@ def execute_local_docker_build(request_id,approve):
         if read_file(record['project'],record['dockerfile'])['sha256']!=record['dockerfile_sha256']:
             raise ValueError('Dockerfile changed since request; submit a new request')
         docker=shutil.which('docker')
-        if not docker: raise ValueError('Docker CLI not available')
+        if not docker: raise DockerPreflightError('Docker CLI not available')
         sockets=[Path('/run/user')/str(os.getuid())/'docker.sock',Path('/var/run/docker.sock')]
         socket=next((p for p in sockets if p.exists() and p.is_socket()),None)
-        if socket is None: raise ValueError('No local Docker socket; start a trusted local Docker engine')
+        if socket is None: raise DockerPreflightError('No local Docker socket; start a trusted local Docker engine')
         with tempfile.TemporaryDirectory(prefix='docker-context-',dir=folder) as temporary:
             stage=Path(temporary)/'context'
             snapshot(context,stage,PROJECT_CONFIG.get(record['project'],{}).get('snapshot_exclude',[]) if context==root else [])
@@ -984,8 +1004,10 @@ def execute_local_docker_build(request_id,approve):
             fingerprint,count=fingerprint_context(stage)
             tag='harness/'+re.sub(r'[^a-z0-9._-]','-',record['project'].lower()).strip('._-')+':'+request_id[:12]
             isolated_config=Path(temporary)/'docker-config';isolated_config.mkdir(mode=0o700)
+            env={'PATH':'/usr/local/bin:/usr/bin:/bin','HOME':temporary,'LANG':'C.UTF-8','DOCKER_BUILDKIT':'1'}
+            buildx_version=check_docker_buildx(docker,socket,isolated_config,env)
             network='default' if record['run_network'] else 'none'
-            summary={**record,'context_sha256':fingerprint,'file_count':count,'staged_context':str(stage),'tag':tag,'run_network_mode':network,'socket':str(socket)}
+            summary={**record,'context_sha256':fingerprint,'file_count':count,'staged_context':str(stage),'tag':tag,'run_network_mode':network,'socket':str(socket),'buildx_version':buildx_version}
             if not approve(summary):
                 record.update(status='cancelled',finished_at=time.time())
                 write_build_record(folder,record)
@@ -995,7 +1017,6 @@ def execute_local_docker_build(request_id,approve):
             record.update(status='running',started_at=time.time(),context_sha256=fingerprint,file_count=count,tag=tag)
             write_build_record(folder,record)
             cmd=[docker,'--host','unix://'+str(socket),'--config',str(isolated_config),'build','--network',network,'--pull=false','--file',str(local_file),'--tag',tag,str(stage)]
-            env={'PATH':'/usr/local/bin:/usr/bin:/bin','HOME':temporary,'LANG':'C.UTF-8','DOCKER_BUILDKIT':'1'}
             proc=None
             try:
                 with (folder/'output.log').open('wb') as log:
