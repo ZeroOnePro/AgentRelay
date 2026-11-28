@@ -36,3 +36,9 @@ Run `bash deploy.sh` from a trusted updated source checkout. It verifies the loc
 ## v0.4.0 upgrade and local Git
 
 Run `bash prepare-java-auto.sh BudgeBook` from the repository to locate a preinstalled JDK and the cached Gradle matching the wrapper version. It does not download anything or run a project build. If either runtime is absent, provision it locally first. Then run `bash deploy.sh` once no other sessions are using the server; local configuration is preserved. Refresh ChatGPT's tools. Local Git branch creation uses `git_commit_branch` and leaves the current checkout/index unchanged. Review with `git show harness/NAME`; to push the exact reviewed commit, run `bash publish-branch.sh PROJECT harness/NAME EXPECTED_COMMIT` locally and approve the displayed destination. No force push.
+
+### Readiness gate and Windows login
+
+The tunnel unit must wait for a successful MCP protocol probe, not just systemd `After=` ordering. Without this gate tunnel-client 0.0.21 can start before port 8769 opens, fail its startup catalog, and disable control-plane polling while the process remains active. The generated unit uses `ExecStartPre`, `PartOf=wsl-dev-harness.service`, and automatic restart. Verify both units are active, the tunnel's `/readyz` responds successfully, and an actual remote tool call succeeds. Do not treat process status alone as readiness.
+
+On WSL with systemd enabled, run `sudo loginctl enable-linger "$(id -un)"` locally. Windows Task Scheduler can launch `wsl.exe -d DISTRO -u USER --exec /bin/sleep infinity` at Windows user logon, keeping a WSL session alive without an open terminal. Configure the task under the actual Windows account, with no execution time limit, IgnoreNew for multiple instances, and restart on failure. This is a login-triggered configuration, not a pre-login boot service; verify on the target PC after reboot. See https://learn.microsoft.com/en-us/windows/wsl/systemd/.

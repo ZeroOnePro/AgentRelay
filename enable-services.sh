@@ -32,7 +32,7 @@ Description=WSL Development MCP server
 [Service]
 Type=simple
 ExecStart=/usr/bin/env -i HOME=%h PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 %h/.local/share/wsl-dev-harness/.venv/bin/python %h/.local/share/wsl-dev-harness/server.py
-Restart=on-failure
+Restart=always
 RestartSec=3
 UMask=0077
 [Install]
@@ -43,11 +43,14 @@ cat > "$HOME/.config/systemd/user/wsl-dev-harness-tunnel.service" <<'UNIT'
 Description=OpenAI Secure MCP Tunnel
 After=wsl-dev-harness.service
 Requires=wsl-dev-harness.service
+PartOf=wsl-dev-harness.service
 [Service]
 Type=simple
+ExecStartPre=/bin/bash -c 'for i in {1..30}; do %h/.local/share/wsl-dev-harness/.venv/bin/python %h/.local/share/wsl-dev-harness/probe.py && exit 0; sleep 1; done; exit 1'
+TimeoutStartSec=210
 EnvironmentFile=%h/.config/wsl-dev-harness/tunnel.env
 ExecStart=%h/.local/bin/tunnel-client run --mcp-server-url http://127.0.0.1:8769/mcp --health.listen-addr 127.0.0.1:0 --health.url-file %h/.local/share/openai-tunnel/health.url
-Restart=on-failure
+Restart=always
 RestartSec=5
 UMask=0077
 [Install]
@@ -56,4 +59,14 @@ UNIT
 systemctl --user daemon-reload
 systemctl --user enable --now wsl-dev-harness.service wsl-dev-harness-tunnel.service
 systemctl --user is-active wsl-dev-harness.service wsl-dev-harness-tunnel.service
-echo 'Enabled for WSL user sessions. Verify MCP probe and tunnel readiness; Windows boot alone is not guaranteed to start WSL.'
+for i in {1..30}; do
+  URL=$(cat "$HOME/.local/share/openai-tunnel/health.url" 2>/dev/null || true)
+  if [[ "$URL" =~ ^http://127\.0\.0\.1:[0-9]+$ ]] && curl -fsS --max-time 3 "$URL/readyz"; then
+    echo
+    echo 'Tunnel ready. Windows boot alone is not guaranteed to start WSL.'
+    exit 0
+  fi
+  sleep 1
+done
+echo 'Tunnel readiness failed; inspect user service journal.' >&2
+exit 1
