@@ -652,6 +652,15 @@ def register_ios_device(project,udid,process):
     atomic_json(path,{'project':project,'identity':server.dynamic_identity(server.project_root(project)),'udid':udid,'process':process})
     print('Registered exact USB device and process for '+project+'; identifiers are not returned by MCP.')
 
+def register_fifa_diagnostics():
+    import server
+    server.recover_projects()
+    policy=server.ios_policy('fifa16')
+    if policy['process']!='fifa':raise ValueError('Expected locally registered FIFA process')
+    policy['diagnostic_bundle']=server.FIFA_DIAGNOSTIC_BUNDLE
+    atomic_json(server.ios_policy_path('fifa16'),policy)
+    print('Approved read-only access to exactly two FIFA16 diagnostic files.')
+
 def revoke_ios_device(project):
     import server
     server.recover_projects()
@@ -770,11 +779,13 @@ def main():
     g.add_argument('--boot-record',action='store_true')
     g.add_argument('--boot-verify',action='store_true')
     g.add_argument('--register-ios-device',nargs=3,metavar=('PROJECT','UDID','PROCESS'))
+    g.add_argument('--register-fifa-diagnostics',action='store_true')
     g.add_argument('--revoke-ios-device',metavar='PROJECT')
     g.add_argument('--approve-gradle-cache',nargs=2,metavar=('REQUEST_ID','MODULES_2_PATH'))
     a=p.parse_args()
     try:
         if a.register_ios_device:register_ios_device(*a.register_ios_device);return 0
+        if a.register_fifa_diagnostics:register_fifa_diagnostics();return 0
         if a.revoke_ios_device:revoke_ios_device(a.revoke_ios_device);return 0
         if a.approve_gradle_cache:
             print(json.dumps(approve_gradle_cache(*a.approve_gradle_cache),indent=2));return 0
