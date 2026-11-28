@@ -143,7 +143,7 @@ def recover_jobs():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.5.0', 'projects': list(PROJECTS), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in PROJECTS if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True}
+    return {'name': 'wsl-dev-harness', 'version': '0.5.1', 'projects': list(PROJECTS), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in PROJECTS if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only'}
 
 
 def list_projects():
@@ -224,11 +224,25 @@ def git_inspect(project: str, mode: str = 'status'):
     return {'exit_code': r.returncode, 'output': data[:MAX_FILE].decode('utf-8', 'replace'), 'truncated': len(data)>MAX_FILE}
 
 
-def snapshot(src, dst, exclude=(), cancel=None):
+def reviewed_java_path(relative):
+    p=Path(relative)
+    # Local opt-in only for Java source names that trigger the credentials heuristic.
+    # Never permit a denied directory, a key file, or a general secret exception.
+    return (not p.is_absolute() and len(p.parts)>=5
+            and p.parts[:3] in (('src','main','java'),('src','test','java'))
+            and all(allowed(x) and x not in ('.','..') for x in p.parts[:-1])
+            and re.fullmatch(r'[A-Za-z][A-Za-z0-9]*Credentials\.java',p.name) is not None)
+
+
+def snapshot(src, dst, exclude=(), cancel=None, reviewed_sources=None):
     # Explicit relative top-level excludes only; never silently ignore unreadable source files.
     excluded = set(exclude)
     if any(not isinstance(x, str) or Path(x).name != x or x in ('', '.', '..') for x in excluded):
         raise ValueError('snapshot exclusions must be top-level names')
+    reviewed_sources=reviewed_sources or {}
+    if not isinstance(reviewed_sources,dict) or any(not reviewed_java_path(p) or not re.fullmatch(r'[a-f0-9]{64}',h) for p,h in reviewed_sources.items()):
+        raise ValueError('Invalid local reviewed Java source approval')
+    seen_approved=set()
     total = count = 0
     dst.mkdir(mode=0o700)
     for directory, dirs, files in os.walk(src, followlinks=False):
@@ -239,13 +253,28 @@ def snapshot(src, dst, exclude=(), cancel=None):
         target.mkdir(parents=True, exist_ok=True)
         for filename in files:
             p = base / filename
-            if not allowed(filename) or p.is_symlink() or (base == src and filename in excluded): continue
+            relative=p.relative_to(src).as_posix()
+            approved=reviewed_sources.get(relative)
+            if (not allowed(filename) and not approved) or p.is_symlink() or (base == src and filename in excluded): continue
             info = p.stat()
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1: continue
+            if approved:
+                if info.st_size>MAX_FILE: raise ValueError('Reviewed Java source too large: '+relative)
+                with p.open('rb') as stream: data=stream.read(MAX_FILE+1)
+                if len(data)>MAX_FILE or digest(data)!=approved or b'\0' in data:
+                    raise ValueError('Reviewed Java source changed; local review required: '+relative)
+                data.decode('utf-8')
+                seen_approved.add(relative)
             count += 1; total += info.st_size
             if total > MAX_SNAPSHOT or count > MAX_ENTRIES:
                 raise ValueError('Snapshot size/entry limit exceeded')
-            shutil.copy2(p, target / filename)
+            if approved:
+                # Copy the exact reviewed bytes, not a second unverified read.
+                (target/filename).write_bytes(data)
+                os.chmod(target/filename,stat.S_IMODE(info.st_mode)&0o777)
+            else: shutil.copy2(p, target / filename)
+    if set(reviewed_sources)!=seen_approved:
+        raise ValueError('Reviewed Java source unavailable in snapshot; local review required')
 
 
 def java_runtime_args(project):
@@ -382,7 +411,7 @@ def job_worker(job, base, argv, timeout, previous=None, cwd='.', interactive=Fal
             persist_job(job)
         folder.mkdir(mode=0o700, parents=True)
         work = folder / 'work'
-        snapshot(base if previous is None else STATE / 'jobs' / previous / 'work', work, PROJECT_CONFIG.get(job['project'], {}).get('snapshot_exclude', []) if previous is None else [], CANCEL[jid])
+        snapshot(base if previous is None else STATE / 'jobs' / previous / 'work', work, PROJECT_CONFIG.get(job['project'], {}).get('snapshot_exclude', []) if previous is None else [], CANCEL[jid], PROJECT_CONFIG.get(job['project'], {}).get('reviewed_java_sources', {}))
         if CANCEL[jid].is_set(): raise InterruptedError('cancelled')
         sandbox = shutil.which('bwrap')
         if not sandbox: raise RuntimeError('bubblewrap required; no unsafe fallback')
@@ -397,6 +426,11 @@ def job_worker(job, base, argv, timeout, previous=None, cwd='.', interactive=Fal
                 raise ValueError('Invalid configured input file')
             if any(not allowed(part) for part in src.parts[1:]):
                 raise ValueError('Configured input includes restricted path')
+            approved_hash=PROJECT_CONFIG.get(job['project'], {}).get('input_hashes', {}).get(label)
+            if approved_hash is not None:
+                with src.open('rb') as stream: actual_hash=hashlib.file_digest(stream,'sha256').hexdigest()
+                if not re.fullmatch(r'[a-f0-9]{64}',approved_hash) or actual_hash!=approved_hash:
+                    raise ValueError('Approved input hash changed: '+label)
             cmd += ['--ro-bind', str(src.resolve()), '/inputs/' + label]
         runtime_mounts,runtime_env = java_runtime_args(job['project'])
         cmd += runtime_mounts + ['--chdir',relative_job_cwd(work,cwd),'--clearenv','--setenv','PATH','/usr/bin:/bin','--setenv','HOME','/tmp','--setenv','LANG','C.UTF-8'] + runtime_env + ['--',*argv]
