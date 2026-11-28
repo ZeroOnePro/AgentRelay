@@ -776,6 +776,34 @@ def repair_fifa_cider_dependencies(root):
     print('Repaired three unavailable dependency remotes; original commit identities preserved.')
 
 
+
+def fifa_confirmation_matches(value,expected):
+    value=value.strip()
+    # Some terminals include bracketed-paste delimiters in raw input.
+    if value.startswith('\x1b[200~') and value.endswith('\x1b[201~'):
+        value=value[len('\x1b[200~'):-len('\x1b[201~')].strip()
+    return value==expected
+
+def confirm_fifa_local(expected,prompt):
+    # Read the controlling terminal, not piped stdin or xargs input.
+    with open('/dev/tty','r',encoding='utf-8') as reader,open('/dev/tty','w',encoding='utf-8') as writer:
+        for _ in range(3):
+            writer.write(prompt);writer.flush()
+            value=reader.readline()
+            if not value:break
+            if fifa_confirmation_matches(value,expected):return True
+            writer.write('Confirmation did not match. Type exactly '+expected+' (Ctrl-C to cancel).\n');writer.flush()
+    return False
+
+def fifa_provider_target_cache():
+    path=STATE/'ios-provider-build-cache'
+    path.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if any(p.is_symlink() for p in (path,*path.parents)):raise ValueError('Unsafe provider build cache path')
+    st=path.stat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.getuid() or st.st_mode&0o077:raise ValueError('Provider build cache must be private')
+    return path
+
+
 def prepare_fifa_apple_provider():
     import server
     if not sys.stdin.isatty() or not sys.stdout.isatty():raise ValueError('Local interactive terminal required')
@@ -783,10 +811,12 @@ def prepare_fifa_apple_provider():
     if not cargo or not git or not shutil.which('cmake') or not shutil.which('g++'):raise ValueError('Install Rust (rustup), Git, CMake and g++ locally first')
     print('Build pinned Cider source plus exact no-revocation/team/USB-export patches.')
     print('This downloads and compiles third-party Rust dependencies before Apple login; review their trust locally.')
-    if input('Type BUILD to authorize local network build: ').strip()!='BUILD':raise ValueError('Provider build not authorized')
+    if not confirm_fifa_local('BUILD','Type BUILD to authorize local network build: '):raise ValueError('Provider build not authorized')
+    target=fifa_provider_target_cache()
+    print('Cargo build cache retained across retries: '+str(target))
     with tempfile.TemporaryDirectory(prefix='cider-fifa-build-') as tmp:
         root=Path(tmp)/'source';root.mkdir()
-        env={**os.environ,'GIT_TERMINAL_PROMPT':'0','GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':'/dev/null','CARGO_NET_GIT_FETCH_WITH_CLI':'true'}
+        env={**os.environ,'GIT_TERMINAL_PROMPT':'0','GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':'/dev/null','CARGO_NET_GIT_FETCH_WITH_CLI':'true','CARGO_TARGET_DIR':str(target)}
         subprocess.run([git,'init','-q',str(root)],check=True,env=env)
         subprocess.run([git,'-C',str(root),'fetch','--depth','1','https://github.com/Battzz/cider-cli.git',server.FIFA_CIDER_REV],check=True,env=env)
         subprocess.run([git,'-C',str(root),'checkout','--detach','FETCH_HEAD'],check=True,env=env)
@@ -797,10 +827,13 @@ def prepare_fifa_apple_provider():
             subprocess.run([cargo,'generate-lockfile'],cwd=root,env=env,check=True)
         print('Resolved Cargo.lock SHA256: '+sha(root/'Cargo.lock'))
         subprocess.run([cargo,'build','--locked','--release','-p','cider'],cwd=root,env=env,check=True)
-        binary=root/'target'/'release'/'cider'
+        binary=target/'release'/'cider'
         if not binary.is_file():raise ValueError('Provider build output unavailable')
-        print('Built provider SHA256: '+sha(binary))
-        if input('Type INSTALL to approve the exact local provider executable: ').strip()!='INSTALL':raise ValueError('Provider install not authorized')
+        if binary.is_symlink() or not stat.S_ISREG(binary.stat().st_mode):raise ValueError('Unsafe provider executable')
+        built_sha=sha(binary)
+        print('Built provider SHA256: '+built_sha)
+        if not confirm_fifa_local('INSTALL','Type INSTALL to approve the exact local provider executable: '):raise ValueError('Provider install not authorized; build cache preserved')
+        if sha(binary)!=built_sha:raise ValueError('Provider executable changed after approval')
         subprocess.run(['sudo','install','-o','root','-g','root','-m','0755',str(binary),str(server.FIFA_APPLE_PROVIDER)],check=True)
     print('Provider installed; use --enable-fifa-apple-install for local Apple login.')
 
@@ -817,7 +850,7 @@ def enable_fifa_apple_install():
     if appid and appid!=server.FIFA_APPLE_TEAM+'.'+server.FIFA_DIAGNOSTIC_BUNDLE:raise ValueError('Existing signing team differs')
     print('Use the SAME Apple account as Sideloadly. Cider uses Apple developer services and an Anisette provider.')
     print('The existing certificates will not be revoked by the patched provider. Login/2FA stay in this terminal.')
-    if input('Type ENABLE to authorize Apple session provisioning and FIFA updates: ').strip()!='ENABLE':raise ValueError('Apple session not authorized')
+    if not confirm_fifa_local('ENABLE','Type ENABLE to authorize Apple session provisioning and FIFA updates: '):raise ValueError('Apple session not authorized')
     server.ios_apple_home(create=True)
     env=server.ios_apple_env()
     if 'TERM' in os.environ:env['TERM']=os.environ['TERM']
