@@ -56,3 +56,5 @@ The readiness probe reports only a concise message for transient connection fail
 ### Docker Buildx prerequisite
 
 The local build helper requires a system-wide Buildx CLI plugin; its intentionally empty Docker client configuration does not inherit user Docker plugins or credentials. On Ubuntu 24.04 with Ubuntu's `docker.io`, install `docker-buildx` using APT. For Docker CE use its matching `docker-buildx-plugin` package. The helper checks `docker buildx version` with the same isolated HOME/config as the build, before asking for approval. It does not downgrade to the legacy builder or install packages automatically. Expected preflight failures and failed image builds are reported without nested MCP tracebacks.
+
+The Docker preflight also checks the selected local daemon's server version before requesting approval. To read a previous build without rerunning it, use `python3 verify-local-ops.py --docker-status REQUEST_ID` from the trusted local checkout. This reads only the specified request record and its bounded log. If the original log is empty, the recorded exit code is still useful. No daemon socket is exposed to MCP sandbox commands.

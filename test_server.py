@@ -336,14 +336,14 @@ class HarnessTest(unittest.TestCase):
                 if args==('/var/run/docker.sock',):return socket_path
                 return original(*args)
             req=s.request_docker_build('demo','Dockerfile',h)
-            with patch.object(s,'Path',side_effect=path_factory),patch.object(s.shutil,'which',return_value='/usr/bin/docker'),patch.object(s,'check_docker_buildx',return_value='buildx test'),patch.object(s.subprocess,'Popen') as popen:
+            with patch.object(s,'Path',side_effect=path_factory),patch.object(s.shutil,'which',return_value='/usr/bin/docker'),patch.object(s,'check_docker_buildx',return_value='buildx test'),patch.object(s,'check_docker_daemon',return_value='29.1.3'),patch.object(s.subprocess,'Popen') as popen:
                 def deny(summary):
                     self.assertFalse((original(summary['staged_context'])/'.env').exists())
                     return False
                 self.assertEqual(s.execute_local_docker_build(req['id'],deny)['status'],'cancelled')
                 popen.assert_not_called()
             req=s.request_docker_build('demo','Dockerfile',h)
-            with patch.object(s,'Path',side_effect=path_factory),patch.object(s.shutil,'which',return_value='/usr/bin/docker'),patch.object(s,'check_docker_buildx',return_value='buildx test'),patch.object(s.subprocess,'Popen') as popen:
+            with patch.object(s,'Path',side_effect=path_factory),patch.object(s.shutil,'which',return_value='/usr/bin/docker'),patch.object(s,'check_docker_buildx',return_value='buildx test'),patch.object(s,'check_docker_daemon',return_value='29.1.3'),patch.object(s.subprocess,'Popen') as popen:
                 popen.return_value.poll.return_value=0
                 popen.return_value.wait.return_value=0
                 result=s.execute_local_docker_build(req['id'],lambda summary:True)
@@ -365,5 +365,39 @@ class HarnessTest(unittest.TestCase):
         with patch.object(s.subprocess,'run',return_value=CompletedProcess([],1,b'unknown command')):
             with self.assertRaisesRegex(s.DockerPreflightError,'docker-buildx'):
                 s.check_docker_buildx('/usr/bin/docker','/var/run/docker.sock','/tmp/isolated',env)
+
+
+    def test_daemon_preflight_rejects_unreachable_socket(self):
+        from subprocess import CompletedProcess
+        env={'HOME':'/tmp/test','DOCKER_BUILDKIT':'1'}
+        with patch.object(s.subprocess,'run',return_value=CompletedProcess([],0,b'29.1.3\n')) as run:
+            self.assertEqual(s.check_docker_daemon('/usr/bin/docker','/var/run/docker.sock','/tmp/isolated',env),'29.1.3')
+            self.assertEqual(run.call_args.args[0],['/usr/bin/docker','--host','unix:///var/run/docker.sock','--config','/tmp/isolated','version','--format','{{.Server.Version}}'])
+            self.assertEqual(run.call_args.kwargs['env'],env)
+        for rc,output in [(1,b'permission denied'),(0,b'')]:
+            with self.subTest(rc=rc,output=output),patch.object(s.subprocess,'run',return_value=CompletedProcess([],rc,output)):
+                with self.assertRaises(s.DockerPreflightError):
+                    s.check_docker_daemon('/usr/bin/docker','/var/run/docker.sock','/tmp/isolated',env)
+
+    def test_failed_docker_process_with_no_output_is_recorded(self):
+        import socket as sock
+        (self.p/'Dockerfile').write_text('FROM scratch\n')
+        h=s.digest(b'FROM scratch\n')
+        with sock.socket(sock.AF_UNIX) as listener:
+            socket_path=Path(self.tmp.name)/'docker.sock'
+            listener.bind(str(socket_path))
+            original=s.Path
+            def path_factory(*args):
+                if args==('/var/run/docker.sock',):return socket_path
+                return original(*args)
+            req=s.request_docker_build('demo','Dockerfile',h)
+            with patch.object(s,'Path',side_effect=path_factory),patch.object(s.shutil,'which',return_value='/usr/bin/docker'),patch.object(s,'check_docker_buildx',return_value='buildx test'),patch.object(s,'check_docker_daemon',return_value='29.1.3'),patch.object(s.subprocess,'Popen') as popen:
+                popen.return_value.poll.return_value=1
+                popen.return_value.wait.return_value=1
+                result=s.execute_local_docker_build(req['id'],lambda summary:True)
+            self.assertEqual(result['status'],'failed')
+            self.assertEqual(result['exit_code'],1)
+            self.assertEqual(result['log_bytes'],0)
+            self.assertIn('Docker exited without emitting output; exit_code=1',s.get_docker_build_status(req['id'])['output'])
 
 if __name__=='__main__':unittest.main()

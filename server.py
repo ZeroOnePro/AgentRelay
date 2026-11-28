@@ -980,6 +980,22 @@ def check_docker_buildx(docker,socket,isolated_config,env):
     return result.stdout.decode('utf-8','replace').strip()[:500]
 
 
+def check_docker_daemon(docker,socket,isolated_config,env):
+    """Check actual daemon reachability before requesting build approval."""
+    cmd=[docker,'--host','unix://'+str(socket),'--config',str(isolated_config),
+         'version','--format','{{.Server.Version}}']
+    try:
+        result=subprocess.run(cmd,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT,timeout=15)
+    except (OSError,subprocess.TimeoutExpired) as exc:
+        raise DockerPreflightError('Docker daemon preflight failed: '+str(exc)) from exc
+    detail=result.stdout.decode('utf-8','replace').strip()[:2000]
+    if result.returncode or not detail:
+        raise DockerPreflightError('Docker daemon is not usable with the selected local socket: '
+                                  +str(socket)+'; exit='+str(result.returncode)+'\n'+detail)
+    return detail
+
+
 def execute_local_docker_build(request_id,approve):
     """LOCAL OPERATOR ONLY. Not registered as an MCP tool. One approval of one staged context."""
     folder,record=read_build_record(request_id)
@@ -1006,8 +1022,9 @@ def execute_local_docker_build(request_id,approve):
             isolated_config=Path(temporary)/'docker-config';isolated_config.mkdir(mode=0o700)
             env={'PATH':'/usr/local/bin:/usr/bin:/bin','HOME':temporary,'LANG':'C.UTF-8','DOCKER_BUILDKIT':'1'}
             buildx_version=check_docker_buildx(docker,socket,isolated_config,env)
+            daemon_version=check_docker_daemon(docker,socket,isolated_config,env)
             network='default' if record['run_network'] else 'none'
-            summary={**record,'context_sha256':fingerprint,'file_count':count,'staged_context':str(stage),'tag':tag,'run_network_mode':network,'socket':str(socket),'buildx_version':buildx_version}
+            summary={**record,'context_sha256':fingerprint,'file_count':count,'staged_context':str(stage),'tag':tag,'run_network_mode':network,'socket':str(socket),'buildx_version':buildx_version,'daemon_version':daemon_version}
             if not approve(summary):
                 record.update(status='cancelled',finished_at=time.time())
                 write_build_record(folder,record)
