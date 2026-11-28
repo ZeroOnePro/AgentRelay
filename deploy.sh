@@ -10,6 +10,9 @@ if [[ $# -gt 0 ]]; then
   LEGACY=1
 fi
 [[ -x "$DEST/.venv/bin/python" ]]
+mkdir -p "$STATE"
+exec 9>"$STATE/deploy.lock"
+flock -n 9 || { echo 'Another deployment is in progress.' >&2; exit 1; }
 "$DEST/.venv/bin/python" - "$LEGACY" <<'PY'
 import asyncio,json,sys
 from mcp import ClientSession
@@ -33,42 +36,90 @@ async def check():
 asyncio.run(check())
 PY
 (cd "$SRC" && "$DEST/.venv/bin/python" -m unittest -v)
+# Preserve the exact installed release independently of upgrade.sh's backup.
+FILES=(server.py probe.py test_server.py configure.py requirements.txt start-server.sh start-tunnel.sh)
+BACKUP=$(mktemp -d "$DEST.rollback.XXXXXXXX")
+for f in "${FILES[@]}"; do
+  [[ -f "$DEST/$f" && ! -L "$DEST/$f" ]] || { echo "Missing installed file: $f"; exit 1; }
+  cp -p -- "$DEST/$f" "$BACKUP/$f"
+done
 SERVICE=0
 TUNNEL=0
 if systemctl --user is-active --quiet wsl-dev-harness.service 2>/dev/null; then
   SERVICE=1
-  if systemctl --user is-active --quiet wsl-dev-harness-tunnel.service; then
-    TUNNEL=1; systemctl --user stop wsl-dev-harness-tunnel.service
-  fi
-  systemctl --user stop wsl-dev-harness.service
-else
-  [[ -f "$STATE/server.pid" ]] || { echo 'Missing PID file; refusing to stop unknown process'; exit 1; }
-  PID=$(cat "$STATE/server.pid")
-  [[ "$PID" =~ ^[0-9]+$ && "$PID" -gt 1 ]]
-  if kill -0 "$PID" 2>/dev/null; then
-    grep -aqF "$DEST/server.py" "/proc/$PID/cmdline" || { echo 'PID does not match harness'; exit 1; }
-    kill -TERM "$PID"
-    for _ in {1..40}; do kill -0 "$PID" 2>/dev/null || break; sleep .25; done
-    if kill -0 "$PID" 2>/dev/null; then echo 'Server did not stop; abort'; exit 1; fi
-  fi
+  if systemctl --user is-active --quiet wsl-dev-harness-tunnel.service; then TUNNEL=1; fi
 fi
-restart() {
+stop_server() {
   if [[ "$SERVICE" == 1 ]]; then
-    systemctl --user start wsl-dev-harness.service
-    if [[ "$TUNNEL" == 1 ]]; then systemctl --user start wsl-dev-harness-tunnel.service; fi
-    for _ in {1..15}; do "$DEST/.venv/bin/python" "$DEST/probe.py" && return 0; sleep 1; done
-    return 1
+    if [[ "$TUNNEL" == 1 ]]; then systemctl --user stop wsl-dev-harness-tunnel.service || return 1; fi
+    systemctl --user stop wsl-dev-harness.service || return 1
   else
-    bash "$DEST/start-server.sh"
+    [[ -f "$STATE/server.pid" ]] || { echo 'Missing PID file; refusing to stop unknown process' >&2; return 1; }
+    local pid
+    pid=$(cat "$STATE/server.pid") || return 1
+    [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 ]] || return 1
+    if kill -0 "$pid" 2>/dev/null; then
+      grep -aqF "$DEST/server.py" "/proc/$pid/cmdline" || { echo 'PID does not match harness' >&2; return 1; }
+      kill -TERM "$pid" || return 1
+      for _ in {1..40}; do kill -0 "$pid" 2>/dev/null || break; sleep .25; done
+      if kill -0 "$pid" 2>/dev/null; then echo 'Server did not stop; abort' >&2; return 1; fi
+    fi
   fi
 }
-if ! bash "$SRC/upgrade.sh"; then
-  echo 'Upgrade failed; attempting to restart installed version. Review backup if needed.' >&2
-  restart || true
+probe_server() {
+  for _ in {1..15}; do
+    "$DEST/.venv/bin/python" "$DEST/probe.py" && return 0
+    sleep 1
+  done
+  return 1
+}
+probe_tunnel() {
+  local url
+  for _ in {1..30}; do
+    url=$(cat "$HOME/.local/share/openai-tunnel/health.url" 2>/dev/null || true)
+    if [[ "$url" =~ ^http://127\.0\.0\.1:[0-9]+$ ]] && curl -fsS --max-time 3 "$url/readyz"; then echo; return 0; fi
+    sleep 1
+  done
+  return 1
+}
+restart() {
+  if [[ "$SERVICE" == 1 ]]; then
+    systemctl --user start wsl-dev-harness.service || return 1
+    probe_server || return 1
+    if [[ "$TUNNEL" == 1 ]]; then
+      systemctl --user start wsl-dev-harness-tunnel.service || return 1
+      probe_tunnel || return 1
+    fi
+  else
+    bash "$DEST/start-server.sh" || return 1
+    if [[ -f "$HOME/.local/share/openai-tunnel/health.url" ]]; then
+      echo 'Manual tunnel mode: check readiness; a local tunnel restart may be needed.'
+    fi
+  fi
+}
+restore_release() {
+  local f temp
+  stop_server || return 1
+  for f in "${FILES[@]}"; do
+    temp=$(mktemp "$DEST/.rollback.XXXXXXXX") || return 1
+    cp -p -- "$BACKUP/$f" "$temp" || return 1
+    mv -T -- "$temp" "$DEST/$f" || return 1
+  done
+  restart || return 1
+}
+if ! stop_server; then
+  echo "STOP: service could not be safely stopped. Backup: $BACKUP" >&2
   exit 1
 fi
-if ! restart; then
-  echo 'New server failed probe. Installation backup is retained; inspect server log before manual rollback.' >&2
-  exit 1
+if bash "$SRC/upgrade.sh" && restart; then
+  echo "Deployment complete. Previous release: $BACKUP"
+  echo 'Refresh ChatGPT MCP tools. Existing config and credentials preserved.'
+  exit 0
 fi
-echo 'Deployment complete. Refresh ChatGPT MCP tools. Existing config preserved.'
+echo "New release failed; restoring previous installed files from $BACKUP" >&2
+if restore_release; then
+  echo 'ROLLBACK_OK: previous release restored and probed; deployment did not succeed.' >&2
+else
+  echo "ROLLBACK_FAILED: inspect service journal and backup $BACKUP locally." >&2
+fi
+exit 1

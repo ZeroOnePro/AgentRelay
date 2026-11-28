@@ -231,4 +231,127 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(git('rev-parse','harness/test'),result['commit'])
         with self.assertRaises(ValueError):s.git_commit_branch('demo','main',head,'unsafe',files)
 
+
+    def test_live_admission_capacity(self):
+        with patch.object(s,'WORKERS',7),patch.object(s,'ACTIVE_WEIGHT',2),patch.object(s,'additional_resource_slots',return_value=3):
+            self.assertEqual(s.admission_capacity(),5)
+        with patch.object(s,'WORKERS',7),patch.object(s,'ACTIVE_WEIGHT',2),patch.object(s,'additional_resource_slots',return_value=0):
+            self.assertEqual(s.admission_capacity(),2)
+    def test_relative_job_cwd(self):
+        (self.p/'src').mkdir()
+        self.assertEqual(s.relative_job_cwd(self.p,'.'),'/work')
+        self.assertEqual(s.relative_job_cwd(self.p,'src'),'/work/src')
+        (self.p/'link').symlink_to(self.p/'src')
+        for invalid in ('../state','/etc','link','missing','.git'):
+            with self.subTest(invalid=invalid),self.assertRaises(ValueError):s.relative_job_cwd(self.p,invalid)
+    def test_terminal_pty_interaction(self):
+        import sys,threading,time,concurrent.futures
+        jid='pty-test';log=Path(self.tmp.name)/'pty.log'
+        with patch.object(s,'CANCEL',{jid:threading.Event()}),patch.object(s,'TERMINALS',{}):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                job=pool.submit(s.run_pty,jid,[sys.executable,'-u','-c','import os; print("READY",flush=True); value=input(); print("GOT:"+value,os.get_terminal_size(),flush=True)'],6,log,24,100)
+                deadline=time.monotonic()+3
+                while jid not in s.TERMINALS and time.monotonic()<deadline:time.sleep(.02)
+                self.assertIn(jid,s.TERMINALS)
+                s.terminal_resize(jid,30,90)
+                self.assertEqual(s.terminal_write(jid,'hello\n')['remaining'],0)
+                self.assertEqual(job.result(timeout=8),(0,None))
+            output=log.read_text()
+            self.assertIn('GOT:hello',output)
+            self.assertIn('columns=90, lines=30',output)
+            self.assertNotIn(jid,s.TERMINALS)
+            with self.assertRaises(ValueError):s.terminal_write(jid,'again')
+    def test_terminal_validation(self):
+        with self.assertRaises(ValueError):s.run_terminal('demo',['echo'],rows=1)
+        with self.assertRaises(ValueError):s.terminal_write('missing','x'*4097)
+        with self.assertRaises(ValueError):s.terminal_resize('missing',24,100)
+    def test_terminal_cancel(self):
+        import sys,threading,time,concurrent.futures
+        jid='cancel-pty';log=Path(self.tmp.name)/'cancel.log'
+        flag=threading.Event()
+        with patch.object(s,'CANCEL',{jid:flag}),patch.object(s,'TERMINALS',{}):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                future=pool.submit(s.run_pty,jid,[sys.executable,'-u','-c','import time; print("READY",flush=True); time.sleep(30)'],10,log,24,100)
+                deadline=time.monotonic()+3
+                while jid not in s.TERMINALS and time.monotonic()<deadline:time.sleep(.02)
+                self.assertIn(jid,s.TERMINALS)
+                flag.set()
+                rc,reason=future.result(timeout=5)
+                self.assertEqual(reason,'cancelled')
+                self.assertNotEqual(rc,0)
+
+
+    def test_batch_preflight_and_capacity(self):
+        valid={'project':'demo','argv':['echo','one']}
+        invalid={'project':'demo','argv':[]}
+        with patch.object(s,'JOBS',{}),patch.object(s.shutil,'which',return_value='/usr/bin/bwrap'),patch.object(s,'_enqueue',return_value={'id':'one'}) as enqueue:
+            with self.assertRaises(ValueError): s.run_batch([valid,invalid])
+            enqueue.assert_not_called()
+            with patch.object(s,'WORKERS',1):
+                with self.assertRaises(ValueError):s.run_batch([valid]*5)
+            enqueue.assert_not_called()
+            result=s.run_batch([valid,{'project':'demo','argv':['echo','two'],'cwd':'src'}])
+            self.assertEqual(result['submitted'],2)
+            self.assertEqual(enqueue.call_args.kwargs['cwd'],'src')
+    def test_wait_jobs_terminal_and_pending(self):
+        with patch.object(s,'JOBS',{'a':{'id':'a','status':'succeeded'},'b':{'id':'b','status':'running'}}):
+            result=s.wait_jobs(['a','b'],0)
+            self.assertFalse(result['all_terminal'])
+            self.assertEqual(result['pending'],['b'])
+            self.assertTrue(s.wait_jobs(['a'],0)['all_terminal'])
+            with self.assertRaises(ValueError):s.wait_jobs(['a','a'],0)
+
+
+    def test_docker_request_and_status(self):
+        (self.p/'Dockerfile').write_text('FROM scratch\n')
+        h=s.digest(b'FROM scratch\n')
+        with self.assertRaises(ValueError):s.request_docker_build('demo','Dockerfile','0'*64)
+        req=s.request_docker_build('demo','Dockerfile',h)
+        self.assertEqual(req['status'],'awaiting_approval')
+        self.assertEqual(s.get_docker_build_status(req['id'])['request']['dockerfile_sha256'],h)
+        self.assertEqual(s.get_docker_build_status(req['id'])['output'],'')
+        with self.assertRaises(ValueError):s.get_docker_build_status('../escape')
+        (self.p/'src').mkdir()
+        with self.assertRaises(ValueError):s.request_docker_build('demo','Dockerfile',h,'src')
+    def test_docker_context_fingerprint(self):
+        (self.p/'a').write_text('one')
+        first,count=s.fingerprint_context(self.p)
+        self.assertEqual(count,1)
+        (self.p/'a').write_text('two')
+        self.assertNotEqual(s.fingerprint_context(self.p)[0],first)
+        (self.p/'link').symlink_to(self.p/'a')
+        with self.assertRaises(ValueError):s.fingerprint_context(self.p)
+    def test_docker_local_approval_and_execution(self):
+        import socket as sock
+        import subprocess
+        (self.p/'Dockerfile').write_text('FROM scratch\n')
+        (self.p/'.env').write_text('not copied')
+        h=s.digest(b'FROM scratch\n')
+        # A fake local socket and Docker process: no real daemon interaction in the test.
+        with sock.socket(sock.AF_UNIX) as listener:
+            socket_path=Path(self.tmp.name)/'docker.sock'
+            listener.bind(str(socket_path))
+            original=s.Path
+            def path_factory(*args):
+                if args==('/var/run/docker.sock',):return socket_path
+                return original(*args)
+            req=s.request_docker_build('demo','Dockerfile',h)
+            with patch.object(s,'Path',side_effect=path_factory),patch.object(s.shutil,'which',return_value='/usr/bin/docker'),patch.object(s.subprocess,'Popen') as popen:
+                def deny(summary):
+                    self.assertFalse((original(summary['staged_context'])/'.env').exists())
+                    return False
+                self.assertEqual(s.execute_local_docker_build(req['id'],deny)['status'],'cancelled')
+                popen.assert_not_called()
+            req=s.request_docker_build('demo','Dockerfile',h)
+            with patch.object(s,'Path',side_effect=path_factory),patch.object(s.shutil,'which',return_value='/usr/bin/docker'),patch.object(s.subprocess,'Popen') as popen:
+                popen.return_value.poll.return_value=0
+                popen.return_value.wait.return_value=0
+                result=s.execute_local_docker_build(req['id'],lambda summary:True)
+                self.assertEqual(result['status'],'succeeded')
+                argv=popen.call_args.args[0]
+                self.assertEqual(argv[argv.index('--network')+1],'none')
+                self.assertIn('--pull=false',argv)
+                self.assertNotIn('--privileged',argv)
+                self.assertNotIn('DOCKER_HOST',popen.call_args.kwargs['env'])
+
 if __name__=='__main__':unittest.main()

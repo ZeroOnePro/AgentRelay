@@ -1,6 +1,12 @@
 """Local MCP development harness; no tunnel credentials are required by this process."""
 import concurrent.futures
 import hashlib
+import errno
+import fcntl
+import pty
+import select
+import struct
+import termios
 import json
 import os
 import re
@@ -33,6 +39,7 @@ JOBS = {}
 LOCK = threading.RLock()
 CANCEL = {}
 ACTIVE_WEIGHT = 0
+TERMINALS = {}
 SCHEDULE = threading.Condition(LOCK)
 TERMINAL = {'succeeded', 'failed', 'cancelled', 'timeout', 'log_limit', 'interrupted'}
 
@@ -104,7 +111,7 @@ def persist_job(job):
     if not valid_job_id(job['id']): raise ValueError('Invalid job ID')
     directory=STATE/'job-index'
     directory.mkdir(mode=0o700,parents=True,exist_ok=True)
-    data={k:job[k] for k in ('id','project','status','created_at','started_at','finished_at','exit_code','weight','parent_job') if k in job}
+    data={k:job[k] for k in ('id','project','status','created_at','started_at','finished_at','exit_code','weight','parent_job','cwd','interactive') if k in job}
     if 'error' in job: data['error']=str(job['error'])[:1000]
     fd,tmp=tempfile.mkstemp(dir=directory,prefix='.job-')
     try:
@@ -136,7 +143,7 @@ def recover_jobs():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.4.0', 'projects': list(PROJECTS), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in PROJECTS if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True}
+    return {'name': 'wsl-dev-harness', 'version': '0.5.0', 'projects': list(PROJECTS), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in PROJECTS if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True}
 
 
 def list_projects():
@@ -263,7 +270,95 @@ def java_runtime_args(project):
     return mounts,env
 
 
-def job_worker(job, base, argv, timeout, previous=None):
+def additional_resource_slots():
+    """Estimate spare worker slots from live memory and disk within the startup ceiling."""
+    try:
+        mem=int(next(line.split()[1] for line in Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:'))) // 1024
+        memory=max(0,(mem-max(1024,int(CONFIG.get('reserve_memory_mib',2048)))) // max(512,int(CONFIG.get('memory_per_worker_mib',1536))))
+        disk=max(0,(shutil.disk_usage(ROOT if ROOT.exists() else Path.home()).free-10*1024**3)//MAX_SNAPSHOT)
+        return min(memory,disk,WORKERS)
+    except (OSError,StopIteration,ValueError):
+        return 0
+
+
+def admission_capacity():
+    return min(WORKERS,ACTIVE_WEIGHT+additional_resource_slots())
+
+
+def relative_job_cwd(work,cwd):
+    rel=Path(cwd)
+    if rel.is_absolute() or '..' in rel.parts or any(not allowed(x) for x in rel.parts):
+        raise ValueError('Invalid working directory')
+    p=work
+    for part in rel.parts:
+        p=p/part
+        if p.is_symlink(): raise ValueError('Symlinked working directory')
+    if not p.is_dir() or not p.resolve().is_relative_to(work.resolve()):
+        raise ValueError('Working directory missing or outside snapshot')
+    return '/work' if not rel.parts else '/work/'+rel.as_posix()
+
+
+def validate_terminal_size(rows,columns):
+    if type(rows) is not int or type(columns) is not int or not 5<=rows<=200 or not 20<=columns<=500:
+        raise ValueError('Terminal size out of range')
+
+
+def terminal_size(fd,rows,columns):
+    validate_terminal_size(rows,columns)
+    fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',rows,columns,0,0))
+
+
+def stop_process(proc):
+    if proc.poll() is None:
+        try: os.killpg(proc.pid,signal.SIGKILL)
+        except ProcessLookupError: pass
+    return proc.wait()
+
+
+def run_pty(job_id,cmd,timeout,log,rows,columns):
+    """PTY-backed stdio for an isolated process, without granting a host terminal."""
+    master,slave=pty.openpty()
+    proc=None
+    reason=None
+    try:
+        terminal_size(slave,rows,columns)
+        os.set_blocking(master,False)
+        proc=subprocess.Popen(cmd,env=ENV,stdin=slave,stdout=slave,stderr=slave,start_new_session=True)
+        os.close(slave);slave=None
+        with LOCK: TERMINALS[job_id]=master
+        deadline=time.monotonic()+timeout
+        with log.open('wb') as out:
+            while True:
+                if CANCEL[job_id].is_set(): reason='cancelled'
+                elif time.monotonic()>=deadline: reason='timeout'
+                elif out.tell()>=MAX_LOG: reason='log_limit'
+                if reason:
+                    stop_process(proc);break
+                ready,_,_=select.select([master],[],[],0.2)
+                if ready:
+                    try: data=os.read(master,min(65536,MAX_LOG-out.tell()))
+                    except OSError as exc:
+                        if exc.errno==errno.EIO: break
+                        if exc.errno==errno.EAGAIN: continue
+                        raise
+                    if not data: break
+                    out.write(data);out.flush()
+                elif proc.poll() is not None: break
+            if out.tell()>=MAX_LOG and reason is None: reason='log_limit'
+        try: rc=proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            rc=stop_process(proc)
+            if reason is None: reason='failed'
+        return rc,reason
+    finally:
+        with LOCK:
+            TERMINALS.pop(job_id,None)
+            os.close(master)
+        if slave is not None: os.close(slave)
+        if proc is not None and proc.poll() is None: stop_process(proc)
+
+
+def job_worker(job, base, argv, timeout, previous=None, cwd='.', interactive=False, rows=24, columns=100):
     global ACTIVE_WEIGHT
     acquired = False
     weight = job.get('weight', 1)
@@ -272,7 +367,11 @@ def job_worker(job, base, argv, timeout, previous=None):
     log = folder / 'output.log'
     try:
         with SCHEDULE:
-            while not CANCEL[jid].is_set() and ACTIVE_WEIGHT + weight > WORKERS:
+            queue_deadline=time.monotonic()+max(30,min(3600,int(CONFIG.get('queue_timeout_seconds',900))))
+            while not CANCEL[jid].is_set() and ACTIVE_WEIGHT + weight > admission_capacity():
+                if time.monotonic()>=queue_deadline:
+                    job.update(status='failed',error='Resource admission timeout; reduce weight or free resources')
+                    return
                 SCHEDULE.wait(timeout=0.5)
             if CANCEL[jid].is_set():
                 job['status'] = 'cancelled'
@@ -300,20 +399,24 @@ def job_worker(job, base, argv, timeout, previous=None):
                 raise ValueError('Configured input includes restricted path')
             cmd += ['--ro-bind', str(src.resolve()), '/inputs/' + label]
         runtime_mounts,runtime_env = java_runtime_args(job['project'])
-        cmd += runtime_mounts + ['--chdir','/work','--clearenv','--setenv','PATH','/usr/bin:/bin','--setenv','HOME','/tmp','--setenv','LANG','C.UTF-8'] + runtime_env + ['--',*argv]
-        with log.open('wb') as out:
-            proc = subprocess.Popen(cmd, env=ENV, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
-            deadline = time.monotonic() + timeout
-            reason = None
-            while proc.poll() is None:
-                if CANCEL[jid].is_set(): reason='cancelled'
-                elif time.monotonic() >= deadline: reason='timeout'
-                elif log.stat().st_size > MAX_LOG: reason='log_limit'
-                if reason:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    break
-                time.sleep(0.2)
-            rc = proc.wait()
+        cmd += runtime_mounts + ['--chdir',relative_job_cwd(work,cwd),'--clearenv','--setenv','PATH','/usr/bin:/bin','--setenv','HOME','/tmp','--setenv','LANG','C.UTF-8'] + runtime_env + ['--',*argv]
+        if interactive:
+            cmd[-len(argv)-1:-len(argv)-1] = ['--setenv','TERM','xterm']
+            rc,reason=run_pty(jid,cmd,timeout,log,rows,columns)
+        else:
+            with log.open('wb') as out:
+                proc = subprocess.Popen(cmd, env=ENV, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+                deadline = time.monotonic() + timeout
+                reason = None
+                while proc.poll() is None:
+                    if CANCEL[jid].is_set(): reason='cancelled'
+                    elif time.monotonic() >= deadline: reason='timeout'
+                    elif log.stat().st_size > MAX_LOG: reason='log_limit'
+                    if reason:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        break
+                    time.sleep(0.2)
+                rc = proc.wait()
         with LOCK: job.update(status=reason or ('succeeded' if rc == 0 else 'failed'), exit_code=rc)
     except Exception as exc:
         with LOCK: job.update(status='cancelled' if CANCEL[jid].is_set() else 'failed', error=str(exc))
@@ -326,26 +429,33 @@ def job_worker(job, base, argv, timeout, previous=None):
         audit('job_finished', id=jid, status=job['status'])
 
 
-def run_command(project: str, argv: list[str], timeout_seconds: int = 120, weight: int = 1):
+def run_command(project: str, argv: list[str], timeout_seconds: int = 120, weight: int = 1, cwd: str = '.'):
     """Queue a sandbox command; weight reserves worker slots for resource-heavy builds."""
-    return _enqueue(project, argv, timeout_seconds, weight)
+    return _enqueue(project, argv, timeout_seconds, weight,cwd=cwd)
 
 
-def _enqueue(project, argv, timeout_seconds, weight=1, previous=None):
-    base = project_root(project)
+def validate_job_request(project,argv,timeout_seconds,weight,cwd):
+    base=project_root(project)
+    rel=Path(cwd)
+    if rel.is_absolute() or '..' in rel.parts or any(not allowed(x) for x in rel.parts): raise ValueError('Invalid working directory')
     if not shutil.which('bwrap'): raise ValueError('bubblewrap not installed; command execution disabled')
-    if not argv or len(argv)>80 or any(not a or len(a)>8192 or '\0' in a for a in argv): raise ValueError('Invalid argv')
+    if not isinstance(argv,list) or not argv or len(argv)>80 or any(not isinstance(a,str) or not a or len(a)>8192 or '\0' in a for a in argv): raise ValueError('Invalid argv')
     if type(weight) is not int or not 1 <= weight <= WORKERS: raise ValueError('Invalid worker weight')
-    if not 1 <= timeout_seconds <= 1800: raise ValueError('Timeout must be 1–1800 seconds')
+    if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 1800: raise ValueError('Timeout must be 1–1800 seconds')
+    return base
+
+
+def _enqueue(project, argv, timeout_seconds, weight=1, previous=None, cwd='.', interactive=False, rows=24, columns=100):
+    base=validate_job_request(project,argv,timeout_seconds,weight,cwd)
     with LOCK:
         if sum(j['status'] in ('queued','running') for j in JOBS.values()) >= WORKERS * 4: raise ValueError('Queue full')
         jid = uuid.uuid4().hex
-        job = {'id': jid, 'project':project, 'status':'queued', 'created_at':time.time(), 'weight':weight, 'parent_job':previous}
+        job = {'id': jid, 'project':project, 'status':'queued', 'created_at':time.time(), 'weight':weight, 'parent_job':previous,'cwd':cwd,'interactive':interactive}
         persist_job(job)
         JOBS[jid]=job
         CANCEL[jid]=threading.Event()
         audit('job_queued', id=jid, project=project, executable=Path(argv[0]).name)
-        POOL.submit(job_worker, job, base, argv, timeout_seconds, previous)
+        POOL.submit(job_worker, job, base, argv, timeout_seconds, previous,cwd,interactive,rows,columns)
         return dict(job)
 
 
@@ -543,7 +653,7 @@ def apply_changes(project: str, changes: list[dict[str,str]]):
         return {'applied':len(applied),'paths':[x[0] for x in applied]}
 
 
-def run_pipeline(project: str, commands: list[list[str]], timeout_seconds: int = 300, weight: int = 1):
+def run_pipeline(project: str, commands: list[list[str]], timeout_seconds: int = 300, weight: int = 1, cwd: str = '.'):
     """Execute multiple argv commands sequentially in one isolated snapshot, stop on first nonzero exit."""
     if not commands or len(commands)>20: raise ValueError('Pipeline must contain 1–20 commands')
     if any(not cmd or len(cmd)>80 or any(not isinstance(a,str) or not a or '\0' in a or len(a)>8192 for a in cmd) for cmd in commands):
@@ -551,16 +661,16 @@ def run_pipeline(project: str, commands: list[list[str]], timeout_seconds: int =
     payload=json.dumps(commands,ensure_ascii=False)
     if len(payload)>8192: raise ValueError('Pipeline payload too large')
     runner = "import json,sys,subprocess\nfor i,c in enumerate(json.loads(sys.argv[1])):\n print('STEP',i+1,c[0],flush=True)\n r=subprocess.run(c)\n if r.returncode: sys.exit(r.returncode)"
-    return _enqueue(project,['python3','-c',runner,payload],timeout_seconds,weight)
+    return _enqueue(project,['python3','-c',runner,payload],timeout_seconds,weight,cwd=cwd)
 
 
-def continue_job(job_id: str, argv: list[str], timeout_seconds: int = 300, weight: int = 1):
+def continue_job(job_id: str, argv: list[str], timeout_seconds: int = 300, weight: int = 1, cwd: str = '.'):
     """Fork a completed job workspace into a new sandbox, retaining generated files without changing source."""
     with LOCK:
         previous=get_job_status(job_id)
         if previous['status'] not in ('succeeded','failed') or 'exit_code' not in previous or not (STATE/'jobs'/job_id/'work').is_dir():
             raise ValueError('Only completed executed jobs can be continued')
-        return _enqueue(previous['project'],argv,timeout_seconds,weight,job_id)
+        return _enqueue(previous['project'],argv,timeout_seconds,weight,job_id,cwd=cwd)
 
 
 def list_jobs(project: str = '', limit: int = 50):
@@ -568,7 +678,7 @@ def list_jobs(project: str = '', limit: int = 50):
     if project: project_root(project)
     with LOCK:
         jobs=sorted((dict(j) for j in JOBS.values() if not project or j['project']==project), key=lambda j:j.get('created_at',0), reverse=True)
-        return {'jobs':jobs[:min(max(limit,1),200)],'worker_slots':WORKERS,'active_weight':ACTIVE_WEIGHT,'active_jobs':sum(j['status'] in ('queued','running') for j in JOBS.values())}
+        return {'jobs':jobs[:min(max(limit,1),200)],'worker_slots':WORKERS,'active_weight':ACTIVE_WEIGHT,'admission_capacity':admission_capacity(),'active_jobs':sum(j['status'] in ('queued','running') for j in JOBS.values())}
 
 
 
@@ -690,10 +800,230 @@ def git_commit_branch(project: str, branch: str, expected_head: str, message: st
         return {'branch':branch,'commit':commit,'parent':expected_head,'paths':[x[0] for x in prepared],'pushed':False}
 
 
+
+def run_terminal(project: str, argv: list[str], timeout_seconds: int = 600, weight: int = 1, cwd: str = '.', rows: int = 24, columns: int = 100):
+    """Open a PTY-backed isolated job; use logs, terminal_write, resize or cancel. Do not enter secrets."""
+    validate_terminal_size(rows,columns)
+    return _enqueue(project,argv,timeout_seconds,weight,cwd=cwd,interactive=True,rows=rows,columns=columns)
+
+
+def terminal_write(job_id: str, text: str):
+    """Send UTF-8 input to an active isolated PTY. Returns bytes accepted; never logs input separately."""
+    data=text.encode('utf-8')
+    if not data or len(data)>4096: raise ValueError('Input must contain 1–4096 bytes')
+    with LOCK:
+        if job_id not in TERMINALS: raise ValueError('Terminal is not active')
+        try: n=os.write(TERMINALS[job_id],data)
+        except BlockingIOError: n=0
+    return {'written':n,'remaining':len(data)-n}
+
+
+def terminal_resize(job_id: str, rows: int, columns: int):
+    """Resize an active isolated PTY."""
+    validate_terminal_size(rows,columns)
+    with LOCK:
+        if job_id not in TERMINALS: raise ValueError('Terminal is not active')
+        terminal_size(TERMINALS[job_id],rows,columns)
+    return {'rows':rows,'columns':columns}
+
+
+
+def run_batch(requests: list[dict]):
+    """Submit 1–16 independent sandbox jobs after validating every request and checking queue capacity."""
+    if not isinstance(requests,list) or not 1<=len(requests)<=16: raise ValueError('Batch requires 1–16 requests')
+    prepared=[]
+    with LOCK:
+        for item in requests:
+            if not isinstance(item,dict) or not {'project','argv'}<=item.keys() or set(item)-{'project','argv','timeout_seconds','weight','cwd'}:
+                raise ValueError('Invalid batch request fields')
+            args=(item['project'],item['argv'],item.get('timeout_seconds',120),item.get('weight',1))
+            cwd=item.get('cwd','.')
+            if not isinstance(cwd,str): raise ValueError('Invalid cwd')
+            validate_job_request(*args,cwd)
+            prepared.append((args,cwd))
+        active=sum(j['status'] in ('queued','running') for j in JOBS.values())
+        if active+len(prepared)>WORKERS*4: raise ValueError('Batch would exceed queue capacity')
+        jobs=[]
+        for args,cwd in prepared:
+            try: jobs.append(_enqueue(*args,cwd=cwd))
+            except Exception as exc:
+                # Storage/executor errors can interrupt submission after earlier jobs were accepted.
+                return {'jobs':jobs,'submitted':len(jobs),'requested':len(prepared),'submission_error':str(exc)[:500]}
+        return {'jobs':jobs,'submitted':len(jobs),'requested':len(prepared)}
+
+
+def wait_jobs(job_ids: list[str], timeout_seconds: int = 10):
+    """Wait briefly for a group of jobs; returns all states and pending IDs. Never starts or cancels jobs."""
+    if not isinstance(job_ids,list) or not 1<=len(job_ids)<=32 or len(set(job_ids))!=len(job_ids) or type(timeout_seconds) is not int or not 0<=timeout_seconds<=15:
+        raise ValueError('Select 1–32 distinct jobs and timeout 0–15 seconds')
+    with SCHEDULE:
+        deadline=time.monotonic()+timeout_seconds
+        while True:
+            jobs=[get_job_status(jid) for jid in job_ids]
+            pending=[j['id'] for j in jobs if j['status'] not in TERMINAL]
+            remaining=deadline-time.monotonic()
+            if not pending or remaining<=0:
+                return {'jobs':jobs,'pending':pending,'all_terminal':not pending}
+            SCHEDULE.wait(timeout=min(remaining,0.5))
+
+
+
+def local_build_folder(request_id):
+    if not valid_job_id(request_id): raise ValueError('Invalid build request ID')
+    base=STATE/'local-builds'
+    folder=base/request_id
+    if base.is_symlink() or folder.is_symlink() or not folder.is_dir():
+        raise ValueError('Build request not found')
+    return folder
+
+
+def write_build_record(folder,record):
+    fd,name=tempfile.mkstemp(dir=folder,prefix='.record-')
+    try:
+        with os.fdopen(fd,'w',encoding='utf-8') as out:
+            json.dump(record,out,ensure_ascii=False);out.flush();os.fsync(out.fileno())
+        os.replace(name,folder/'request.json')
+    finally:
+        if os.path.exists(name): os.unlink(name)
+
+
+def read_build_record(request_id):
+    folder=local_build_folder(request_id)
+    p=folder/'request.json'
+    if p.is_symlink() or not p.is_file() or p.stat().st_size>32768:
+        raise ValueError('Invalid build record')
+    record=json.loads(p.read_text())
+    if record.get('id')!=request_id or record.get('project') not in PROJECTS:
+        raise ValueError('Invalid build record')
+    return folder,record
+
+
+def docker_build_paths(project,context,dockerfile):
+    root=project_root(project)
+    base=path_for(project,context)
+    path=path_for(project,dockerfile)
+    if not base.is_dir() or not path.is_file() or path.stat().st_nlink!=1 or not path.is_relative_to(base):
+        raise ValueError('Dockerfile must be a regular file within the selected project context')
+    return root,base,path
+
+
+def request_docker_build(project: str, dockerfile: str, expected_sha256: str, context: str = '.', run_network: bool = False):
+    """Create a local approval request for a Docker image build. Never runs Docker or grants network automatically."""
+    if type(run_network) is not bool or not re.fullmatch(r'[a-f0-9]{64}',expected_sha256):
+        raise ValueError('Invalid Docker build request')
+    root,base,path=docker_build_paths(project,context,dockerfile)
+    info=read_file(project,str(path.relative_to(root)))
+    if info['sha256']!=expected_sha256: raise ValueError('Dockerfile SHA256 mismatch')
+    with LOCK:
+        parent=STATE/'local-builds'
+        parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+        if parent.is_symlink(): raise ValueError('Invalid local build storage')
+        pending=0
+        for existing in parent.glob('*/request.json'):
+            if existing.is_symlink(): continue
+            try:
+                if json.loads(existing.read_text()).get('status') in ('awaiting_approval','running'): pending+=1
+            except (OSError,ValueError): continue
+        if pending>=16: raise ValueError('Too many pending local build requests')
+        rid=uuid.uuid4().hex
+        folder=parent/rid;folder.mkdir(mode=0o700)
+        record={'id':rid,'project':project,'context':str(base.relative_to(root)),'dockerfile':str(path.relative_to(root)),
+                'dockerfile_sha256':expected_sha256,'run_network':run_network,'status':'awaiting_approval','created_at':time.time()}
+        write_build_record(folder,record)
+        audit('docker_build_requested',id=rid,project=project,run_network=run_network)
+    return {**record,'approval':'Run local-docker-build.py with this request ID in the operator terminal; no automatic execution'}
+
+
+def get_docker_build_status(request_id: str, offset: int = 0, limit: int = 8000):
+    """Read the status and bounded build log of a locally approved Docker request."""
+    folder,record=read_build_record(request_id)
+    log=folder/'output.log'
+    output='';next_offset=0
+    if log.is_file() and not log.is_symlink():
+        with log.open('rb') as f:
+            f.seek(max(0,offset)); output=f.read(min(max(1,limit),65536)).decode('utf-8','replace');next_offset=f.tell()
+    return {'request':record,'output':output,'next_offset':next_offset}
+
+
+def fingerprint_context(base):
+    h=hashlib.sha256();count=0
+    for directory,dirs,files in os.walk(base,followlinks=False):
+        dirs.sort()
+        if any((Path(directory)/name).is_symlink() for name in dirs): raise ValueError('Symlink in staged context')
+        for name in sorted(files):
+            p=Path(directory)/name
+            st=p.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1: raise ValueError('Non-regular staged file')
+            with p.open('rb') as f: sha=hashlib.file_digest(f,'sha256').hexdigest()
+            item=[p.relative_to(base).as_posix(),sha,stat.S_IMODE(st.st_mode)]
+            h.update(json.dumps(item,ensure_ascii=True,separators=(',',':')).encode()+b'\n');count+=1
+    return h.hexdigest(),count
+
+
+def execute_local_docker_build(request_id,approve):
+    """LOCAL OPERATOR ONLY. Not registered as an MCP tool. One approval of one staged context."""
+    folder,record=read_build_record(request_id)
+    with (folder/'operator.lock').open('a') as guard:
+        fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        folder,record=read_build_record(request_id)
+        if record['status']!='awaiting_approval': raise ValueError('Build request is not pending')
+        root,context,dockerfile=docker_build_paths(record['project'],record['context'],record['dockerfile'])
+        if read_file(record['project'],record['dockerfile'])['sha256']!=record['dockerfile_sha256']:
+            raise ValueError('Dockerfile changed since request; submit a new request')
+        docker=shutil.which('docker')
+        if not docker: raise ValueError('Docker CLI not available')
+        sockets=[Path('/run/user')/str(os.getuid())/'docker.sock',Path('/var/run/docker.sock')]
+        socket=next((p for p in sockets if p.exists() and p.is_socket()),None)
+        if socket is None: raise ValueError('No local Docker socket; start a trusted local Docker engine')
+        with tempfile.TemporaryDirectory(prefix='docker-context-',dir=folder) as temporary:
+            stage=Path(temporary)/'context'
+            snapshot(context,stage,PROJECT_CONFIG.get(record['project'],{}).get('snapshot_exclude',[]) if context==root else [])
+            local_file=stage/dockerfile.relative_to(context)
+            if not local_file.is_file() or digest(local_file.read_bytes())!=record['dockerfile_sha256']:
+                raise ValueError('Dockerfile missing or changed in staged context')
+            fingerprint,count=fingerprint_context(stage)
+            tag='harness/'+re.sub(r'[^a-z0-9._-]','-',record['project'].lower()).strip('._-')+':'+request_id[:12]
+            isolated_config=Path(temporary)/'docker-config';isolated_config.mkdir(mode=0o700)
+            network='default' if record['run_network'] else 'none'
+            summary={**record,'context_sha256':fingerprint,'file_count':count,'staged_context':str(stage),'tag':tag,'run_network_mode':network,'socket':str(socket)}
+            if not approve(summary):
+                record.update(status='cancelled',finished_at=time.time())
+                write_build_record(folder,record)
+                return record
+            if fingerprint_context(stage)!=(fingerprint,count):
+                raise ValueError('Staged context changed after review; no build executed')
+            record.update(status='running',started_at=time.time(),context_sha256=fingerprint,file_count=count,tag=tag)
+            write_build_record(folder,record)
+            cmd=[docker,'--host','unix://'+str(socket),'--config',str(isolated_config),'build','--network',network,'--pull=false','--file',str(local_file),'--tag',tag,str(stage)]
+            env={'PATH':'/usr/local/bin:/usr/bin:/bin','HOME':temporary,'LANG':'C.UTF-8','DOCKER_BUILDKIT':'1'}
+            proc=None
+            try:
+                with (folder/'output.log').open('wb') as log:
+                    proc=subprocess.Popen(cmd,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+                    deadline=time.monotonic()+1800
+                    reason=None
+                    while proc.poll() is None:
+                        if time.monotonic()>=deadline: reason='timeout'
+                        elif log.tell()>MAX_LOG or (folder/'output.log').stat().st_size>MAX_LOG: reason='log_limit'
+                        if reason: stop_process(proc);break
+                        time.sleep(.25)
+                    rc=proc.wait()
+                    record.update(status=reason or ('succeeded' if rc==0 else 'failed'),exit_code=rc)
+            except BaseException as exc:
+                if proc is not None: stop_process(proc)
+                record.update(status='failed',error=type(exc).__name__)
+                raise
+            finally:
+                record['finished_at']=time.time()
+                write_build_record(folder,record)
+                audit('local_docker_build_finished',id=request_id,status=record['status'])
+    return record
+
+
 if __name__ == '__main__':
     recover_jobs()
     from mcp.server.fastmcp import FastMCP
     mcp = FastMCP('WSL Dev Harness', host='127.0.0.1', port=8769, stateless_http=True, json_response=True)
-    for tool in (server_info,list_projects,list_files,read_file,write_file,git_inspect,run_command,get_job_status,get_job_logs,cancel_job,delete_file,move_file,inspect_artifact,export_artifact,search_code,apply_changes,run_pipeline,continue_job,list_jobs,read_job_file,apply_job_changes,make_directory,git_commit_branch):
+    for tool in (server_info,list_projects,list_files,read_file,write_file,git_inspect,run_command,get_job_status,get_job_logs,cancel_job,delete_file,move_file,inspect_artifact,export_artifact,search_code,apply_changes,run_pipeline,continue_job,list_jobs,read_job_file,apply_job_changes,make_directory,git_commit_branch,run_terminal,terminal_write,terminal_resize,run_batch,wait_jobs,request_docker_build,get_docker_build_status):
         mcp.tool()(tool)
     mcp.run(transport='streamable-http')

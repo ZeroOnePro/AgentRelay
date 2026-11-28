@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+"""Run an explicitly approved local Docker build. Never run from the MCP sandbox."""
+import json
+import sys
+import server
+
+def approve(summary):
+    print(json.dumps(summary,indent=2,ensure_ascii=False))
+    print("Review the staged Dockerfile and context before approving.")
+    print("The local Docker daemon is trusted. Base image pulls and remote ADD may use network even with RUN network disabled.")
+    print("No host mounts, secrets, privileged containers or Docker credentials are supplied by this helper.")
+    token="BUILD "+summary["id"][:12]
+    with open("/dev/tty","r+",encoding="utf-8") as tty:
+        tty.write("To approve this exact staged context, type "+token+": ");tty.flush()
+        return tty.readline().strip()==token
+
+if __name__=="__main__":
+    if len(sys.argv)!=2:
+        raise SystemExit("Usage: python3 local-docker-build.py REQUEST_ID")
+    result=server.execute_local_docker_build(sys.argv[1],approve)
+    print(json.dumps(result,indent=2,ensure_ascii=False))
+    raise SystemExit(0 if result["status"]=="succeeded" else 1)

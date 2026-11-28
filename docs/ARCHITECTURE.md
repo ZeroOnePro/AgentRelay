@@ -2,7 +2,7 @@
 
 ChatGPT calls a custom MCP plugin over the OpenAI Secure MCP Tunnel. The local tunnel client forwards to Streamable HTTP on 127.0.0.1:8769/mcp. The Python FastMCP service exposes guarded file operations, read-only Git inspection, and an asynchronous job queue. Jobs copy a project snapshot and run with bubblewrap. Job IDs enable polling, bounded log retrieval and cancellation. Local config selects projects, snapshot exclusions and resource policy; tunnel credentials are separate from the MCP process.
 
-The worker pool is calculated once at startup as the minimum of CPU affinity minus reserve, available RAM minus reserve divided by the estimated per-worker memory, available disk divided by snapshot limit, and configured upper bound. It cannot prevent CPU/memory exhaustion and does not dynamically scale during a session. For heavy builds reduce the cap or increase the estimate.
+The worker pool is calculated once at startup as the minimum of CPU affinity minus reserve, available RAM minus reserve divided by the estimated per-worker memory, available disk divided by snapshot limit, and configured upper bound. It cannot prevent CPU/memory exhaustion and sets a startup concurrency ceiling; live admission checks can now reduce concurrent admission within this ceiling. For heavy builds reduce the cap or increase the estimate.
 
 Optional read-only input files are exposed inside jobs at `/inputs/<label>`. Successful jobs can hash and export selected outputs to a locally configured directory, without mounting the destination in the sandbox.
 
@@ -15,3 +15,9 @@ A local operator may stage a JDK and Gradle distribution with `prepare-java.sh`;
 ## v0.4.0 state and source reconciliation
 
 A protected job index stores metadata atomically at queue, start, and completion boundaries. At restart, completed jobs and their logs remain accessible, while queued/running jobs are marked interrupted (not automatically replayed). `read_job_file` reads bounded text from an executed snapshot; `apply_job_changes` copies selected text files only from successful jobs after verifying both output and current-source SHA256. `make_directory` creates one directory at a time. `git_commit_branch` creates a commit on a new `harness/*` ref using a temporary index, explicit selected paths, the expected base HEAD and content hashes. It never checks out the branch, stages files in the user's index, or pushes. GitHub publication or locally approved push is separate.
+
+## v0.5.0 execution and orchestration
+
+`run_batch` validates independent requests and capacity before submitting jobs; a storage failure during submission can leave a partial batch, whose accepted IDs are returned. `wait_jobs` polls a group for up to 15 seconds. Dependent commands use `run_pipeline` or a successful job continuation. `cwd` is snapshot-relative and rejects traversal and symlinks. `run_terminal` allocates PTY-backed stdio in the existing isolated sandbox; input, resize, bounded output and cancellation operate by job ID. PTY jobs do not survive a server restart, do not grant host access, and do not promise full controlling-terminal job control. Dynamic admission uses live memory and free disk, bounded by the startup worker ceiling; it does not forcibly stop jobs when pressure increases.
+
+Docker integration uses a separate local approval path. The remote request contains the project, context, exact Dockerfile hash and requested RUN network mode. The local operator stages and fingerprints the context, approves the build, then the CLI invokes the daemon and records status/logs. There is no socket mount into sandbox jobs or unattended execution. The deployment script performs rollback and probes the restored release on upgrade failure.

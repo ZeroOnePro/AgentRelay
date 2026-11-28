@@ -1,0 +1,22 @@
+# Development orchestration contract
+
+## Run the user's complete task, not one tool call
+
+- Treat the user's requested outcome as the completion unit. Establish an explicit acceptance checklist for the entire scope and update it as evidence arrives.
+- Inspect project instructions, working tree and existing tests first. Preserve user changes and do not discard dirty files or resolve unrelated conflicts silently.
+- Submit independent analysis, tests and builds together using run_batch; select weights according to resource cost. Use wait_jobs and bounded logs to collect results. Use run_pipeline or continue_job for dependent stages.
+- For each failure, inspect the evidence, identify the root cause, implement a minimal change and rerun targeted plus regression checks. Do not recycle known failed fixes or mask errors.
+- A completed intermediate job is not a reason to return control to the user. Continue the remaining unblocked checklist items within the active request. Report concise progress without asking for approval for routine sandbox operations.
+- Apply successful generated changes only with explicit file selection and source/output hashes. Review the resulting diff before committing. Preserve current branch and index; use an isolated branch or approved remote publication.
+- Only stop when the entire requested acceptance checklist is satisfied, a genuine approval/credential/service restart or execution limit prevents progress, or the user explicitly redirects or cancels. When blocked, finish independent work first and state the exact remaining blocker and smallest required action.
+- Never weaken isolation or grant broad Docker socket, network, host credential, or writable home access to avoid an approval. Do not claim parity with Codex CLI where the runtime differs.
+- Do not mark code as deployed or an integration as passing without actual evidence. Distinguish source tests, local protocol tests, remote MCP tests and real project builds.
+- This file is a repository-level instruction for agents that read it; it does not override ChatGPT's runtime limits or autonomously start new conversations.
+
+## Release acceptance
+
+1. All changed source files and tests are checked.
+2. Unit/regression tests pass; new failure cases have explicit coverage.
+3. Source docs and MCP discovery probe agree with registered tool schema.
+4. Remote repository commit is verified if publishing was requested.
+5. Deployment, remote MCP calls and project builds are verified separately; do not hide remaining blockers.
