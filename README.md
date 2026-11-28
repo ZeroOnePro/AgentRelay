@@ -297,3 +297,51 @@ v0.9.1 소스는 이 실측 실패를 근거로 file.read 명칭 정리, 응답 
 ## v0.11.2 Trusted-main automatic deployment
 
 After one explicit local opt-in, the independent deployment timer checks the exact GitHub repository ZeroOnePro/WSL-Dev-Harness main every 60 seconds, fetches immutable commit blobs, stages the verified manifest, waits for active work, runs preflight and regression tests, deploys and checks readiness. Pinned supervisor, installer, startup and dependency files require renewed local review. Failed releases are not automatically replayed. See SETUP. The feature is disabled until local activation; trusting main means trusting its writers to deploy runtime code.
+
+
+### v0.11.3 — locally authorized iOS diagnostics and Gradle cache refresh
+
+The stable capability interface adds device.ios.status, device.ios.syslog,
+device.ios.crashes, gradle.cache.status, and gradle.cache.request. These do not
+grant USB access, host shell, or external network to sandbox jobs or agents.
+
+**iOS prerequisites (local operator):** Windows USB connection must be visible
+to WSL (for example via locally approved usbipd-win attachment), with the
+distro libimobiledevice tools and usbmuxd installed and the iPhone unlocked and
+paired/trusted. Verify locally with `idevice_id -l`. Pairing and USB attachment
+are not initiated by MCP. Register the exact local UDID and executable process
+name for the project using the release's local-preflight.py:
+
+```bash
+python3 local-preflight.py --register-ios-device PROJECT UDID PROCESS
+python3 local-preflight.py --revoke-ios-device PROJECT
+```
+
+MCP status returns only visibility/pairing state; syslog returns bounded
+1–15 second process-filtered samples, not an indefinite stream. Crash retrieval
+requires a tool supporting --filter and uses --keep; reports are limited to the
+registered process. App logs and crash reports can themselves contain private
+data: opt in only for your own test device and app. No other device operations,
+app installation or interaction are provided. A successful mock regression
+test does not prove a physical device is available.
+
+**Gradle:** prepare/refresh the dependencies for the trusted project locally
+using its compatible Gradle version and a dedicated Gradle user home; this
+executes project build logic and is a local operator decision. The cache
+request binds the exact project/runtime identities and expires in 24 hours.
+After inspecting the request ID, stop Gradle writers and approve importing the
+absolute modules-2 directory:
+
+```bash
+python3 local-preflight.py --approve-gradle-cache REQUEST_ID /absolute/gradle-home/caches/modules-2
+```
+
+Only regular cache files are copied into a bounded staging directory; lock
+files and gc.properties are omitted. The previous cache is atomically exchanged
+and retained in a hidden staging directory for local recovery. Existing bind
+mounts retain the prior cache; new jobs see the new cache. No server restart is
+needed. Cache import does not itself download dependencies, prove their
+authenticity, or prove offline build success; use trusted caches, Gradle
+dependency verification and an actual offline build. The operator must review
+disk usage and remove obsolete backups only after jobs are idle. No network
+access is added to ordinary jobs.

@@ -213,7 +213,7 @@ def deployment_activity():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.2', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_broker': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.3', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_broker': True, 'ios_device_broker': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -3626,6 +3626,160 @@ def git_resolve_request(project: str,files: list[dict[str,str]],expected_head: s
     return broker_request({'kind':'git_resolution','operation':'stage_resolved','project':project,'expected_head':expected_head,'files':files})
 
 
+
+# Explicit local opt-in only. No device access is exposed inside worker snapshots.
+IOS_LOCK=threading.Lock()
+IOS_UDID=re.compile(r'(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{8}-[a-fA-F0-9]{16})')
+IOS_PROCESS=re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,79}')
+
+def ios_policy_path(project):
+    project_root(project)
+    directory=STATE/'ios-devices'
+    if directory.is_symlink():raise ValueError('Unsafe iOS policy directory')
+    return directory/(project+'.json')
+
+def ios_policy(project):
+    p=ios_policy_path(project)
+    if not p.exists() and not p.is_symlink():raise ValueError('iOS device is not locally registered for this project')
+    fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    with os.fdopen(fd,'rb') as f:
+        st=os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_uid!=os.getuid() or st.st_mode&0o077 or st.st_size>4096:raise ValueError('Unsafe iOS policy')
+        value=json.loads(f.read(4097))
+    if set(value)!={'project','identity','udid','process'} or value['project']!=project or value['identity']!=dynamic_identity(project_root(project)) or not isinstance(value['udid'],str) or not IOS_UDID.fullmatch(value['udid']) or not isinstance(value['process'],str) or not IOS_PROCESS.fullmatch(value['process']):
+        raise ValueError('Invalid or stale local iOS policy')
+    return value
+
+def ios_tool(name):
+    # Fixed distro-installed executable; never a caller-supplied command or PATH.
+    if name not in {'idevice_id','idevicepair','idevicesyslog','idevicecrashreport'}:raise ValueError('Unknown iOS diagnostic tool')
+    p=Path('/usr/bin')/name
+    if p.is_symlink() or not p.is_file() or not os.access(p,os.X_OK):raise ValueError('Install the required libimobiledevice utility locally')
+    st=p.stat()
+    if st.st_uid!=0 or st.st_mode&0o022:raise ValueError('Unsafe iOS diagnostic executable')
+    return str(p)
+
+def ios_capture(argv,seconds,limit):
+    # Drain only bounded stdout, discard stderr (may contain device identifiers).
+    proc=subprocess.Popen(argv,env=ENV,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True)
+    data=bytearray();reason='exit';end=time.monotonic()+seconds
+    try:
+        while len(data)<limit:
+            left=end-time.monotonic()
+            if left<=0:reason='duration';break
+            ready,_,_=select.select([proc.stdout],[],[],min(.2,left))
+            if not ready:continue
+            chunk=os.read(proc.stdout.fileno(),min(16384,limit-len(data)))
+            if not chunk:break
+            data.extend(chunk)
+        else:reason='output_limit'
+    finally:
+        if proc.poll() is None:
+            try:proc.wait(timeout=.1)
+            except subprocess.TimeoutExpired:
+                try:os.killpg(proc.pid,signal.SIGKILL)
+                except ProcessLookupError:pass
+                proc.wait(timeout=2)
+        proc.stdout.close()
+    return bytes(data),reason,proc.returncode
+
+@contextlib.contextmanager
+def ios_session(project):
+    p=ios_policy(project)
+    if (STATE/'deployment-drain.json').exists():raise ValueError('Deployment draining')
+    if not IOS_LOCK.acquire(blocking=False):raise ValueError('Another iOS diagnostic operation is active')
+    try:
+        with deployment_admission():yield p
+    finally:IOS_LOCK.release()
+
+def ios_connection(policy):
+    raw,reason,rc=ios_capture([ios_tool('idevice_id'),'-l'],3,8192)
+    if rc!=0 or reason!='exit':return {'connected':False,'paired':False,'status':'enumeration_failed'}
+    ids={x.strip().casefold() for x in raw.decode('ascii','replace').splitlines() if IOS_UDID.fullmatch(x.strip())}
+    if policy['udid'].casefold() not in ids:return {'connected':False,'paired':False,'status':'device_not_visible'}
+    _,reason,rc=ios_capture([ios_tool('idevicepair'),'-u',policy['udid'],'validate'],4,8192)
+    return {'connected':True,'paired':rc==0 and reason=='exit','status':'ready' if rc==0 and reason=='exit' else 'pairing_required'}
+
+def ios_status(project: str):
+    """Check only the locally approved USB iOS device; no identifiers returned."""
+    with ios_session(project) as p:result=ios_connection(p)
+    audit('ios_status',project=project,status=result['status'])
+    return result
+
+def ios_syslog(project: str,seconds: int=10,limit: int=32768):
+    """Collect a short, bounded syslog sample only from the locally approved app process."""
+    if type(seconds) is not int or not 1<=seconds<=15 or type(limit) is not int or not 1024<=limit<=65536:raise ValueError('iOS log limits: 1–15 seconds, 1024–65536 bytes')
+    with ios_session(project) as p:
+        connection=ios_connection(p)
+        if connection['status']!='ready':return connection
+        raw,reason,rc=ios_capture([ios_tool('idevicesyslog'),'-u',p['udid'],'-p',p['process'],'-x'],seconds,limit)
+        # The tool filters by process; independently require the app's process header.
+        # Never return connection banners, other processes, or an incomplete last line.
+        header=re.compile(r'^(?:[A-Za-z]{3}\s+\d{1,2}\s+\d\d:\d\d:\d\d(?:\.\d+)?\s+)(?:\S+\s+)?'+re.escape(p['process'])+r'(?:\([^)\r\n]*\))?\[\d+\](?:\s|:)')
+        lines=[line.replace(p['udid'],'[device]') for line in raw.decode('utf-8','replace').splitlines(keepends=True) if line.endswith('\n') and header.match(line)]
+        result={'status':'captured' if lines else ('capture_failed' if reason=='exit' and rc!=0 else 'no_matching_lines'),'process':p['process'],'duration_seconds':seconds,'capture_end':reason,'lines':len(lines),'log':''.join(lines)}
+    audit('ios_syslog',project=project,lines=result['lines'],status=result['status'])
+    return result
+
+def ios_crash_matches(raw,process):
+    # Apple .ips header or legacy .crash Process line. Filenames alone are not authority.
+    head=raw.decode('utf-8','replace').splitlines()
+    if not head:return False
+    try:
+        value=json.loads(head[0])
+        if isinstance(value,dict) and any(value.get(k)==process for k in ('app_name','name','procName')):return True
+    except ValueError:pass
+    return any(re.fullmatch(r'Process:\s+'+re.escape(process)+r'\s+\[\d+\]\s*',line) for line in head[:30])
+
+def ios_crashes(project: str,limit: int=3):
+    """Copy matching app crash reports without deleting them; fail closed on unfiltered tools."""
+    if type(limit) is not int or not 1<=limit<=3:raise ValueError('Crash report limit 1–3')
+    with ios_session(project) as p:
+        connection=ios_connection(p)
+        if connection['status']!='ready':return connection
+        tool=ios_tool('idevicecrashreport')
+        # Older distro packages lack --filter. Never fetch all device crash reports.
+        helptext,_,_=ios_capture([tool,'--help'],3,16384)
+        if b'--filter' not in helptext:return {'status':'filtered_crash_tool_required','reports':[]}
+        with tempfile.TemporaryDirectory(prefix='harness-ios-crash-') as tmp:
+            raw,reason,rc=ios_capture([tool,'-u',p['udid'],'--keep','--filter',p['process'],tmp],15,65536)
+            if reason!='exit' or rc!=0:return {'status':'capture_incomplete','reports':[]}
+            reports=[]
+            for path in sorted(Path(tmp).rglob('*'),key=lambda x:x.name,reverse=True):
+                if len(reports)>=limit:break
+                if path.is_symlink() or not path.is_file() or path.suffix.lower() not in {'.ips','.crash'} or not path.name.startswith(p['process']+'-'):continue
+                if any(q.is_symlink() for q in path.parents if q!=Path(tmp) and q.is_relative_to(tmp)):continue
+                with path.open('rb') as f:
+                    st=os.fstat(f.fileno())
+                    if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1:continue
+                    data=f.read(65537)
+                if not ios_crash_matches(data,p['process']):continue
+                reports.append({'name':path.name,'truncated':len(data)>65536,'text':data[:65536].decode('utf-8','replace').replace(p['udid'],'[device]')})
+        result={'status':'captured' if reports else 'no_matching_reports','reports':reports}
+    audit('ios_crashes',project=project,count=len(reports),status=result['status'])
+    return result
+
+def gradle_cache_status(project: str):
+    """Report the staged Gradle read-only dependency cache, without exposing host paths."""
+    project_root(project)
+    if PROJECT_CONFIG.get(project,{}).get('java_runtime') is not True:raise ValueError('Java runtime not staged for project')
+    root=runtime_root(project);cache=root/'dependency-cache';modules=cache/'modules-2'
+    if cache.is_symlink() or modules.is_symlink():raise ValueError('Unsafe staged Gradle cache')
+    result={'project':project,'ready':modules.is_dir(),'offline_builds':True}
+    marker=cache/'harness-refresh.json'
+    if marker.is_file() and not marker.is_symlink() and marker.stat().st_size<=4096:
+        value=json.loads(marker.read_text())
+        for key in ('updated_at','files','bytes','request_id'):
+            if key in value:result[key]=value[key]
+    return result
+
+def gradle_cache_request(project: str):
+    """Request a locally approved import of a prepared Gradle modules-2 cache; never enable worker network."""
+    gradle_cache_status(project)
+    root=runtime_root(project);st=root.stat()
+    return broker_request({'kind':'gradle_cache','operation':'refresh_read_only_cache','project':project,'project_identity':dynamic_identity(project_root(project)),'runtime_identity':[st.st_dev,st.st_ino]})
+
+
 def capability_registry():
     # Stable namespace, curated typed functions. Only explicitly registered functions can run.
     return {
@@ -3645,6 +3799,7 @@ def capability_registry():
         'artifact.inspect':inspect_artifact,'artifact.export':export_artifact,
         'broker.status':broker_status,'broker.request_status':broker_status_request,'host.list':host_list,'host.inspect':host_inspect,'host.read':host_read,'host.create':host_create,'host.import':host_import,'host.export':host_export,'job.run_with_host_inputs':run_with_host_inputs,'host.request':host_request,'host.replace_request':host_replace_request,'git.conflicts':git_conflicts,'git.resolve_request':git_resolve_request,'git.remote.refs':git_remote_refs,'git.remote.fetch':git_remote_fetch,'git.remote.request':git_remote_request,
         'docker.request':request_docker_build,'docker.status':get_docker_build_status,
+        'device.ios.status':ios_status,'device.ios.syslog':ios_syslog,'device.ios.crashes':ios_crashes,'gradle.cache.status':gradle_cache_status,'gradle.cache.request':gradle_cache_request,
         'terminal.run':run_terminal,'terminal.write':terminal_write,'terminal.resize':terminal_resize
     }
 

@@ -643,6 +643,108 @@ def approve_broker_request(request_id,confirm=None):
         return record
 
 
+
+def register_ios_device(project,udid,process):
+    import server
+    server.recover_projects()
+    if not server.IOS_UDID.fullmatch(udid) or not server.IOS_PROCESS.fullmatch(process):raise ValueError('Invalid UDID or exact app process')
+    path=server.ios_policy_path(project)
+    atomic_json(path,{'project':project,'identity':server.dynamic_identity(server.project_root(project)),'udid':udid,'process':process})
+    print('Registered exact USB device and process for '+project+'; identifiers are not returned by MCP.')
+
+def revoke_ios_device(project):
+    import server
+    server.recover_projects()
+    p=server.ios_policy_path(project)
+    if p.is_symlink():raise ValueError('Unsafe iOS policy')
+    p.unlink(missing_ok=True)
+    print('iOS device registration revoked for '+project)
+
+def copy_gradle_modules(source,destination):
+    # Import only the operator-selected modules-2 tree. Never execute cache contents.
+    source=Path(source).expanduser()
+    if not source.is_absolute() or source.name!='modules-2' or '..' in source.parts or any(p.is_symlink() for p in (source,*source.parents)) or not source.is_dir():raise ValueError('Select a real absolute modules-2 directory')
+    destination.mkdir(mode=0o700)
+    count=total=0
+    for parent,dirs,files in os.walk(source,followlinks=False):
+        base=Path(parent);target=destination/base.relative_to(source)
+        for name in dirs:
+            p=base/name
+            if p.is_symlink() or not p.is_dir():raise ValueError('Unsafe Gradle cache directory')
+            (target/name).mkdir(mode=0o700)
+        for name in files:
+            if name.endswith('.lock') or name=='gc.properties':continue
+            p=base/name
+            fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+            with os.fdopen(fd,'rb') as f:
+                before=os.fstat(f.fileno())
+                if not stat.S_ISREG(before.st_mode):raise ValueError('Non-regular Gradle cache entry')
+                count+=1;total+=before.st_size
+                if count>100000 or total>8*1024**3:raise ValueError('Gradle cache import limit')
+                with (target/name).open('xb') as out:
+                    remaining=before.st_size
+                    while remaining:
+                        chunk=f.read(min(1024*1024,remaining))
+                        if not chunk:raise ValueError('Gradle cache changed during import')
+                        out.write(chunk);remaining-=len(chunk)
+                    if f.read(1):raise ValueError('Gradle cache changed during import')
+                after=os.fstat(f.fileno())
+                if (before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=(after.st_size,after.st_mtime_ns,after.st_ctime_ns):raise ValueError('Gradle cache changed during import')
+    if count==0:raise ValueError('Empty Gradle cache')
+    return {'files':count,'bytes':total}
+
+def exchange_gradle_cache(stage,destination):
+    # Linux renameat2 exchange is atomic: active bind mounts retain old inodes.
+    # Preserve the old cache. Never recursively delete it while jobs may use it.
+    import ctypes
+    if destination.is_symlink() or (destination.exists() and not destination.is_dir()):raise ValueError('Unsafe existing Gradle cache')
+    if not destination.exists():
+        os.rename(stage,destination);return None
+    libc=ctypes.CDLL(None,use_errno=True)
+    exchange=getattr(libc,'renameat2',None)
+    if exchange is None:raise ValueError('Atomic cache exchange unavailable; existing cache unchanged')
+    exchange.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint];exchange.restype=ctypes.c_int
+    if exchange(-100,os.fsencode(stage),-100,os.fsencode(destination),2)!=0:
+        raise OSError(ctypes.get_errno(),'Atomic cache exchange failed; existing cache unchanged')
+    return stage
+
+def approve_gradle_cache(request_id,source):
+    """Explicit local invocation imports a prepared cache; normal jobs remain offline."""
+    import server,fcntl
+    server.recover_projects()
+    path=server.broker_request_path(request_id)
+    lock=path.with_suffix('.lock')
+    if lock.is_symlink():raise ValueError('Unsafe request lock')
+    with lock.open('a') as guard:
+        fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        record=server.broker_status_request(request_id)
+        if record.get('id')!=request_id or record.get('kind')!='gradle_cache' or record.get('operation')!='refresh_read_only_cache' or record.get('status')!='approval_required' or time.time()-record['created_at']>86400:raise ValueError('Invalid or expired Gradle cache request')
+        project=record['project'];server.gradle_cache_status(project)
+        root=server.runtime_root(project);st=root.stat()
+        if record['project_identity']!=server.dynamic_identity(server.project_root(project)) or record['runtime_identity']!=[st.st_dev,st.st_ino]:raise ValueError('Project or runtime identity changed')
+        runtime_lock=root/'.gradle-refresh.lock'
+        if runtime_lock.is_symlink():raise ValueError('Unsafe runtime lock')
+        with runtime_lock.open('a') as runtime_guard:
+            fcntl.flock(runtime_guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            stage=Path(tempfile.mkdtemp(prefix='.gradle-refresh-',dir=root))
+            swapped=False
+            record.update(status='executing',started_at=time.time());server.broker_save(record)
+            try:
+                stats=copy_gradle_modules(source,stage/'modules-2')
+                marker={**stats,'updated_at':time.time(),'request_id':request_id}
+                atomic_json(stage/'harness-refresh.json',marker)
+                old=exchange_gradle_cache(stage,root/'dependency-cache');swapped=True
+                record.update(status='succeeded',result={**marker,'previous_cache_preserved':old is not None,'restart_required':False})
+            except BaseException as exc:
+                record.update(status='failed',error=type(exc).__name__)
+                raise
+            finally:
+                if not swapped and stage.exists():shutil.rmtree(stage)
+                record['finished_at']=time.time();server.broker_save(record)
+                server.audit('gradle_cache_refresh',project=project,status=record['status'],id=request_id)
+            return record
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     g=p.add_mutually_exclusive_group(required=True)
@@ -667,8 +769,15 @@ def main():
     g.add_argument('--wheelhouse',nargs=2,metavar=('LOCK','NEW_ZIP'))
     g.add_argument('--boot-record',action='store_true')
     g.add_argument('--boot-verify',action='store_true')
+    g.add_argument('--register-ios-device',nargs=3,metavar=('PROJECT','UDID','PROCESS'))
+    g.add_argument('--revoke-ios-device',metavar='PROJECT')
+    g.add_argument('--approve-gradle-cache',nargs=2,metavar=('REQUEST_ID','MODULES_2_PATH'))
     a=p.parse_args()
     try:
+        if a.register_ios_device:register_ios_device(*a.register_ios_device);return 0
+        if a.revoke_ios_device:revoke_ios_device(a.revoke_ios_device);return 0
+        if a.approve_gradle_cache:
+            print(json.dumps(approve_gradle_cache(*a.approve_gradle_cache),indent=2));return 0
         if a.check:return host_check()
         if a.install_system or a.install_toolchain:
             osinfo=Path('/etc/os-release').read_text()
