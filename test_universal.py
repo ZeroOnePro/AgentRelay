@@ -89,6 +89,10 @@ class UniversalTest(unittest.TestCase):
             argv=s.run_with_dependencies('Demo','npm','cache.zip',[['npm','test']])
         compile(argv[2],'<dependency runner>','exec')
         self.assertIn('--offline',argv[2]);self.assertIn('--ignore-scripts',argv[2])
+        self.assertNotIn('--globalconfig=/dev/null',argv[2])
+        self.assertIn("user_config=root/'user.npmrc'",argv[2])
+        self.assertIn("global_config=root/'global.npmrc'",argv[2])
+        self.assertIn("NPM_CONFIG_OFFLINE='true'",argv[2])
 
     def test_npm_registry_lock_rejects_git_file_and_unpinned(self):
         package={'name':'demo'}

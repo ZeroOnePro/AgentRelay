@@ -11,6 +11,63 @@ ops=runpy.run_path(str(Path(__file__).with_name('local-preflight.py')))
 
 
 class PreflightTest(unittest.TestCase):
+    def test_npm_direct_bundle_requires_pinned_registry_owner(self):
+        import copy
+        root='node_modules/@tailwindcss/oxide-wasm32-wasi'
+        child=root+'/node_modules/@emnapi/core'
+        owner={'version':'4.3.5','resolved':'https://registry.npmjs.org/@tailwindcss/oxide-wasm32-wasi/-/oxide-wasm32-wasi-4.3.5.tgz',
+               'integrity':'sha512-'+'A'*86+'==','bundleDependencies':['@emnapi/core'],
+               'dependencies':{'@emnapi/core':'^1.11.3'}}
+        lock={'lockfileVersion':3,'packages':{'':{},root:owner,child:{'version':'1.11.3','inBundle':True}}}
+        validate=ops['validate_npm_lock']
+        self.assertEqual(validate({},lock),2)
+        mutations=[
+            lambda x: x['packages'][root].pop('integrity'),
+            lambda x: x['packages'][root].update(resolved='https://example.invalid/pkg.tgz'),
+            lambda x: x['packages'][root].update(bundleDependencies=[]),
+            lambda x: x['packages'][root].update(dependencies={}),
+            lambda x: x['packages'][root].update(inBundle=True),
+            lambda x: x['packages'][child].update(resolved='https://example.invalid/pkg.tgz'),
+            lambda x: x['packages'][child].update(version='file:../private'),
+            lambda x: x['packages'][child].update(link=True),
+            lambda x: x['packages'].pop(root),
+            lambda x: x.update(lockfileVersion=2),
+        ]
+        for change in mutations:
+            broken=copy.deepcopy(lock)
+            change(broken)
+            with self.assertRaises(ValueError):
+                validate({},broken)
+
+    def test_npm_preparation_isolates_user_and_global_config(self):
+        import subprocess
+        import shutil
+        import zipfile
+        if not shutil.which('npm'):
+            self.skipTest('npm unavailable')
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            package=root/'package.json';lock=root/'package-lock.json';bundle=root/'bundle.zip'
+            package.write_text(json.dumps({'name':'synthetic','version':'1.0.0','private':True}))
+            lock.write_text(json.dumps({'name':'synthetic','version':'1.0.0','lockfileVersion':3,'packages':{'':{'name':'synthetic','version':'1.0.0'}}}))
+            real_run=subprocess.run
+            def offline_fetch(cmd,**kwargs):
+                env=kwargs['env']
+                user=Path(env['NPM_CONFIG_USERCONFIG']);glob=Path(env['NPM_CONFIG_GLOBALCONFIG'])
+                self.assertNotEqual(user,glob)
+                self.assertEqual(user.read_bytes(),b'')
+                self.assertEqual(glob.read_bytes(),b'')
+                self.assertIn('--userconfig='+str(user),cmd)
+                self.assertIn('--globalconfig='+str(glob),cmd)
+                self.assertIn('--ignore-scripts',cmd)
+                return real_run([*cmd,'--offline'],**kwargs)
+            with patch('subprocess.run',side_effect=offline_fetch):
+                ops['prepare_npm_bundle'](str(package),str(lock),str(bundle),hashlib.sha256(lock.read_bytes()).hexdigest())
+            with zipfile.ZipFile(bundle) as archive:
+                self.assertEqual(archive.read('package-lock.json'),lock.read_bytes())
+                self.assertNotIn('user.npmrc',archive.namelist())
+                self.assertNotIn('global.npmrc',archive.namelist())
+
     def test_pin_parser(self):
         h='a'*64
         self.assertEqual(ops['locked_requirements']('# note\nfoo==1.2 --hash=sha256:'+h),'foo==1.2 --hash=sha256:'+h+'\n')
