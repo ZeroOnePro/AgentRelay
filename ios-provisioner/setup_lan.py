@@ -62,7 +62,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", required=True, help="Paired iPhone private IPv4 address")
     parser.add_argument("--windows-python", required=True, help="Local WSL path to Windows Python")
-    parser.add_argument("--anisette", required=True, help="Operator-reviewed HTTPS Anisette v3 endpoint")
+    parser.add_argument("--anisette", default="https://127.0.0.1:16969", help="Operator-reviewed HTTPS Anisette v3 endpoint")
     args = parser.parse_args()
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         parser.error("Use a local interactive terminal")

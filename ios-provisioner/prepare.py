@@ -130,7 +130,13 @@ def main():
                 (d/"public.der").write_bytes(openssl("pkey","-in",key,"-pubout","-outform","DER"))
                 (d/"request.csr").write_bytes(openssl("req","-config","/dev/null","-new","-key",key,"-subj","/CN=Harness FIFA Provisioner"))
                 attempt_guard(root,"login" if a.login else "renew")
-                subprocess.run([str(provider),str(d),a.udid,a.anisette,a.account,"login" if a.login else "renew"],check=True,timeout=300)
+                provider_env = os.environ.copy()
+                if a.anisette == "https://127.0.0.1:16969":
+                    bundle = Path.home()/".local/share/fifa-anisette-v3/ca-bundle.pem"
+                    private_dir(bundle.parent)
+                    provider_env["SSL_CERT_FILE"] = str(private_file(bundle))
+                    provider_env["NO_PROXY"] = "127.0.0.1"
+                subprocess.run([str(provider),str(d),a.udid,a.anisette,a.account,"login" if a.login else "renew"],env=provider_env,check=True,timeout=300)
                 expiry,pem=validate(d,a.udid,ca)
                 gen=publish(root,d,expiry,pem)
         if a.result_json:
