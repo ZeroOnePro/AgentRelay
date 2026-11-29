@@ -45,6 +45,7 @@ async fn code(_: TwoFactorCallbackParams) -> Result<TwoFactorCallbackResponse, r
 fn login_failure(report: rootcause::Report) -> String {
     let mut stage = "unknown";
     let mut rate_limited = false;
+    let mut detail = "unspecified";
     let mut apple_code = None;
     for cause in report.iter_reports() {
         if let Some(isideload::SideloadError::AuthWithMessage(code, _)) =
@@ -56,10 +57,25 @@ fn login_failure(report: rootcause::Report) -> String {
             .or_else(|| cause.downcast_current_context::<String>().map(String::as_str));
         match context {
             Some("Received 429 Too Many Requests, no retries left") => rate_limited = true,
+            Some("Failed to request /v3/client_info from anisette server") => detail = "client_info_transport",
+            Some("anisette server returned an error for /v3/client_info") => detail = "client_info_http",
+            Some("Failed to parse /v3/client_info response") => detail = "client_info_schema",
+            Some("Timed out connecting to provisioning socket. Try a different anisette server.") => detail = "websocket_connect",
+            Some("Provisioning socket closed unexpectedly") => detail = "websocket_closed",
+            Some("Failed to send start provisioning request") => detail = "apple_provision_start",
+            Some("Failed to send end provisioning request") => detail = "apple_provision_end",
+            Some("Start provisioning response missing spim") => detail = "apple_provision_start_response",
+            Some("End provisioning response missing ptm" | "End provisioning response missing tk") => detail = "apple_provision_end_response",
+            Some("Anisette provisioning failed: start provisioning error") => detail = "provider_start",
+            Some("Anisette provisioning failed: end provisioning error") => detail = "provider_end",
+            Some("Anisette provisioning failed: invalid identifier") => detail = "provider_identifier",
+            Some("Anisette provisioning timed out") => {stage = "anisette"; detail = "provider_timeout";},
+            Some("Max anisette provisioning attempts reached") => detail = "provider_provisioning_exhausted",
+            Some("Failed to get anisette headers") => {stage = "anisette"; detail = "provider_headers";},
             Some("Failed to get anisette client info" | "Failed to get anisette data for login" |
-                 "Failed to get anisette data for 2FA" | "Failed to get anisette headers" |
+                 "Failed to get anisette data for 2FA" |
                  "Failed to provision" | "Failed to connect to provisioning socket" |
-                 "Anisette provisioning timed out" | "Anisette resync failed") => stage = "anisette",
+                 "Anisette resync failed") => stage = "anisette",
             Some("Failed to fetch URL Bag" | "Failed to parse URL Bag plist") => stage = "url_bag",
             Some("GrandSlam error during initial login request" | "Failed to send initial login request") => stage = "srp_initial",
             Some("GrandSlam error during proof login request" | "Failed to send proof login request") => stage = "srp_proof",
@@ -73,8 +89,8 @@ fn login_failure(report: rootcause::Report) -> String {
         return "Apple authentication rate limited (HTTP 429); stop until server permits; no automatic retry".into();
     }
     match apple_code {
-        Some(code) => format!("Apple authentication failed; stage={stage}; Apple error code={code}; no automatic retry"),
-        None => format!("Apple authentication failed; stage={stage}; no typed Apple error code; no automatic retry"),
+        Some(code) => format!("Apple authentication failed; stage={stage}; detail={detail}; Apple error code={code}; no automatic retry"),
+        None => format!("Apple authentication failed; stage={stage}; detail={detail}; no typed Apple error code; no automatic retry"),
     }
 }
 
@@ -113,8 +129,15 @@ async fn run() -> R<()> {
         .map_err(|_| "Anisette setup failed")?;
     let builder = AppleAccount::builder(email).anisette_provider(anisette).err_429_retries(Some(0));
     let mut account = if mode == "login" {
+        // Use the exact same account/provider instance for preflight and login.
+        // No password prompt, SRP request, or 2FA until real headers exist.
+        let mut account = builder.build().await.map_err(login_failure)?;
+        account.anisette_generator.get_anisette_data(account.grandslam_client.clone())
+            .await.map_err(login_failure)?;
+        println!("Anisette preflight passed (verified headers; values not printed).");
         let password = rpassword::prompt_password("Apple ID password: ").map_err(|_| "Password prompt failed")?;
-        builder.login(&password, code).await.map_err(login_failure)?
+        account.login(&password, code).await.map_err(login_failure)?;
+        account
     } else {
         let saved = storage.retrieve_data(&scope).map_err(|_| "OS keyring unavailable")?
             .ok_or("No cached session; explicit local login required")?;

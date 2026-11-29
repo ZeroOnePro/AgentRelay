@@ -5886,6 +5886,69 @@ def host_ops_local_cli():
         print(json.dumps({'installed':True,'operations':len(policy['operations'])}))
 
 
+
+def fifa_anisette_health(project: str):
+    """Read-only health of the fixed local Anisette service; never log in or expose headers."""
+    import ssl
+    import http.client
+    import socket
+    import base64
+    if project!='fifa16' or ios_policy(project)['process']!='fifa':
+        raise ValueError('Exact registered FIFA device required')
+    base=Path.home()/'.local/share/fifa-anisette-v3'
+    ca=base/'ca.pem'
+    bundle=base/'ca-bundle.pem'
+    result={'service':'unknown','ca':'unknown','https':'not_checked','wss':'not_checked','keyring_bus':'unknown'}
+    try:
+        env={**ENV,'HOME':str(Path.home())}
+        env.update({k:os.environ[k] for k in ('XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS') if k in os.environ})
+        status=subprocess.run(['/usr/bin/systemctl','--user','is-active','fifa-anisette-v3.service'],env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=4)
+        state=status.stdout.decode('ascii','replace').strip()
+        if state in {'active','inactive','failed','activating','deactivating','unknown'}:result['service']=state
+        if Path('/usr/bin/busctl').is_file():
+            bus=subprocess.run(['/usr/bin/busctl','--user','call','org.freedesktop.DBus','/org/freedesktop/DBus','org.freedesktop.DBus','NameHasOwner','s','org.freedesktop.secrets'],env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=4)
+            if bus.returncode==0 and bus.stdout.strip() in (b'b true',b'b false'):
+                result['keyring_bus']='available' if bus.stdout.strip()==b'b true' else 'not_running'
+    except (OSError,subprocess.SubprocessError):pass
+    try:
+        if base.is_symlink() or base.stat().st_uid!=os.getuid() or base.stat().st_mode&0o077:raise ValueError()
+        for path in (ca,bundle):
+            st=path.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_mode&0o077 or st.st_size>2*1024*1024:raise ValueError()
+        # Test the same bundle the Rust provider receives.
+        context=ssl.create_default_context(cafile=str(bundle))
+        result['ca']='loaded'
+    except (OSError,ValueError,ssl.SSLError):
+        result['ca']='unavailable'
+        return result
+    conn=http.client.HTTPSConnection('127.0.0.1',16969,context=context,timeout=5)
+    try:
+        conn.request('GET','/v3/client_info')
+        response=conn.getresponse()
+        if response.status!=200:
+            result['https']='http_'+str(response.status)
+        else:
+            data=json.loads(response.read(16385))
+            if isinstance(data,dict) and all(isinstance(data.get(k),str) and data[k] for k in ('client_info','user_agent')):
+                result['https']='ready'
+            else:result['https']='schema_invalid'
+    except ssl.SSLCertVerificationError:result['https']='tls_verification_failed'
+    except (OSError,ssl.SSLError,http.client.HTTPException,ValueError):result['https']='transport_or_schema_failed'
+    finally:conn.close()
+    if result['https']!='ready':return result
+    try:
+        key=base64.b64encode(os.urandom(16)).decode('ascii')
+        with socket.create_connection(('127.0.0.1',16969),timeout=5) as raw:
+            with context.wrap_socket(raw,server_hostname='127.0.0.1') as sock:
+                sock.sendall(('GET /v3/provisioning_session HTTP/1.1\r\nHost: 127.0.0.1:16969\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: '+key+'\r\n\r\n').encode('ascii'))
+                with sock.makefile('rb') as response:
+                    line=response.readline(512)
+                    result['wss']='ready' if line.startswith(b'HTTP/1.1 101 ') else 'upgrade_failed'
+    except ssl.SSLCertVerificationError:result['wss']='tls_verification_failed'
+    except (OSError,ssl.SSLError):result['wss']='transport_failed'
+    return result
+
+
 def capability_registry():
     # Stable namespace, curated typed functions. Only explicitly registered functions can run.
     return {
@@ -5908,7 +5971,7 @@ def capability_registry():
         'broker.status':broker_status,'broker.request_status':broker_status_request,'host.list':host_list,'host.inspect':host_inspect,'host.read':host_read,'host.create':host_create,'host.import':host_import,'host.export':host_export,'job.run_with_host_inputs':run_with_host_inputs,'host.request':host_request,'host.replace_request':host_replace_request,'git.conflicts':git_conflicts,'git.resolve_request':git_resolve_request,'git.remote.refs':git_remote_refs,'git.remote.fetch':git_remote_fetch,'git.remote.drift':git_remote_drift,'git.remote.request':git_remote_request,
         'docker.request':request_docker_build,'docker.status':get_docker_build_status,
         'host.operation.list':host_operation_list,'host.operation.submit':host_operation_submit,'host.operation.status':host_operation_status,'host.operation.cancel':host_operation_cancel,'host.operation.logs':host_operation_logs,
-        'device.ios.status':ios_status,'device.ios.lan.status':ios_lan_status,'device.ios.syslog':ios_syslog,'device.ios.crashes':ios_crashes,'device.ios.documents':ios_documents,'device.ios.sideloadly.prepare':ios_sideloadly_prepare,'device.ios.sideloadly.installed':ios_sideloadly_installed,'device.ios.install.start':ios_install_start,'device.ios.install.status':ios_install_status,'device.ios.install.readiness':ios_install_readiness,'device.ios.install.lan_readiness':fifa_lan_readiness,'device.ios.install.lan_start':fifa_lan_install_start,'device.ios.install.refresh':ios_install_refresh,'gradle.cache.status':gradle_cache_status,'gradle.cache.request':gradle_cache_request,
+        'device.ios.status':ios_status,'device.ios.lan.status':ios_lan_status,'device.ios.syslog':ios_syslog,'device.ios.crashes':ios_crashes,'device.ios.documents':ios_documents,'device.ios.sideloadly.prepare':ios_sideloadly_prepare,'device.ios.sideloadly.installed':ios_sideloadly_installed,'device.ios.install.start':ios_install_start,'device.ios.install.status':ios_install_status,'device.ios.install.readiness':ios_install_readiness,'device.ios.anisette.health':fifa_anisette_health,'device.ios.install.lan_readiness':fifa_lan_readiness,'device.ios.install.lan_start':fifa_lan_install_start,'device.ios.install.refresh':ios_install_refresh,'gradle.cache.status':gradle_cache_status,'gradle.cache.request':gradle_cache_request,
         'terminal.run':run_terminal,'terminal.write':terminal_write,'terminal.resize':terminal_resize
     }
 
