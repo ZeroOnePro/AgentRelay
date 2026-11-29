@@ -51,7 +51,7 @@ async def integration(port,root):
                 files={'app.py':'def add(a,b):\n    return a+b\n',
                        'test_app.py':'import unittest\nfrom app import add\nclass TestAdd(unittest.TestCase):\n    def test_add(self): self.assertEqual(add(2,3),5)\n',
                        'package.json':json.dumps({'name':'universal-smoke','version':'1.0.0','scripts':{'test':'node test.js'}}),
-                       'test.js':"const assert=require('node:assert/strict');assert.equal(2+3,5);console.log('JS_PASS');\n",
+                       'test.js':"const assert=require('assert').strict;assert.equal(2+3,5);console.log('JS_PASS');\n",
                        'index.html':'<h1>UNIVERSAL_WEB_OK</h1>'}
                 hashes=[]
                 for path,content in files.items():
