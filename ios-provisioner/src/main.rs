@@ -40,6 +40,44 @@ async fn code(_: TwoFactorCallbackParams) -> Result<TwoFactorCallbackResponse, r
     }
     Ok(TwoFactorCallbackResponse::SubmitCode(c))
 }
+// Never display a Report, attachment, server message, URL, or credential.
+// The pinned isideload library exposes these typed error contexts.
+fn login_failure(report: rootcause::Report) -> String {
+    let mut stage = "unknown";
+    let mut rate_limited = false;
+    let mut apple_code = None;
+    for cause in report.iter_reports() {
+        if let Some(isideload::SideloadError::AuthWithMessage(code, _)) =
+            cause.downcast_current_context::<isideload::SideloadError>()
+        {
+            apple_code = Some(*code);
+        }
+        let context = cause.downcast_current_context::<&'static str>().copied()
+            .or_else(|| cause.downcast_current_context::<String>().map(String::as_str));
+        match context {
+            Some("Received 429 Too Many Requests, no retries left") => rate_limited = true,
+            Some("Failed to get anisette client info" | "Failed to get anisette data for login" |
+                 "Failed to get anisette data for 2FA" | "Failed to get anisette headers" |
+                 "Failed to provision" | "Failed to connect to provisioning socket" |
+                 "Anisette provisioning timed out" | "Anisette resync failed") => stage = "anisette",
+            Some("Failed to fetch URL Bag" | "Failed to parse URL Bag plist") => stage = "url_bag",
+            Some("GrandSlam error during initial login request" | "Failed to send initial login request") => stage = "srp_initial",
+            Some("GrandSlam error during proof login request" | "Failed to send proof login request") => stage = "srp_proof",
+            Some("Failed to complete trusted device 2FA" | "Failed to complete SMS 2FA" |
+                 "Failed to verify trusted device 2FA" | "Trusted device 2FA rejected" |
+                 "2FA retry refused" | "Invalid verification code" | "No local verification code") => stage = "two_factor",
+            _ => {}
+        }
+    }
+    if rate_limited {
+        return "Apple authentication rate limited (HTTP 429); stop until server permits; no automatic retry".into();
+    }
+    match apple_code {
+        Some(code) => format!("Apple authentication failed; stage={stage}; Apple error code={code}; no automatic retry"),
+        None => format!("Apple authentication failed; stage={stage}; no typed Apple error code; no automatic retry"),
+    }
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(e) = run().await { eprintln!("Provisioning stopped: {e}"); std::process::exit(1); }
@@ -76,7 +114,7 @@ async fn run() -> R<()> {
     let builder = AppleAccount::builder(email).anisette_provider(anisette).err_429_retries(Some(0));
     let mut account = if mode == "login" {
         let password = rpassword::prompt_password("Apple ID password: ").map_err(|_| "Password prompt failed")?;
-        builder.login(&password, code).await.map_err(|_| "Apple authentication failed; no automatic retry")?
+        builder.login(&password, code).await.map_err(login_failure)?
     } else {
         let saved = storage.retrieve_data(&scope).map_err(|_| "OS keyring unavailable")?
             .ok_or("No cached session; explicit local login required")?;

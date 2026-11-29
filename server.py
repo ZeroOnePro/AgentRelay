@@ -2560,6 +2560,176 @@ def recover_workflows():
             workflow_save(record)
 
 
+# A narrow, data-only staging operation. Never mount ~/.cargo or ~/.rustup,
+# execute project build scripts on the host, fetch a URL, or invoke sudo.
+RUST_STAGE_LOCK = threading.Lock()
+RUST_PUBLIC_GIT = {('https://github.com/nab138/isideload', '326e56229d0727cb6e7b34c8cf03e37e2cd3e17d')}
+
+def rust_copy_tree(source, target, budget, trusted_root=None):
+    trusted_root=source.resolve() if trusted_root is None else trusted_root
+    if source.is_symlink() or not source.is_dir():
+        raise ValueError('Unsafe Rust runtime source')
+    target.mkdir(mode=0o700)
+    for entry in sorted(source.iterdir()):
+        if not allowed(entry.name):continue
+        dest=target/entry.name
+        if entry.is_symlink():
+            # Preserve relative links only when both sides stay in the staged
+            # bin/lib tree. Never dereference external or hidden paths.
+            link=os.readlink(entry)
+            if os.path.isabs(link):raise ValueError('External Rust runtime symlink')
+            resolved=entry.resolve(strict=True)
+            if not resolved.is_relative_to(trusted_root) or not all(allowed(x) for x in resolved.relative_to(trusted_root).parts):
+                raise ValueError('External Rust runtime symlink')
+            dest.symlink_to(link)
+            continue
+        st=entry.stat()
+        if stat.S_ISDIR(st.st_mode):
+            rust_copy_tree(entry,dest,budget,trusted_root)
+        elif stat.S_ISREG(st.st_mode):
+            budget[0]+=st.st_size;budget[1]+=1
+            if budget[0]>4*1024**3 or budget[1]>100000:
+                raise ValueError('Rust staging budget exceeded')
+            shutil.copy2(entry,dest)
+        else:raise ValueError('Nonregular Rust runtime entry')
+
+def rust_index_path(name):
+    if len(name)==1:return '1/'+name
+    if len(name)==2:return '2/'+name
+    if len(name)==3:return '3/'+name[0]+'/'+name
+    return name[:2]+'/'+name[2:4]+'/'+name
+
+def rust_stage_cached_dependencies(lock, cache_home, target):
+    import tomllib
+    packages=tomllib.loads(lock).get('package',[])
+    if not isinstance(packages,list) or len(packages)>3000:raise ValueError('Cargo lock package limit')
+    registry=cache_home/'registry'
+    if registry.is_symlink() or (registry/'index').is_symlink() or (registry/'cache').is_symlink() or (cache_home/'git').is_symlink() or (cache_home/'git/db').is_symlink():
+        raise ValueError('Unsafe Cargo cache roots')
+    missing=[];count=0;total=0
+    for item in packages:
+        src=item.get('source','')
+        if not src:continue
+        name,version=item.get('name',''),item.get('version','')
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,100}',name) or not re.fullmatch(r'[A-Za-z0-9_.+-]{1,100}',version):
+            raise ValueError('Invalid Cargo package')
+        if src=='registry+https://github.com/rust-lang/crates.io-index':
+            checksum=item.get('checksum','')
+            if not re.fullmatch(r'[0-9a-f]{64}',checksum):raise ValueError('Cargo checksum missing')
+            found=False
+            for index in sorted((registry/'cache').glob('index.crates.io-*')):
+                if index.is_symlink() or not re.fullmatch(r'index\.crates\.io-[a-f0-9]{16}',index.name):continue
+                crate=index/(name+'-'+version+'.crate')
+                meta=registry/'index'/index.name/'.cache'/rust_index_path(name.lower())
+                if not meta.is_file() or meta.is_symlink() or not meta.resolve().is_relative_to(registry.resolve()):continue
+                meta_out=target/'registry/index'/index.name/'.cache'/rust_index_path(name.lower())
+                meta_out.parent.mkdir(parents=True,exist_ok=True)
+                if not meta_out.exists():
+                    total+=meta.stat().st_size
+                    if total>2*1024**3:raise ValueError('Cargo cache budget exceeded')
+                    shutil.copy2(meta,meta_out)
+                (target/'registry/index'/index.name/'config.json').write_text(json.dumps({'dl':'https://static.crates.io/crates','api':'https://crates.io'}))
+                if not crate.is_file() or crate.is_symlink() or not crate.resolve().is_relative_to(registry.resolve()):continue
+                with crate.open('rb') as stream:
+                    if hashlib.file_digest(stream,'sha256').hexdigest()!=checksum:continue
+                total+=crate.stat().st_size+meta.stat().st_size
+                if total>2*1024**3:raise ValueError('Cargo cache budget exceeded')
+                for source,relative in ((crate,Path('registry/cache')/index.name/crate.name),(meta,Path('registry/index')/index.name/'.cache'/rust_index_path(name.lower()))):
+                    out=target/relative;out.parent.mkdir(parents=True,exist_ok=True)
+                    if not out.exists():shutil.copy2(source,out)
+                config=target/'registry/index'/index.name/'config.json'
+                config.write_text(json.dumps({'dl':'https://static.crates.io/crates','api':'https://crates.io'}))
+                count+=1;found=True;break
+            if not found:missing.append(name+'@'+version)
+        elif src.startswith('git+'):
+            # Only the explicitly known public, full-revision dependency used by
+            # this provisioner. Pack precisely reachable objects, not user refs.
+            match=re.fullmatch(r'git\+(https://github\.com/nab138/isideload)\?rev=([0-9a-f]{40})#\2',src)
+            if not match or (match[1],match[2]) not in RUST_PUBLIC_GIT:raise ValueError('Unapproved Cargo Git source')
+            rev=match[2]
+            found=False
+            for db in sorted((cache_home/'git/db').glob('isideload-*')):
+                if db.is_symlink() or not re.fullmatch(r'isideload-[a-f0-9]{16}',db.name):continue
+                if not db.is_dir() or not (db/'objects').is_dir():continue
+                dest=target/'git/db'/db.name
+                if dest.exists():found=True;break
+                git='/usr/bin/git'
+                env={**ENV,'GIT_NO_LAZY_FETCH':'1','GIT_NO_REPLACE_OBJECTS':'1','GIT_CONFIG_COUNT':'1','GIT_CONFIG_KEY_0':'protocol.allow','GIT_CONFIG_VALUE_0':'never'}
+                check=subprocess.run([git,'--git-dir='+str(db),'cat-file','-t',rev],env=env,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=10)
+                if check.returncode or check.stdout.strip()!=b'commit':continue
+                dest.parent.mkdir(parents=True,exist_ok=True)
+                subprocess.run([git,'init','--bare',str(dest)],env=env,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+                with tempfile.TemporaryFile() as pack:
+                    subprocess.run([git,'--git-dir='+str(db),'pack-objects','--stdout','--revs'],input=(rev+'\n').encode(),stdout=pack,stderr=subprocess.DEVNULL,env=env,check=True,timeout=90)
+                    if pack.tell()>128*1024**2:raise ValueError('Cargo Git cache budget exceeded')
+                    pack.seek(0)
+                    subprocess.run([git,'--git-dir='+str(dest),'index-pack','--stdin'],stdin=pack,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=env,check=True,timeout=90)
+                subprocess.run([git,'--git-dir='+str(dest),'update-ref','refs/heads/harness-pinned',rev],env=env,check=True,timeout=10)
+                found=True;break
+            if not found:missing.append('pinned public git dependency')
+        else:raise ValueError('Unapproved Cargo registry')
+    return {'cached_registry_packages':count,'missing':sorted(set(missing))[:50]}
+
+def runtime_rust_prepare(project: str, directory: str = '.'):
+    """Stage an installed Rust toolchain and exact public Cargo.lock cache; no sudo or downloads."""
+    root=project_root(project)
+    path=path_for(project,directory)
+    lock=path/'Cargo.lock'; manifest=path/'Cargo.toml'
+    if not lock.is_file() or lock.is_symlink() or not manifest.is_file() or manifest.is_symlink() or lock.stat().st_size>MAX_FILE:
+        raise ValueError('Cargo.toml and Cargo.lock required')
+    locktext=lock.read_text();lockhash=digest(locktext.encode())
+    home=Path.home();rustup=home/'.rustup/toolchains';cargo=home/'.cargo'
+    if rustup.is_symlink() or cargo.is_symlink() or (home/'.rustup').is_symlink():
+        raise ValueError('Unsafe local Rust roots')
+    candidates=[p for p in rustup.glob('*-x86_64-unknown-linux-gnu') if not p.is_symlink() and p.is_dir() and (p/'bin/rustc').is_file() and (p/'bin/cargo').is_file()]
+    stable=[p for p in candidates if p.name.startswith('stable-')]
+    if not candidates:raise ValueError('No installed rustup x86_64 toolchain')
+    source=(stable or sorted(candidates,reverse=True))[0]
+    with RUST_STAGE_LOCK,deployment_admission():
+        profiles=runtime_profiles(project)
+        if 'rust' in profiles:
+            marker=runtime_root(project)/'rust/lock.sha256'
+            staged=marker.read_text().strip() if marker.is_file() and not marker.is_symlink() else None
+            return {'status':'already_staged' if staged==lockhash else 'lock_changed_refresh_required','runtime':runtime_inventory(project),'lock_sha256':lockhash,'staged_lock_sha256':staged}
+        base=home/'.local/share/wsl-dev-harness-runtime'
+        base.mkdir(mode=0o700,parents=True,exist_ok=True)
+        dest=base/project;dest.mkdir(mode=0o700,exist_ok=True)
+        if base.is_symlink() or dest.is_symlink() or dest.resolve().parent!=base.resolve():
+            raise ValueError('Unsafe runtime destination')
+        if (dest/'rust').exists() or (dest/'rust').is_symlink():raise ValueError('Unregistered Rust staging exists')
+        if shutil.disk_usage(dest).free<15*1024**3:raise ValueError('Runtime disk reserve insufficient')
+        with tempfile.TemporaryDirectory(prefix='.rust-stage-',dir=dest) as temp:
+            stage=Path(temp)/'rust';stage.mkdir()
+            budget=[0,0]
+            for name in ('bin','lib'):
+                rust_copy_tree(source/name,stage/name,budget)
+            cache=stage/'cargo-cache';cache.mkdir()
+            dependencies=rust_stage_cached_dependencies(locktext,cargo,cache)
+            # Cargo.lock may contain optional or other-target packages. Stage
+            # available verified data and let the offline build establish sufficiency.
+            (stage/'lock.sha256').write_text(lockhash+'\n')
+            # Cargo needs a writable home for unpacking. Copy only staged public
+            # cache into the job's private /tmp; no host home mount.
+            real=stage/'bin/cargo-real';(stage/'bin/cargo').rename(real)
+            wrapper=stage/'bin/cargo'
+            wrapper.write_text('#!/bin/sh\nset -eu\nexport CARGO_HOME=/tmp/harness-cargo\nexport CARGO_NET_OFFLINE=true\nif [ ! -d "$CARGO_HOME" ]; then\n mkdir -m 700 "$CARGO_HOME"\n cp -a /toolchains/rust/cargo-cache/. "$CARGO_HOME/"\n chmod -R u+w "$CARGO_HOME"\nfi\nexec /toolchains/rust/bin/cargo-real "$@"\n')
+            wrapper.chmod(0o755)
+            record_dir=STATE/'runtime-profiles';record_dir.mkdir(mode=0o700,parents=True,exist_ok=True)
+            record=record_dir/(project+'.json')
+            if record_dir.is_symlink() or record.is_symlink():raise ValueError('Unsafe runtime profile record')
+            local=json.loads(record.read_text()) if record.exists() else {'project':project,'identity':dynamic_identity(root),'profiles':{}}
+            if local['identity']!=dynamic_identity(root) or local.get('project')!=project:raise ValueError('Project identity changed')
+            local['profiles']['rust']={'bins':['bin'],'executables':['rustc','cargo'],'env':{}}
+            stage.rename(dest/'rust')
+            try:
+                fd,tmp=tempfile.mkstemp(prefix='.rust-profile-',dir=record_dir)
+                with os.fdopen(fd,'w') as out:json.dump(local,out);out.flush();os.fsync(out.fileno())
+                os.replace(tmp,record)
+            except BaseException:
+                shutil.rmtree(dest/'rust');raise
+            return {'status':'staged','toolchain':source.name,'lock_sha256':lockhash,'bytes':budget[0],**dependencies,'runtime':runtime_inventory(project)}
+
+
 def runtime_inventory(project: str):
     project_root(project)
     try:
@@ -3554,6 +3724,11 @@ def runtime_prepare(project: str,directory: str='.'):
     profile=project_profile(project,directory)
     root=path_for(project,directory)
     requests=[]
+    if any(plan['stack']=='rust' for plan in profile['stacks']):
+        if not {'rustc','cargo'}.issubset(set(runtime_inventory(project)['executables'])):
+            try:requests.append(runtime_rust_prepare(project,directory))
+            except (OSError,ValueError,subprocess.SubprocessError) as exc:
+                requests.append({'status':'rust_runtime_unavailable','reason':type(exc).__name__})
     for manager,files in [('pip',('requirements.lock',)),('npm',('package.json','package-lock.json'))]:
         if all((root/name).is_file() for name in files):
             requests.append(request_dependency_bundle(project,manager,directory))
@@ -5598,7 +5773,7 @@ def capability_registry():
     # Stable namespace, curated typed functions. Only explicitly registered functions can run.
     return {
         'workspace.create':create_project,'workspace.profile':project_profile,'workspace.list':list_projects,
-        'runtime.inventory':runtime_inventory,'resource.status':resource_status,'runtime.action':run_project_action,'runtime.prepare':runtime_prepare,
+        'runtime.inventory':runtime_inventory,'runtime.rust.prepare':runtime_rust_prepare,'resource.status':resource_status,'runtime.action':run_project_action,'runtime.prepare':runtime_prepare,
         'agent.start':agent_start,'agent.status':agent_status,'agent.cancel':agent_cancel,'agent.report':agent_report,'agent.resume':agent_resume,'supervisor.route':supervisor_route,'supervisor.submit':supervisor_submit,'supervisor.inbox':supervisor_inbox,'supervisor.pending':supervisor_pending,'supervisor.handoff':supervisor_handoff,'supervisor.verify':supervisor_verify,'supervisor.resolve':supervisor_resolve,'supervisor.metrics':supervisor_metrics,'context.search':context_search,'context.memory':context_memory,'context.pack':context_pack,'model.status':model_status,'model.rollback':model_rollback,'model.evaluate':model_evaluate,'model.runtime':model_runtime,
         'dependency.request':request_dependency_bundle,'dependency.status':get_dependency_bundle_status,
         'dependency.run':run_with_dependencies,
