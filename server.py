@@ -213,7 +213,7 @@ def deployment_activity():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.15', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.16', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -5234,6 +5234,366 @@ def gradle_cache_request(project: str):
     return broker_request({'kind':'gradle_cache','operation':'refresh_read_only_cache','project':project,'project_identity':dynamic_identity(project_root(project)),'runtime_identity':[st.st_dev,st.st_ino]})
 
 
+
+# Host operations broker. The remote API accepts only an operation ID, never a
+# command, argument, working directory, environment, approval or policy write.
+HOST_OP_TERMINAL={'succeeded','failed','cancelled','timeout','interrupted','policy_changed','output_limit'}
+HOST_OP_LIMIT=65536
+
+def host_ops_root():
+    root=STATE/'host-operations'
+    if root.is_relative_to(ROOT) or root.is_symlink() or root.resolve()!=root.absolute():
+        raise ValueError('Invalid host operation state path')
+    root.mkdir(mode=0o700,parents=True,exist_ok=True)
+    info=root.stat()
+    if info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)!=0o700:
+        raise ValueError('Host operation state must be private')
+    return root
+
+def host_ops_read(path, limit=MAX_FILE):
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as stream:
+        info=os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)!=0o600 or info.st_size>limit:
+            raise ValueError('Invalid private operation file')
+        data=stream.read(limit+1)
+        if len(data)>limit:raise ValueError('Host operation record too large')
+        return data
+
+def host_ops_write(path,data):
+    fd,tmp=tempfile.mkstemp(prefix='.record-',dir=path.parent)
+    try:
+        with os.fdopen(fd,'wb') as stream:
+            stream.write(data);stream.flush();os.fsync(stream.fileno())
+        os.replace(tmp,path)
+        fd_dir=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
+        try:os.fsync(fd_dir)
+        finally:os.close(fd_dir)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+
+def host_ops_save(path,record):
+    host_ops_write(path,json.dumps(record,ensure_ascii=True,sort_keys=True).encode())
+
+@contextlib.contextmanager
+def host_ops_locked():
+    # A process-wide lock is insufficient: approval CLI and server are separate processes.
+    root=host_ops_root()
+    fd=os.open(root/'records.lock',os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
+    try:
+        info=os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_nlink!=1 or stat.S_IMODE(info.st_mode)!=0o600:
+            raise ValueError('Invalid host operations lock')
+        fcntl.flock(fd,fcntl.LOCK_EX)
+        yield
+    finally:os.close(fd)
+
+
+def host_ops_policy():
+    path=host_ops_root()/'policy.json'
+    if not path.exists() and not path.is_symlink():return {}
+    policy=json.loads(host_ops_read(path))
+    if not isinstance(policy,dict) or set(policy)!={'version','operations'} or policy['version']!=1 or not isinstance(policy['operations'],dict) or len(policy['operations'])>100:
+        raise ValueError('Invalid locally approved host policy')
+    return policy['operations']
+
+def host_ops_entry(project,operation):
+    if not isinstance(operation,str) or not re.fullmatch(r'[a-z][a-z0-9._-]{0,63}',operation):raise ValueError('Invalid operation ID')
+    entry=host_ops_policy().get(operation)
+    if not isinstance(entry,dict) or entry.get('project')!=project:raise ValueError('Host operation not locally enabled')
+    if set(entry)!={'project','argv','cwd','pins','timeout','approval','output'}:raise ValueError('Invalid host recipe')
+    argv=entry['argv'];pins=entry['pins'];cwd=Path(entry['cwd'])
+    if (not isinstance(argv,list) or not 1<=len(argv)<=64 or any(not isinstance(x,str) or not x or len(x)>4096 or '\0' in x for x in argv)
+        or not isinstance(pins,dict) or not 1<=len(pins)<=128 or argv[0] not in pins
+        or type(entry['timeout']) is not int or not 1<=entry['timeout']<=1800
+        or entry['approval'] not in {'once','each'} or entry['output'] not in {'status','reviewed-text'}):
+        raise ValueError('Invalid host recipe')
+    # Local operators must install reviewed scripts outside the remotely editable
+    # workspace. Never run a project-local script, interpreter module, or cwd.
+    if not cwd.is_absolute() or cwd.resolve()!=cwd or not cwd.is_dir() or cwd.is_relative_to(ROOT) or cwd.is_relative_to(STATE):
+        raise ValueError('Host recipe requires a trusted working directory')
+    for name,digest in pins.items():
+        path=Path(name)
+        if not path.is_absolute() or path.resolve()!=path or path.is_relative_to(ROOT) or path.is_relative_to(STATE) or not re.fullmatch(r'[a-f0-9]{64}',digest):
+            raise ValueError('Invalid host recipe pin')
+        info=path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_uid not in {0,os.getuid()} or info.st_mode&0o022:
+            raise ValueError('Untrusted host recipe file')
+        with path.open('rb') as stream:
+            if hashlib.file_digest(stream,'sha256').hexdigest()!=digest:
+                raise ValueError('Host recipe changed; local review required')
+    if not os.access(argv[0],os.X_OK):raise ValueError('Host executable unavailable')
+    fingerprint=hashlib.sha256(json.dumps(entry,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    return entry,fingerprint
+
+def host_ops_record(job_id):
+    if not isinstance(job_id,str) or not re.fullmatch(r'[a-f0-9]{32}',job_id):raise ValueError('Invalid host job ID')
+    directory=host_ops_root()/job_id
+    if directory.is_symlink() or not directory.is_dir() or directory.stat().st_uid!=os.getuid() or stat.S_IMODE(directory.stat().st_mode)!=0o700:
+        raise ValueError('Unknown host job')
+    record=json.loads(host_ops_read(directory/'status.json',32768))
+    if record.get('id')!=job_id:raise ValueError('Invalid host job record')
+    return directory,record
+
+def host_operation_list(project: str):
+    """List locally approved operation IDs; no commands, environment or policy contents exposed."""
+    project_root(project)
+    result=[]
+    for operation,entry in host_ops_policy().items():
+        if isinstance(entry,dict) and entry.get('project')==project:
+            try:
+                checked,_=host_ops_entry(project,operation)
+                result.append({'operation':operation,'approval':checked['approval'],'timeout':checked['timeout'],'output':checked['output']})
+            except (OSError,ValueError,TypeError,KeyError):
+                result.append({'operation':operation,'status':'local_review_required'})
+    return {'project':project,'operations':result}
+
+def host_operation_submit(project: str, operation: str):
+    """Queue a locally registered host operation, with no caller-supplied command or arguments."""
+    project_root(project)
+    entry,fingerprint=host_ops_entry(project,operation)
+    with host_ops_locked():
+        root=host_ops_root()
+        pending=0
+        for child in root.iterdir():
+            if re.fullmatch(r'[a-f0-9]{32}',child.name):
+                try:
+                    _,old=host_ops_record(child.name)
+                    if old['status'] not in HOST_OP_TERMINAL:
+                        pending+=1
+                        if old['project']==project and old['operation']==operation:
+                            raise RuntimeError('Operation already pending')
+                except (OSError,ValueError,KeyError):continue
+        if pending>=16:raise RuntimeError('Host operation queue full')
+        job_id=uuid.uuid4().hex;directory=root/job_id;directory.mkdir(mode=0o700)
+        record={'id':job_id,'project':project,'operation':operation,'fingerprint':fingerprint,'created_at':time.time(),
+                'status':'queued' if entry['approval']=='once' else 'awaiting_local_approval'}
+        host_ops_save(directory/'status.json',record)
+        return record
+
+def host_operation_status(project: str, job_id: str):
+    """Read one durable host operation status for the specified project."""
+    project_root(project)
+    _,record=host_ops_record(job_id)
+    if record['project']!=project:raise ValueError('Host job project mismatch')
+    return record
+
+def host_operation_cancel(project: str, job_id: str):
+    """Request cancellation of a pending or running host operation; never replay."""
+    with host_ops_locked():
+        record=host_operation_status(project,job_id)
+        directory,_=host_ops_record(job_id)
+        if record['status'] in {'queued','awaiting_local_approval'}:
+            record.update(status='cancelled',finished_at=time.time())
+            host_ops_save(directory/'status.json',record)
+        elif record['status']=='running':
+            host_ops_write(directory/'cancel',b'')
+        return record
+
+def host_operation_logs(project: str, job_id: str, offset: int=0, limit: int=8192):
+    """Read bounded locally approved text output only after completion."""
+    record=host_operation_status(project,job_id)
+    if record['status'] not in HOST_OP_TERMINAL:raise ValueError('Host operation not terminal')
+    if type(offset) is not int or type(limit) is not int or not 0<=offset<=HOST_OP_LIMIT or not 4<=limit<=32768:raise ValueError('Invalid log range')
+    directory,_=host_ops_record(job_id)
+    path=directory/'output.txt'
+    if not path.exists() and not path.is_symlink():return {'text':'','next_offset':offset,'eof':True}
+    data=host_ops_read(path,HOST_OP_LIMIT)
+    chunk=data[offset:offset+limit]
+    try:out=chunk.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        if exc.reason!='unexpected end of data' or exc.start==0:raise ValueError('Invalid output encoding') from None
+        chunk=chunk[:exc.start];out=chunk.decode('utf-8')
+    return {'text':out,'next_offset':offset+len(chunk),'eof':offset+len(chunk)>=len(data)}
+
+def host_ops_approve_local(job_id):
+    """Local CLI only. Approval is tied to the exact locally reviewed recipe fingerprint."""
+    with host_ops_locked():
+        directory,record=host_ops_record(job_id)
+        if record['status']!='awaiting_local_approval':raise ValueError('Not awaiting approval')
+        _,fingerprint=host_ops_entry(record['project'],record['operation'])
+        if fingerprint!=record['fingerprint']:raise ValueError('Host policy changed')
+        record.update(status='queued',approved_at=time.time())
+        host_ops_save(directory/'status.json',record)
+        return record
+
+def host_ops_run(directory,record):
+    import selectors
+    proc=None;output=bytearray();status='failed';code=None
+    try:
+        entry,fingerprint=host_ops_entry(record['project'],record['operation'])
+        if fingerprint!=record['fingerprint'] or (entry['approval']=='each' and not record.get('approved_at')):
+            status='policy_changed'
+        else:
+            # Deliberately no inherited credentials, shell, stdin, or remote environment.
+            env={'PATH':'/usr/bin:/bin','HOME':str(Path.home()),'LANG':'C.UTF-8','LC_ALL':'C.UTF-8'}
+            interop=os.environ.get('WSL_INTEROP','')
+            if re.fullmatch(r'/run/WSL/[0-9]+_interop',interop) and Path(interop).is_socket():
+                env['WSL_INTEROP']=interop
+            proc=subprocess.Popen(entry['argv'],cwd=entry['cwd'],env=env,stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True,shell=False)
+            deadline=time.monotonic()+entry['timeout']
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout,selectors.EVENT_READ)
+                while True:
+                    if (directory/'cancel').exists():status='cancelled';break
+                    if time.monotonic()>=deadline:status='timeout';break
+                    events=selector.select(0.15)
+                    if events:
+                        data=os.read(proc.stdout.fileno(),8192)
+                        if not data:
+                            if proc.poll() is not None:
+                                code=proc.returncode;status='succeeded' if code==0 else 'failed';break
+                            selector.unregister(proc.stdout)
+                        elif len(output)+len(data)>HOST_OP_LIMIT:status='output_limit';break
+                        else:output.extend(data)
+                    elif not selector.get_map() and proc.poll() is not None:
+                        code=proc.returncode;status='succeeded' if code==0 else 'failed';break
+            # Kill the entire process group on timeout/cancel, including children holding pipes.
+            if status not in {'succeeded','failed'} or proc.poll() is None:
+                try:os.killpg(proc.pid,signal.SIGKILL)
+                except ProcessLookupError:pass
+            code=proc.wait(timeout=5)
+            if entry['output']=='reviewed-text' and status=='succeeded':
+                try:
+                    text=output.decode('utf-8')
+                    if '\0' in text:raise ValueError()
+                    host_ops_write(directory/'output.txt',output)
+                except (UnicodeError,ValueError):status='failed'
+    except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
+        if proc is not None:
+            try:os.killpg(proc.pid,signal.SIGKILL)
+            except ProcessLookupError:pass
+            try:proc.wait(timeout=5)
+            except subprocess.SubprocessError:pass
+        status='failed'
+    finally:
+        if proc is not None and proc.stdout is not None:proc.stdout.close()
+        output[:]=bytes(len(output))
+        with host_ops_locked():
+            record.update(status=status,exit_code=code,finished_at=time.time())
+            host_ops_save(directory/'status.json',record)
+
+def host_ops_worker():
+    # Single local worker across server instances. Never resume an uncertain running job.
+    root=host_ops_root()
+    fd=os.open(root/'worker.lock',os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
+    try:
+        info=os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_nlink!=1 or stat.S_IMODE(info.st_mode)!=0o600:
+            raise ValueError('Invalid worker lock')
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd);return
+    except BaseException:
+        os.close(fd);raise
+    try:
+        with host_ops_locked():
+            for child in root.iterdir():
+                if re.fullmatch(r'[a-f0-9]{32}',child.name):
+                    try:
+                        directory,record=host_ops_record(child.name)
+                        if record['status']=='running':
+                            record.update(status='interrupted',finished_at=time.time())
+                            host_ops_save(directory/'status.json',record)
+                    except (OSError,ValueError,KeyError):continue
+        while True:
+            selected=None
+            with host_ops_locked():
+                for child in root.iterdir():
+                    if not re.fullmatch(r'[a-f0-9]{32}',child.name):continue
+                    try:
+                        directory,record=host_ops_record(child.name)
+                        if record['status']=='queued' and (selected is None or record['created_at']<selected[1]['created_at']):
+                            selected=(directory,record)
+                    except (OSError,ValueError,KeyError):continue
+                if selected:
+                    selected[1].update(status='running',started_at=time.time())
+                    host_ops_save(selected[0]/'status.json',selected[1])
+            if selected:host_ops_run(*selected)
+            else:time.sleep(0.5)
+    finally:os.close(fd)
+
+def host_ops_enable_diagnostics(project):
+    """Local-only bootstrap of fixed metadata diagnostics, not arbitrary command authority."""
+    import sys
+    project_root(project)
+    executable=Path(sys.executable).resolve()
+    script=Path(__file__).resolve()
+    trusted=script.parent
+    if trusted.is_relative_to(ROOT) or trusted.is_relative_to(STATE):
+        raise ValueError('Run the installed, reviewed harness, not a workspace copy')
+    pins={}
+    for path in (executable,script):
+        with path.open('rb') as stream:pins[str(path)]=hashlib.file_digest(stream,'sha256').hexdigest()
+    entries={}
+    for name in ('docker-status','windows-bitlocker','windows-maintenance'):
+        entries[project.lower()+'.'+name]={'project':project,'argv':[str(executable),str(script),'--host-ops-diagnostic',name],
+            'cwd':str(trusted),'pins':pins,'timeout':45,'approval':'once','output':'reviewed-text'}
+    with host_ops_locked():
+        policy=host_ops_policy()
+        if any(name in policy for name in entries):raise ValueError('Existing recipe must be reviewed locally; no overwrite')
+        policy.update(entries)
+        host_ops_save(host_ops_root()/'policy.json',{'version':1,'operations':policy})
+    return {'enabled':list(entries)}
+
+def host_ops_diagnostic(name):
+    """Only fixed read-only metadata; no logs, environment, credentials or volume contents."""
+    if name=='docker-status':
+        executable=shutil.which('docker',path='/usr/bin:/bin')
+        if not executable:raise RuntimeError('Docker unavailable')
+        result=subprocess.run([executable,'--host=unix:///var/run/docker.sock','info','--format','{{.ServerVersion}}'],
+            stdin=subprocess.DEVNULL,capture_output=True,timeout=15,check=False,text=True)
+        version=result.stdout.strip()
+        if result.returncode or not re.fullmatch(r'[0-9][A-Za-z0-9.+_-]{0,63}',version):
+            raise RuntimeError('Docker status unavailable')
+        return {'docker':'READY','version':version}
+    commands={
+        'windows-bitlocker':"$ErrorActionPreference='Stop'; $v=Get-BitLockerVolume -MountPoint C:; [pscustomobject]@{protection=[string]$v.ProtectionStatus; status=[string]$v.VolumeStatus; percentage=[int]$v.EncryptionPercentage}|ConvertTo-Json -Compress",
+        'windows-maintenance':"$ErrorActionPreference='Stop'; $n='BudgeBook Protected Services '+[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $t=Get-ScheduledTask -TaskName $n -TaskPath '\\' -ErrorAction SilentlyContinue; if($null -eq $t){[pscustomobject]@{state='NOT_FOUND'}|ConvertTo-Json -Compress}else{[pscustomobject]@{state=[string]$t.State}|ConvertTo-Json -Compress}"
+    }
+    if name not in commands:raise ValueError('Unknown fixed diagnostic')
+    ps='/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
+    result=subprocess.run([ps,'-NoLogo','-NoProfile','-NonInteractive','-Command',commands[name]],
+                          stdin=subprocess.DEVNULL,capture_output=True,timeout=30,check=False)
+    if result.returncode or len(result.stdout)>4096:raise RuntimeError('Windows diagnostic unavailable')
+    data=json.loads(result.stdout.decode('utf-8-sig'))
+    if name=='windows-bitlocker':
+        if set(data)!={'protection','status','percentage'} or data['protection'] not in {'On','Off','Unknown'} or data['status'] not in {'FullyEncrypted','FullyDecrypted','EncryptionInProgress','DecryptionInProgress','EncryptionPaused','DecryptionPaused','Unknown'} or type(data['percentage']) is not int or not 0<=data['percentage']<=100:
+            raise ValueError('Unexpected encryption metadata')
+    elif set(data)!={'state'} or data['state'] not in {'NOT_FOUND','Running','Ready','Disabled','Queued','Unknown'}:
+        raise ValueError('Unexpected maintenance metadata')
+    return data
+
+def host_ops_local_cli():
+    import argparse
+    parser=argparse.ArgumentParser(description='Local host operation approval, never an MCP action')
+    group=parser.add_mutually_exclusive_group(required=True)
+    group.add_argument('--host-ops-approve')
+    group.add_argument('--host-ops-install-policy',type=Path)
+    group.add_argument('--host-ops-enable-diagnostics')
+    group.add_argument('--host-ops-diagnostic',choices=['docker-status','windows-bitlocker','windows-maintenance'])
+    args=parser.parse_args()
+    if args.host_ops_approve:
+        print(json.dumps(host_ops_approve_local(args.host_ops_approve)))
+    elif args.host_ops_enable_diagnostics:
+        print(json.dumps(host_ops_enable_diagnostics(args.host_ops_enable_diagnostics)))
+    elif args.host_ops_diagnostic:
+        print(json.dumps(host_ops_diagnostic(args.host_ops_diagnostic)))
+    else:
+        # Local policy installation cannot be invoked through MCP. The source is
+        # a private file explicitly reviewed by the operator; never accept remote text.
+        source=args.host_ops_install_policy.absolute()
+        if source.resolve()!=source or source.is_relative_to(ROOT) or source.is_relative_to(STATE):
+            raise ValueError('Policy must be reviewed outside the workspace')
+        policy=json.loads(host_ops_read(source))
+        if not isinstance(policy,dict) or set(policy)!={'version','operations'} or policy['version']!=1 or not isinstance(policy['operations'],dict) or len(policy['operations'])>100:
+            raise ValueError('Invalid local policy')
+        with host_ops_locked():
+            host_ops_save(host_ops_root()/'policy.json',policy)
+        print(json.dumps({'installed':True,'operations':len(policy['operations'])}))
+
+
 def capability_registry():
     # Stable namespace, curated typed functions. Only explicitly registered functions can run.
     return {
@@ -5255,6 +5615,7 @@ def capability_registry():
         'artifact.inspect':inspect_artifact,'artifact.export':export_artifact,
         'broker.status':broker_status,'broker.request_status':broker_status_request,'host.list':host_list,'host.inspect':host_inspect,'host.read':host_read,'host.create':host_create,'host.import':host_import,'host.export':host_export,'job.run_with_host_inputs':run_with_host_inputs,'host.request':host_request,'host.replace_request':host_replace_request,'git.conflicts':git_conflicts,'git.resolve_request':git_resolve_request,'git.remote.refs':git_remote_refs,'git.remote.fetch':git_remote_fetch,'git.remote.drift':git_remote_drift,'git.remote.request':git_remote_request,
         'docker.request':request_docker_build,'docker.status':get_docker_build_status,
+        'host.operation.list':host_operation_list,'host.operation.submit':host_operation_submit,'host.operation.status':host_operation_status,'host.operation.cancel':host_operation_cancel,'host.operation.logs':host_operation_logs,
         'device.ios.status':ios_status,'device.ios.lan.status':ios_lan_status,'device.ios.syslog':ios_syslog,'device.ios.crashes':ios_crashes,'device.ios.documents':ios_documents,'device.ios.sideloadly.prepare':ios_sideloadly_prepare,'device.ios.sideloadly.installed':ios_sideloadly_installed,'device.ios.install.start':ios_install_start,'device.ios.install.status':ios_install_status,'device.ios.install.readiness':ios_install_readiness,'device.ios.install.lan_readiness':fifa_lan_readiness,'device.ios.install.lan_start':fifa_lan_install_start,'device.ios.install.refresh':ios_install_refresh,'gradle.cache.status':gradle_cache_status,'gradle.cache.request':gradle_cache_request,
         'terminal.run':run_terminal,'terminal.write':terminal_write,'terminal.resize':terminal_resize
     }
@@ -5325,12 +5686,16 @@ def invoke_capability(name: str, arguments: dict):
 
 
 if __name__ == '__main__':
+    import sys
+    if any(x in sys.argv for x in ('--host-ops-approve','--host-ops-install-policy','--host-ops-enable-diagnostics','--host-ops-diagnostic')):
+        host_ops_local_cli();sys.exit(0)
     recover_projects()
     recover_jobs()
     recover_workflows()
     recover_agents()
     fifa_lan_recover()
     threading.Thread(target=execution_worker,daemon=True,name='task-orchestrator').start()
+    threading.Thread(target=host_ops_worker,daemon=True,name='host-operation-worker').start()
     if model_update_policy() is not None:
         threading.Thread(target=model_update_worker,daemon=True,name='model-updater').start()
     from mcp.server.fastmcp import FastMCP

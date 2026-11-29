@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run a second temporary loopback MCP server; never touch real workspace or services."""
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -35,7 +36,7 @@ async def integration(port,root):
                             return result
                     raise TimeoutError(job)
                 info=await call('server_info')
-                assert info['version']=='0.11.15' and info['executable_tasks'],info
+                assert info['version']=='0.11.16' and info['executable_tasks'] and info['host_operation_broker'],info
                 assert len((await session.list_tools()).tools)==44
                 catalog=await call('capability_catalog')
                 assert catalog['contract_version']==1
@@ -47,6 +48,30 @@ async def integration(port,root):
                 for cap in ('device.ios.status','device.ios.install.lan_readiness','gradle.cache.status'):
                     denied=await session.call_tool('invoke_capability',{'name':cap,'arguments':{'project':name}})
                     assert denied.isError, (cap,denied)
+                capabilities={x['name'] for x in catalog['capabilities']}
+                assert {'host.operation.list','host.operation.submit','host.operation.status','host.operation.logs','host.operation.cancel'} <= capabilities
+                assert not {'host.operation.approve','host.operation.install_policy'} & capabilities
+                assert (await invoke('host.operation.list',project=name))['operations']==[]
+                rejected=await session.call_tool('invoke_capability',{'name':'host.operation.submit','arguments':{'project':name,'operation':'smoke'}})
+                assert rejected.isError
+                # Local fixture only: emulate an explicitly reviewed policy outside the project.
+                executable=Path('/usr/bin/printf').resolve()
+                policy={'version':1,'operations':{'smoke':{'project':name,'argv':[str(executable),'HOST_OPERATION_SMOKE\\n'],
+                    'cwd':str(root.parent),'pins':{str(executable):hashlib.sha256(executable.read_bytes()).hexdigest()},
+                    'timeout':10,'approval':'once','output':'reviewed-text'}}}
+                state=root.parent/'state'/'host-operations'
+                state.mkdir(mode=0o700,parents=True,exist_ok=True)
+                fd=os.open(state/'policy.json',os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+                with os.fdopen(fd,'w') as out:json.dump(policy,out)
+                assert (await invoke('host.operation.list',project=name))['operations'][0]['operation']=='smoke'
+                host=await invoke('host.operation.submit',project=name,operation='smoke')
+                for _ in range(40):
+                    host=await invoke('host.operation.status',project=name,job_id=host['id'])
+                    if host['status'] not in {'queued','running'}:break
+                    await asyncio.sleep(.25)
+                assert host['status']=='succeeded' and host['exit_code']==0,host
+                assert (await invoke('host.operation.logs',project=name,job_id=host['id']))['text']=='HOST_OPERATION_SMOKE\n'
+                print('PASS locally approved host recipe -> actual subprocess -> durable MCP result',flush=True)
                 task=await call('create_task',project=name,goal='Implement a new feature',steps=['Python tests','JS tests','Web integration'])
                 files={'app.py':'def add(a,b):\n    return a+b\n',
                        'test_app.py':'import unittest\nfrom app import add\nclass TestAdd(unittest.TestCase):\n    def test_add(self): self.assertEqual(add(2,3),5)\n',
@@ -92,11 +117,11 @@ async def integration(port,root):
                 assert execution['acceptance_evidence']['verify']['exit_code']==0,execution
                 assert (await invoke('task.executions',project=name))['tasks'][0]['id']==executable['id']
                 print('PASS executable task automatically scheduled and accepted through MCP',flush=True)
-                return task['id'],wid,executable['id'],execution['acceptance_evidence']
+                return task['id'],wid,executable['id'],execution['acceptance_evidence'],host['id']
 
 
 async def verify_recovery(port,ids):
-    task_id,wid,executable_id,expected_evidence=ids
+    task_id,wid,executable_id,expected_evidence,host_id=ids
     async with asyncio.timeout(30):
         async with streamablehttp_client(f'http://127.0.0.1:{port}/mcp') as (r,w,_):
             async with ClientSession(r,w) as session:
@@ -110,6 +135,10 @@ async def verify_recovery(port,ids):
                 data=data.get('result',data)
                 assert data['execution']['state']=='SUCCEEDED',data
                 assert data['execution']['acceptance_evidence']==expected_evidence,data
+                result=await session.call_tool('invoke_capability',{'name':'host.operation.logs','arguments':{'project':'UniversalSmoke','job_id':host_id}})
+                assert not result.isError,result
+                data=result.structuredContent or json.loads(result.content[0].text)
+                assert data.get('result',data)['text']=='HOST_OPERATION_SMOKE\n',data
     print('PASS temporary server restart: project, checklist and executable evidence recovered',flush=True)
 
 
