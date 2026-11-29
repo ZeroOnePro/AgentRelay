@@ -38,6 +38,7 @@ Path(sys.argv[1]).write_text("".join(pem), encoding="ascii")
 PY
 fi
 cd -- "$(dirname -- "$0")"
+bash install_zsign.sh
 cargo build --release
 dir=/usr/local/libexec/wsl-dev-harness/fifa-lan
 sudo install -d -o root -g root -m 0755 "$dir"
