@@ -401,4 +401,104 @@ class HarnessTest(unittest.TestCase):
             self.assertEqual(result['log_bytes'],0)
             self.assertIn('Docker exited without emitting output; exit_code=1',s.get_docker_build_status(req['id'])['output'])
 
+
+class HostOperationTests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        root=Path(self.tmp.name);self.workspace=root/'workspace';self.workspace.mkdir()
+        (self.workspace/'demo').mkdir();(self.workspace/'other').mkdir()
+        self.state=root/'state';self.trusted=root/'trusted';self.trusted.mkdir(mode=0o700)
+        self.executable=self.trusted/'approved'
+        self.executable.write_text('#!/bin/sh\nprintf "SYNTHETIC_RESULT\\n"\n');self.executable.chmod(0o700)
+        for name,value in [('ROOT',self.workspace),('STATE',self.state),('PROJECTS',('demo','other'))]:
+            patcher=patch.object(s,name,value);patcher.start();self.addCleanup(patcher.stop)
+        self.entry={'project':'demo','argv':[str(self.executable)],'cwd':str(self.trusted),
+                    'pins':{str(self.executable):hashlib.sha256(self.executable.read_bytes()).hexdigest()},
+                    'timeout':5,'approval':'once','output':'reviewed-text'}
+
+    def install(self,**changes):
+        self.entry.update(changes)
+        s.host_ops_save(s.host_ops_root()/'policy.json',{'version':1,'operations':{'diagnostic':self.entry}})
+
+    def execute(self,job):
+        directory,record=s.host_ops_record(job['id'])
+        self.assertEqual(record['status'],'queued')
+        record['status']='running';s.host_ops_save(directory/'status.json',record)
+        s.host_ops_run(directory,record)
+        return s.host_operation_status('demo',job['id'])
+
+    def test_disabled_and_no_remote_approval_or_arbitrary_argv(self):
+        self.assertEqual([],s.host_operation_list('demo')['operations'])
+        with self.assertRaises(ValueError):s.host_operation_submit('demo','diagnostic')
+        registry=s.capability_registry()
+        self.assertNotIn('host.operation.approve',registry)
+        self.assertNotIn('host.operation.install_policy',registry)
+        self.install()
+        with self.assertRaises(ValueError):
+            s.invoke_capability('host.operation.submit',{'project':'demo','operation':'diagnostic','argv':['echo','unexpected']})
+        with self.assertRaises(ValueError):s.host_operation_submit('other','diagnostic')
+
+    def test_real_local_subprocess_and_durable_result(self):
+        self.install()
+        job=s.host_operation_submit('demo','diagnostic')
+        with self.assertRaises(RuntimeError):s.host_operation_submit('demo','diagnostic')
+        with self.assertRaises(ValueError):s.host_operation_status('other',job['id'])
+        self.assertEqual('succeeded',self.execute(job)['status'])
+        self.assertEqual('SYNTHETIC_RESULT\n',s.host_operation_logs('demo',job['id'])['text'])
+        self.assertEqual(0,s.host_operation_status('demo',job['id'])['exit_code'])
+
+    def test_local_approval_and_status_only(self):
+        self.install(approval='each',output='status')
+        job=s.host_operation_submit('demo','diagnostic')
+        self.assertEqual('awaiting_local_approval',job['status'])
+        s.host_ops_approve_local(job['id'])
+        self.assertEqual('succeeded',self.execute(job)['status'])
+        self.assertEqual('',s.host_operation_logs('demo',job['id'])['text'])
+
+    def test_pin_change_and_project_executable_rejected(self):
+        self.install()
+        job=s.host_operation_submit('demo','diagnostic')
+        self.executable.write_text('#!/bin/sh\nexit 9\n')
+        self.assertEqual('failed',self.execute(job)['status'])
+        with self.assertRaises(ValueError):s.host_operation_submit('demo','diagnostic')
+        self.install(cwd=str(self.workspace/'demo'))
+        with self.assertRaises(ValueError):s.host_operation_submit('demo','diagnostic')
+
+    def test_cancel_pending_and_policy_change(self):
+        self.install()
+        job=s.host_operation_submit('demo','diagnostic')
+        self.assertEqual('cancelled',s.host_operation_cancel('demo',job['id'])['status'])
+        next_job=s.host_operation_submit('demo','diagnostic')
+        self.install(output='status')
+        self.assertEqual('policy_changed',self.execute(next_job)['status'])
+
+    def test_timeout_and_output_limit(self):
+        import hashlib
+        for command,expected in [('sleep 20','timeout'),('head -c 70000 /dev/zero','output_limit')]:
+            self.executable.write_text('#!/bin/sh\n'+command+'\n')
+            self.install(timeout=1,pins={str(self.executable):hashlib.sha256(self.executable.read_bytes()).hexdigest()})
+            job=s.host_operation_submit('demo','diagnostic')
+            result=self.execute(job)
+            self.assertEqual(expected,result['status'])
+            self.assertEqual('',s.host_operation_logs('demo',job['id'])['text'])
+
+    def test_fixed_diagnostics_only_return_safe_metadata(self):
+        from subprocess import CompletedProcess
+        with patch.object(s.shutil,'which',return_value='/usr/bin/docker'),patch.object(s.subprocess,'run',return_value=CompletedProcess([],0,'29.1.3\n','')) as run:
+            self.assertEqual({'docker':'READY','version':'29.1.3'},s.host_ops_diagnostic('docker-status'))
+            self.assertEqual(['--host=unix:///var/run/docker.sock','info','--format','{{.ServerVersion}}'],run.call_args.args[0][1:])
+        for name,value in [('windows-bitlocker',b'{"protection":"On","status":"FullyEncrypted","percentage":100}'),('windows-maintenance',b'{"state":"Ready"}')]:
+            with patch.object(s.subprocess,'run',return_value=CompletedProcess([],0,value,b'')):
+                self.assertIsInstance(s.host_ops_diagnostic(name),dict)
+        with patch.object(s.subprocess,'run',return_value=CompletedProcess([],0,b'{"state":"secret"}',b'')):
+            with self.assertRaises(ValueError):s.host_ops_diagnostic('windows-maintenance')
+        with self.assertRaises(ValueError):s.host_ops_diagnostic('arbitrary')
+
+    def test_symlink_policy_rejected(self):
+        self.install()
+        policy=s.host_ops_root()/'policy.json'
+        original=self.trusted/'policy-copy.json';policy.rename(original);policy.symlink_to(original)
+        with self.assertRaises(OSError):s.host_operation_list('demo')
+
 if __name__=='__main__':unittest.main()
