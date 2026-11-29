@@ -5740,6 +5740,115 @@ def host_ops_diagnostic(name):
         raise ValueError('Unexpected maintenance metadata')
     return data
 
+
+# Local approval binds the exact host and Windows interpreter. These operations
+# never sign, install, pair, restart a running service, alter firewall rules,
+# reset adapters, change service startup types, or elevate privileges.
+FIFA_LAN_HOST_OPS=('fifa-lan-status','fifa-lan-start-services')
+FIFA_LAN_SERVICE_STATES={'Running','Stopped','StartPending','StopPending','ContinuePending','PausePending','Paused','Missing'}
+FIFA_LAN_SERVICE_ACTIONS={'none','started','start_failed'}
+
+def fifa_lan_service_command(repair):
+    if type(repair) is not bool:raise ValueError('Invalid repair mode')
+    return r"""$ErrorActionPreference='Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$result = [ordered]@{}
+foreach($n in @('Apple Mobile Device Service','Bonjour Service')){
+    $s=Get-Service -Name $n -ErrorAction SilentlyContinue
+    $state='Missing'; $action='none'
+    if($null -ne $s){
+        $state=[string]$s.Status
+        if("""+('$true' if repair else '$false')+r""" -and $state -eq 'Stopped'){
+            try {
+                Start-Service -Name $n -ErrorAction Stop
+                $s.Refresh()
+                $state=[string]$s.Status
+                $action='started'
+            } catch {
+                $action='start_failed'
+            }
+        }
+    }
+    $key=if($n -eq 'Bonjour Service'){'bonjour'}else{'apple_mobile_device'}
+    $result[$key]=[ordered]@{state=$state;action=$action}
+}
+$result | ConvertTo-Json -Compress -Depth 3
+"""
+
+def fifa_lan_validate_service_result(data,repair):
+    if not isinstance(data,dict) or set(data)!={'apple_mobile_device','bonjour'}:
+        raise ValueError('Unexpected Windows service metadata')
+    for value in data.values():
+        if not isinstance(value,dict) or set(value)!={'state','action'} or value['state'] not in FIFA_LAN_SERVICE_STATES or value['action'] not in FIFA_LAN_SERVICE_ACTIONS:
+            raise ValueError('Unexpected Windows service result')
+        if not repair and value['action']!='none':raise ValueError('Read-only operation changed service')
+    return data
+
+def host_ops_fifa_lan(name,host,windows_python):
+    if name not in FIFA_LAN_HOST_OPS:raise ValueError('Unknown FIFA operation')
+    host=fifa_lan_host(host)
+    device=ios_policy('fifa16')
+    if device['process']!='fifa':raise ValueError('Exact FIFA device required')
+    tools=fifa_lan_tools(windows_python)
+    repair=name=='fifa-lan-start-services'
+    # The host operation worker serializes its own jobs. Check persisted
+    # installation state as an additional precaution; never stop running services.
+    if not IOS_LOCK.acquire(blocking=False):return {'status':'ios_operation_active'}
+    try:
+        with deployment_admission():
+            records=STATE/'broker-requests'
+            if records.is_symlink():raise ValueError('Unsafe broker state')
+            if records.is_dir():
+                for path in records.glob('*.json'):
+                    record=broker_status_request(path.stem)
+                    if record.get('kind')=='ios_install' and record.get('status') in {'queued','running','installing'}:
+                        return {'status':'ios_install_active'}
+            ps='/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
+            result=subprocess.run([ps,'-NoLogo','-NoProfile','-NonInteractive','-Command',fifa_lan_service_command(repair)],
+                stdin=subprocess.DEVNULL,capture_output=True,timeout=35,check=False)
+            if result.returncode or len(result.stdout)>4096:services={'status':'windows_service_query_failed'}
+            else:services=fifa_lan_validate_service_result(json.loads(result.stdout.decode('utf-8-sig')),repair)
+            config={'host':host}
+            try:
+                with tempfile.TemporaryDirectory(prefix='fifa-lan-host-probe-',dir=STATE) as work:
+                    found=fifa_lan_host_call(device,config,tools,Path(work),lambda stage,data:None,discover=True)
+                connection={'status':'ready','endpoint_changed':found!=host}
+            except FifaLanBlocked as exc:
+                reason=str(exc)
+                connection={'status':reason if reason in FIFA_LAN_ERRORS else 'lan_probe_blocked'}
+            except (OSError,ValueError,KeyError,subprocess.SubprocessError):
+                connection={'status':'lan_worker_failed'}
+            return {'status':'checked','services':services,'connection':connection}
+    finally:IOS_LOCK.release()
+
+def host_ops_enable_fifa_lan(host,windows_python):
+    """Local CLI only: register two fixed operations for the existing FIFA device."""
+    import sys
+    project_root('fifa16')
+    device=ios_policy('fifa16')
+    if device['process']!='fifa':raise ValueError('Exact FIFA device required')
+    host=fifa_lan_host(host)
+    tools=fifa_lan_tools(windows_python)
+    executable=Path(sys.executable).resolve()
+    script=Path(__file__).resolve()
+    if script.is_relative_to(ROOT) or script.is_relative_to(STATE):raise ValueError('Run installed reviewed Harness')
+    # Only the installed, already administrator-controlled LAN worker is run.
+    pins={}
+    for path in (executable,script,tools['host_worker']):
+        with path.open('rb') as stream:pins[str(path)]=hashlib.file_digest(stream,'sha256').hexdigest()
+    entries={}
+    for name in FIFA_LAN_HOST_OPS:
+        entries['fifa16.'+name.removeprefix('fifa-')]={'project':'fifa16',
+          'argv':[str(executable),str(script),'--host-ops-diagnostic',name,'--host',host,'--windows-python',str(tools['windows_python'])],
+          'cwd':str(script.parent),'pins':pins,'timeout':125,'approval':'once','output':'reviewed-text'}
+    with host_ops_locked():
+        policy=host_ops_policy()
+        if any(name in policy for name in entries):raise ValueError('Existing recipe must be reviewed locally; no overwrite')
+        policy.update(entries)
+        host_ops_save(host_ops_root()/'policy.json',{'version':1,'operations':policy})
+    return {'enabled':list(entries)}
+
+
 def host_ops_local_cli():
     import argparse
     parser=argparse.ArgumentParser(description='Local host operation approval, never an MCP action')
@@ -5747,14 +5856,22 @@ def host_ops_local_cli():
     group.add_argument('--host-ops-approve')
     group.add_argument('--host-ops-install-policy',type=Path)
     group.add_argument('--host-ops-enable-diagnostics')
-    group.add_argument('--host-ops-diagnostic',choices=['docker-status','windows-bitlocker','windows-maintenance'])
+    group.add_argument('--host-ops-enable-fifa-lan',action='store_true')
+    group.add_argument('--host-ops-diagnostic',choices=['docker-status','windows-bitlocker','windows-maintenance',*FIFA_LAN_HOST_OPS])
+    parser.add_argument('--host')
+    parser.add_argument('--windows-python')
     args=parser.parse_args()
-    if args.host_ops_approve:
+    fifa=args.host_ops_enable_fifa_lan or args.host_ops_diagnostic in FIFA_LAN_HOST_OPS
+    if fifa != bool(args.host and args.windows_python) or (not fifa and (args.host or args.windows_python)):
+        parser.error('FIFA LAN operations require locally selected --host and --windows-python')
+    if args.host_ops_enable_fifa_lan:
+        print(json.dumps(host_ops_enable_fifa_lan(args.host,args.windows_python)))
+    elif args.host_ops_approve:
         print(json.dumps(host_ops_approve_local(args.host_ops_approve)))
     elif args.host_ops_enable_diagnostics:
         print(json.dumps(host_ops_enable_diagnostics(args.host_ops_enable_diagnostics)))
     elif args.host_ops_diagnostic:
-        print(json.dumps(host_ops_diagnostic(args.host_ops_diagnostic)))
+        print(json.dumps(host_ops_fifa_lan(args.host_ops_diagnostic,args.host,args.windows_python) if fifa else host_ops_diagnostic(args.host_ops_diagnostic)))
     else:
         # Local policy installation cannot be invoked through MCP. The source is
         # a private file explicitly reviewed by the operator; never accept remote text.
@@ -5862,7 +5979,7 @@ def invoke_capability(name: str, arguments: dict):
 
 if __name__ == '__main__':
     import sys
-    if any(x in sys.argv for x in ('--host-ops-approve','--host-ops-install-policy','--host-ops-enable-diagnostics','--host-ops-diagnostic')):
+    if any(x in sys.argv for x in ('--host-ops-approve','--host-ops-install-policy','--host-ops-enable-diagnostics','--host-ops-enable-fifa-lan','--host-ops-diagnostic')):
         host_ops_local_cli();sys.exit(0)
     recover_projects()
     recover_jobs()

@@ -495,6 +495,24 @@ class HostOperationTests(unittest.TestCase):
             with self.assertRaises(ValueError):s.host_ops_diagnostic('windows-maintenance')
         with self.assertRaises(ValueError):s.host_ops_diagnostic('arbitrary')
 
+
+    def test_fifa_lan_fixed_commands_and_public_result(self):
+        status=s.fifa_lan_service_command(False)
+        repair=s.fifa_lan_service_command(True)
+        self.assertIn("if($false -and",status)
+        self.assertIn("if($true -and",repair)
+        self.assertIn("Start-Service -Name $n",repair)
+        for forbidden in ("Restart-Service","Stop-Service","Set-Service","Disable-NetAdapter","Set-NetFirewallProfile","RunAs","netsh"):
+            self.assertNotIn(forbidden,repair)
+        valid={"apple_mobile_device":{"state":"Running","action":"none"},"bonjour":{"state":"Stopped","action":"none"}}
+        self.assertEqual(s.fifa_lan_validate_service_result(valid,False),valid)
+        changed={**valid,"bonjour":{"state":"Running","action":"started"}}
+        self.assertEqual(s.fifa_lan_validate_service_result(changed,True),changed)
+        with self.assertRaises(ValueError):s.fifa_lan_validate_service_result(changed,False)
+        with self.assertRaises(ValueError):s.fifa_lan_validate_service_result({**valid,"raw":"private"},True)
+        self.assertNotIn("host.operation.enable_fifa_lan",s.capability_registry())
+        with self.assertRaises(ValueError):s.host_ops_fifa_lan("arbitrary","172.30.1.30","/tmp/not-python")
+
     def test_symlink_policy_rejected(self):
         self.install()
         policy=s.host_ops_root()/'policy.json'
