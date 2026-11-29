@@ -5835,8 +5835,8 @@ def host_ops_fifa_lan(name,host,windows_python):
             return {'status':'checked','services':services,'connection':connection}
     finally:IOS_LOCK.release()
 
-def host_ops_enable_fifa_lan(host,windows_python):
-    """Local CLI only: register two fixed operations for the existing FIFA device."""
+def host_ops_fifa_lan_entries(host,windows_python):
+    """Construct fixed recipes from the installed, locally selected tools."""
     import sys
     project_root('fifa16')
     device=ios_policy('fifa16')
@@ -5855,12 +5855,43 @@ def host_ops_enable_fifa_lan(host,windows_python):
         entries['fifa16.'+name.removeprefix('fifa-')]={'project':'fifa16',
           'argv':[str(executable),str(script),'--host-ops-diagnostic',name,'--host',host,'--windows-python',str(tools['windows_python'])],
           'cwd':str(script.parent),'pins':pins,'timeout':125,'approval':'once','output':'reviewed-text'}
+    return entries
+
+
+def host_ops_enable_fifa_lan(host,windows_python):
+    """Local CLI only: register two fixed operations for the existing FIFA device."""
+    entries=host_ops_fifa_lan_entries(host,windows_python)
     with host_ops_locked():
         policy=host_ops_policy()
-        if any(name in policy for name in entries):raise ValueError('Existing recipe must be reviewed locally; no overwrite')
+        if any(name in policy for name in entries):raise ValueError('Existing recipe must be reviewed locally; use --host-ops-review-fifa-lan')
         policy.update(entries)
         host_ops_save(host_ops_root()/'policy.json',{'version':1,'operations':policy})
     return {'enabled':list(entries)}
+
+
+def host_ops_review_fifa_lan(host,windows_python):
+    """Local interactive reapproval only; show changes and preserve other operations."""
+    import sys
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise ValueError('Local interactive review required')
+    entries=host_ops_fifa_lan_entries(host,windows_python)
+    with host_ops_locked():
+        policy=host_ops_policy()
+        previous={name:policy.get(name) for name in entries}
+    if any(not isinstance(entry,dict) or entry.get('project')!='fifa16' for entry in previous.values()):
+        raise ValueError('Both existing FIFA recipes required; no partial replacement')
+    if previous==entries:return {'status':'unchanged','operations':list(entries)}
+    print(json.dumps({'previous':previous,'proposed':entries},indent=2,sort_keys=True))
+    print('Review the changed executable and worker source locally before approving. Other recipes will be preserved.')
+    if input('Type REVIEW FIFA LAN to approve these exact recipes: ')!='REVIEW FIFA LAN':
+        return {'status':'declined'}
+    with host_ops_locked():
+        policy=host_ops_policy()
+        if {name:policy.get(name) for name in entries}!=previous or host_ops_fifa_lan_entries(host,windows_python)!=entries:
+            raise ValueError('Policy or tools changed during review; no update')
+        policy.update(entries)
+        host_ops_save(host_ops_root()/'policy.json',{'version':1,'operations':policy})
+    return {'status':'reviewed','operations':list(entries)}
 
 
 def host_ops_local_cli():
@@ -5871,15 +5902,18 @@ def host_ops_local_cli():
     group.add_argument('--host-ops-install-policy',type=Path)
     group.add_argument('--host-ops-enable-diagnostics')
     group.add_argument('--host-ops-enable-fifa-lan',action='store_true')
+    group.add_argument('--host-ops-review-fifa-lan',action='store_true')
     group.add_argument('--host-ops-diagnostic',choices=['docker-status','windows-bitlocker','windows-maintenance',*FIFA_LAN_HOST_OPS])
     parser.add_argument('--host')
     parser.add_argument('--windows-python')
     args=parser.parse_args()
-    fifa=args.host_ops_enable_fifa_lan or args.host_ops_diagnostic in FIFA_LAN_HOST_OPS
+    fifa=args.host_ops_enable_fifa_lan or args.host_ops_review_fifa_lan or args.host_ops_diagnostic in FIFA_LAN_HOST_OPS
     if fifa != bool(args.host and args.windows_python) or (not fifa and (args.host or args.windows_python)):
         parser.error('FIFA LAN operations require locally selected --host and --windows-python')
     if args.host_ops_enable_fifa_lan:
         print(json.dumps(host_ops_enable_fifa_lan(args.host,args.windows_python)))
+    elif args.host_ops_review_fifa_lan:
+        print(json.dumps(host_ops_review_fifa_lan(args.host,args.windows_python)))
     elif args.host_ops_approve:
         print(json.dumps(host_ops_approve_local(args.host_ops_approve)))
     elif args.host_ops_enable_diagnostics:
@@ -6068,7 +6102,7 @@ def invoke_capability(name: str, arguments: dict):
 
 if __name__ == '__main__':
     import sys
-    if any(x in sys.argv for x in ('--host-ops-approve','--host-ops-install-policy','--host-ops-enable-diagnostics','--host-ops-enable-fifa-lan','--host-ops-diagnostic')):
+    if any(x in sys.argv for x in ('--host-ops-approve','--host-ops-install-policy','--host-ops-enable-diagnostics','--host-ops-enable-fifa-lan','--host-ops-review-fifa-lan','--host-ops-diagnostic')):
         host_ops_local_cli();sys.exit(0)
     recover_projects()
     recover_jobs()
