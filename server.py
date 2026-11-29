@@ -4013,6 +4013,124 @@ def host_read(project: str,root: str,path: str):
     audit('host_read',project=project,root=root,path=path)
     return {'path':path,'sha256':digest(data),'text':data.decode('utf-8')}
 
+
+# Local opt-in Windows read-only jobs. The Windows worker, not the MCP
+# server, executes fixed operations. Never accept a remote command string.
+WINDOWS_JOB_MUTATIONS = {'remove_bonjour_print_services','remove_usbipd'}
+WINDOWS_JOB_OPS = {'disk_usage','task_summary','package_inventory'} | WINDOWS_JOB_MUTATIONS
+WINDOWS_JOB_TERMINAL = {'SUCCEEDED','FAILED','TIMED_OUT','CANCELLED'}
+
+def _host_text_page(data, offset, limit, expected_sha256):
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 16000:
+        raise ValueError('Invalid text page')
+    sha=hashlib.sha256(data).hexdigest()
+    if (offset and not expected_sha256) or (expected_sha256 and expected_sha256!=sha):
+        raise ValueError('Text changed or continuation digest missing')
+    encoding='utf-16' if data.startswith((b'\xff\xfe',b'\xfe\xff')) else 'utf-8-sig'
+    content=data.decode(encoding)
+    if '\0' in content or offset>len(content):raise ValueError('Binary text or invalid offset')
+    end=min(offset+limit,len(content))
+    return {'text':content[offset:end],'sha256':sha,'next_offset':end,'eof':end==len(content),'encoding':encoding,'bytes':len(data)}
+
+def host_read_page(project: str,root: str,path: str,offset: int=0,limit: int=12000,expected_sha256: str=''):
+    """Read a bounded UTF-8/UTF-16 text page; continuation requires the original digest."""
+    parts=broker_path_parts(path);broker_file_name(parts[-1],True)
+    with broker_host_dir(project,root,parts[:-1]) as fd,broker_open_read(fd,parts[-1]) as source:
+        data=source.read(16*1024*1024+1)
+    if len(data)>16*1024*1024:raise ValueError('Text exceeds 16 MiB paging limit')
+    result=_host_text_page(data,offset,limit,expected_sha256)
+    audit('host_read_page',project=project,root=root,path=path)
+    return result
+
+@contextlib.contextmanager
+def windows_job_root(project):
+    project_root(project)
+    p=STATE/'windows-jobs-policy.json'
+    if p.is_symlink() or not p.is_file() or p.stat().st_size>4096 or p.stat().st_mode&0o077:
+        raise ValueError('Windows job runner requires private local opt-in policy')
+    cfg=json.loads(p.read_text())
+    if type(cfg) is not dict or set(cfg)!={'path','identity','projects'} or project not in cfg['projects']:
+        raise ValueError('Windows jobs not approved for project')
+    root=Path(cfg['path'])
+    if not root.is_absolute():raise ValueError('Invalid Windows job root')
+    # Never expose the worker spool via the general-purpose host file broker.
+    for entry in broker_policy()['roots'].values():
+        other=Path(entry['path']).resolve()
+        current=root.resolve()
+        if current==other or current in other.parents or other in current.parents:
+            raise ValueError('Windows job root overlaps general host broker')
+    with broker_dir(root) as fd:
+        st=os.fstat(fd)
+        if [st.st_dev,st.st_ino]!=cfg['identity']:raise ValueError('Windows job root changed')
+        yield fd
+
+@contextlib.contextmanager
+def windows_job_dir(project,job_id):
+    if not re.fullmatch(r'[0-9a-f]{32}',job_id):raise ValueError('Invalid Windows job ID')
+    with windows_job_root(project) as root:
+        fd=os.open(job_id,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=root)
+        try:
+            if os.fstat(root).st_dev!=os.fstat(fd).st_dev:raise ValueError('Nested mount denied')
+            with broker_open_read(fd,'status.json') as src:data=src.read(32769)
+            if len(data)>32768:raise ValueError('Invalid Windows job record')
+            record=json.loads(data)
+            if record.get('id')!=job_id or record.get('project')!=project or record.get('operation') not in WINDOWS_JOB_OPS:
+                raise ValueError('Windows job does not belong to project')
+            yield fd,record
+        finally:os.close(fd)
+
+def windows_job_submit(project: str,operation: str,timeout_seconds: int=60):
+    """Queue a fixed Windows job; package mutations require explicit local approval."""
+    if operation not in WINDOWS_JOB_OPS or type(timeout_seconds) is not int or not 1<=timeout_seconds<=120:
+        raise ValueError('Windows operation or timeout denied')
+    import io
+    job_id=uuid.uuid4().hex
+    record={'id':job_id,'project':project,'operation':operation,'state':'APPROVAL_REQUIRED' if operation in WINDOWS_JOB_MUTATIONS else 'QUEUED','timeout_seconds':timeout_seconds,'created_at':time.time()}
+    data=json.dumps(record).encode()
+    with deployment_admission(),BROKER_LOCK,windows_job_root(project) as root:
+        if len(os.listdir(root))>=128:raise ValueError('Windows job retention limit; local maintenance required')
+        os.mkdir(job_id,0o700,dir_fd=root)
+        fd=os.open(job_id,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=root)
+        try:broker_copy(io.BytesIO(data),fd,'status.json',digest(data))
+        finally:os.close(fd)
+    audit('windows_job_submit',project=project,job_id=job_id,operation=operation)
+    return record
+
+def windows_job_status(project: str,job_id: str):
+    """Read durable native worker state and completion event; never run a command."""
+    with windows_job_dir(project,job_id) as (_,record):return record
+
+def windows_job_wait(project: str,job_id: str,timeout_seconds: int=10):
+    """Wait at most 15 seconds for the native Windows job to finish."""
+    if type(timeout_seconds) is not int or not 0<=timeout_seconds<=15:raise ValueError('Wait must be 0-15 seconds')
+    deadline=time.monotonic()+timeout_seconds
+    while True:
+        record=windows_job_status(project,job_id)
+        if record['state'] in WINDOWS_JOB_TERMINAL or record['state']=='APPROVAL_REQUIRED' or time.monotonic()>=deadline:return record
+        time.sleep(min(0.2,max(0,deadline-time.monotonic())))
+
+def windows_job_cancel(project: str,job_id: str):
+    """Request cancellation of one owned read-only Windows job."""
+    with deployment_admission(),BROKER_LOCK,windows_job_dir(project,job_id) as (fd,record):
+        if record['state'] not in WINDOWS_JOB_TERMINAL:
+            try:
+                raw=os.open('cancel',os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600,dir_fd=fd)
+                os.close(raw)
+            except FileExistsError:pass
+    audit('windows_job_cancel',project=project,job_id=job_id)
+    return windows_job_status(project,job_id)
+
+def windows_job_logs(project: str,job_id: str,offset: int=0,limit: int=12000,expected_sha256: str=''):
+    """Read bounded output pages after native job completion."""
+    with windows_job_dir(project,job_id) as (fd,record):
+        if record['state'] not in WINDOWS_JOB_TERMINAL:raise ValueError('Windows job not terminal')
+        try:
+            with broker_open_read(fd,'output.log') as src:data=src.read(2*1024*1024+1)
+        except FileNotFoundError:data=b''
+    if len(data)>2*1024*1024:raise ValueError('Windows job log limit exceeded')
+    return _host_text_page(data,offset,limit,expected_sha256)
+
+
 def host_create(project: str,root: str,path: str,text: str):
     """Create a new text file only; never overwrite an existing Windows file."""
     import io
@@ -5200,7 +5318,7 @@ def capability_registry():
         'file.apply':apply_changes,'file.mkdir':make_directory,'file.delete':delete_file,'file.move':move_file,
         'job.file':read_job_file,'job.apply':apply_job_changes,'git.inspect':git_inspect,'git.commit':git_commit_branch,
         'artifact.inspect':inspect_artifact,'artifact.export':export_artifact,
-        'broker.status':broker_status,'broker.request_status':broker_status_request,'host.list':host_list,'host.inspect':host_inspect,'host.read':host_read,'host.create':host_create,'host.import':host_import,'host.export':host_export,'job.run_with_host_inputs':run_with_host_inputs,'host.request':host_request,'host.replace_request':host_replace_request,'git.conflicts':git_conflicts,'git.resolve_request':git_resolve_request,'git.remote.refs':git_remote_refs,'git.remote.fetch':git_remote_fetch,'git.remote.drift':git_remote_drift,'git.remote.request':git_remote_request,
+        'broker.status':broker_status,'broker.request_status':broker_status_request,'host.list':host_list,'host.inspect':host_inspect,'host.read':host_read,'host.read_page':host_read_page,'windows.job.submit':windows_job_submit,'windows.job.status':windows_job_status,'windows.job.wait':windows_job_wait,'windows.job.cancel':windows_job_cancel,'windows.job.logs':windows_job_logs,'host.create':host_create,'host.import':host_import,'host.export':host_export,'job.run_with_host_inputs':run_with_host_inputs,'host.request':host_request,'host.replace_request':host_replace_request,'git.conflicts':git_conflicts,'git.resolve_request':git_resolve_request,'git.remote.refs':git_remote_refs,'git.remote.fetch':git_remote_fetch,'git.remote.drift':git_remote_drift,'git.remote.request':git_remote_request,
         'docker.request':request_docker_build,'docker.status':get_docker_build_status,
         'device.ios.status':ios_status,'device.ios.lan.status':ios_lan_status,'device.ios.syslog':ios_syslog,'device.ios.crashes':ios_crashes,'device.ios.documents':ios_documents,'device.ios.sideloadly.prepare':ios_sideloadly_prepare,'device.ios.sideloadly.installed':ios_sideloadly_installed,'device.ios.install.start':ios_install_start,'device.ios.install.status':ios_install_status,'device.ios.install.readiness':ios_install_readiness,'device.ios.install.lan_readiness':fifa_lan_readiness,'device.ios.install.lan_start':fifa_lan_install_start,'device.ios.install.refresh':ios_install_refresh,'gradle.cache.status':gradle_cache_status,'gradle.cache.request':gradle_cache_request,
         'terminal.run':run_terminal,'terminal.write':terminal_write,'terminal.resize':terminal_resize
