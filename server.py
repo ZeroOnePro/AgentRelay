@@ -4884,7 +4884,8 @@ FIFA_LAN_ERRORS = {'existing_fifa_app_required', 'installed_signing_identity_una
                    'installed_signing_identity_unverified', 'installed_data_container_unverified',
                    'invalid_signed_ipa', 'invalid_signed_ipa_identity', 'data_container_identity_changed',
                    'installed_version_unverified', 'pymobiledevice3_version_mismatch',
-                   'transferred_bytes_hash_mismatch', 'lan_operation_failed', 'registered_lan_device_unreachable'}
+                   'transferred_bytes_hash_mismatch', 'lan_operation_failed', 'registered_lan_device_unreachable',
+                   'registered_lan_pair_record_missing', 'registered_lan_pair_record_unavailable'}
 
 
 class FifaLanBlocked(ValueError):
