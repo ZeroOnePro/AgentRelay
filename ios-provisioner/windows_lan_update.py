@@ -137,6 +137,16 @@ def verify_update(app, container, original_container, expected):
         raise UpdateStopped("installed_version_unverified")
 
 
+async def require_registered_pair_record(request, known_records):
+    # Match the pinned SDK lookup, without returning or logging any record data.
+    try:
+        records = await asyncio.wait_for(known_records(request["udid"], None), timeout=5)
+    except (OSError, TimeoutError):
+        raise UpdateStopped("registered_lan_pair_record_unavailable") from None
+    if not records:
+        raise UpdateStopped("registered_lan_pair_record_missing")
+
+
 async def find_registered_endpoint(request, connect, browse, network_errors):
     """Read-only local enrollment probe: no subnet scan, no new pairing."""
     try:
@@ -168,13 +178,14 @@ async def execute(request):
     validate_request(request)
     if importlib.metadata.version("pymobiledevice3") != CLIENT_VERSION:
         raise UpdateStopped("pymobiledevice3_version_mismatch")
-    from pymobiledevice3.lockdown import create_using_mobdev2, get_mobdev2_lockdowns
+    from pymobiledevice3.lockdown import create_using_mobdev2, get_mobdev2_lockdowns, _known_lockdown_pair_records
     from pymobiledevice3.exceptions import NoDeviceConnectedError, NotPairedError, DeviceNotFoundError
     from pymobiledevice3.services.afc import AfcService
     from pymobiledevice3.services.installation_proxy import InstallationProxyService
 
     emit("CHECKING_DEVICE")
     if request["action"] == "discover":
+        await require_registered_pair_record(request, _known_lockdown_pair_records)
         host, client = await find_registered_endpoint(request, create_using_mobdev2, get_mobdev2_lockdowns,
             (OSError, TimeoutError, NoDeviceConnectedError, NotPairedError, DeviceNotFoundError))
         async with client:

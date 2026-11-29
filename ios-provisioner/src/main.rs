@@ -47,7 +47,16 @@ fn login_failure(report: rootcause::Report) -> String {
     let mut rate_limited = false;
     let mut detail = "unspecified";
     let mut apple_code = None;
+    let mut http_status = None;
+    let mut transport = "unspecified";
     for cause in report.iter_reports() {
+        if let Some(err) = cause.downcast_current_context::<reqwest::Error>() {
+            if let Some(status) = err.status() { http_status = Some(status.as_u16()); }
+            else if err.is_timeout() { transport = "timeout"; }
+            else if err.is_connect() { transport = "connect"; }
+            else if err.is_decode() { transport = "decode"; }
+            else if err.is_request() { transport = "request"; }
+        }
         if let Some(isideload::SideloadError::AuthWithMessage(code, _)) =
             cause.downcast_current_context::<isideload::SideloadError>()
         {
@@ -85,13 +94,12 @@ fn login_failure(report: rootcause::Report) -> String {
             _ => {}
         }
     }
-    if rate_limited {
+    if rate_limited || http_status == Some(429) {
         return "Apple authentication rate limited (HTTP 429); stop until server permits; no automatic retry".into();
     }
-    match apple_code {
-        Some(code) => format!("Apple authentication failed; stage={stage}; detail={detail}; Apple error code={code}; no automatic retry"),
-        None => format!("Apple authentication failed; stage={stage}; detail={detail}; no typed Apple error code; no automatic retry"),
-    }
+    let code = apple_code.map(|v| format!("Apple error code={v}")).unwrap_or_else(|| "no typed Apple error code".into());
+    let http = http_status.map(|v| format!("HTTP {v}")).unwrap_or_else(|| format!("transport={transport}"));
+    format!("Apple authentication failed; stage={stage}; detail={detail}; {http}; {code}; no automatic retry")
 }
 
 #[tokio::main]
@@ -199,6 +207,27 @@ mod auth_diagnostic_tests {
         let result = login_failure(report.into());
         assert!(result.contains("Apple error code=-21669"), "{result}");
         assert!(!result.contains("PRIVATE RESPONSE"));
+    }
+    #[tokio::test]
+    async fn http_status_report_excludes_url_and_body() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut buffer = [0; 4096];
+            let _ = stream.read(&mut buffer);
+            stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nPRIVATE BODY").unwrap();
+        });
+        let response = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build().unwrap()
+            .get(format!("http://{addr}/PRIVATE_PATH")).send().await.unwrap();
+        let err = response.error_for_status().unwrap_err();
+        worker.join().unwrap();
+        let result = login_failure(rootcause::report!(err));
+        assert!(result.contains("HTTP 401"), "{result}");
+        assert!(!result.contains("PRIVATE"));
     }
     #[test]
     fn rate_limit_stops() {

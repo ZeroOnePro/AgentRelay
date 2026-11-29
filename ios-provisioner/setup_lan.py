@@ -50,19 +50,24 @@ def enroll(args):
         "anisette": args.anisette,
         "tool_hashes": server.ios_install_fingerprint(tools.values()),
     }
-    args.stage = "Windows LAN pairing and existing FIFA app"
-    with tempfile.TemporaryDirectory(prefix="fifa-lan-enroll-", dir=server.STATE) as work:
-        config['host'] = server.fifa_lan_host_call(registered, config, tools, Path(work), lambda stage, data: None, discover=True)
     args.stage = "local Apple sign-in and provisioning"
-    if input("Enable automatic FIFA16 updates over this paired LAN connection? Type ENABLE: ") != "ENABLE":
+    if input("Prepare signing and enable FIFA16 LAN updates only after device verification? Type ENABLE: ") != "ENABLE":
         return False
     config["account"] = input("Apple ID (local terminal): ").strip()
     if "@" not in config["account"] or len(config["account"]) > 254:
         raise ValueError("Valid Apple ID required")
     try:
         server.fifa_lan_material(registered, config, tools)
+        print("Verified cached Apple signing material; no Apple login required.")
     except (OSError, ValueError, subprocess.SubprocessError):
         server.fifa_lan_material(registered, config, tools, "login")
+        print("Apple signing material verified and cached.")
+    # Signing material is cached separately. An intermittent LAN outage must
+    # not force another login. No install policy is published until the exact
+    # existing application and paired device have been verified.
+    args.stage = "Windows LAN pairing and existing FIFA app"
+    with tempfile.TemporaryDirectory(prefix="fifa-lan-enroll-", dir=server.STATE) as work:
+        config['host'] = server.fifa_lan_host_call(registered, config, tools, Path(work), lambda stage, data: None, discover=True)
     if server.ios_install_fingerprint(tools.values()) != config["tool_hashes"]:
         raise ValueError("Local tool changed during setup")
     # The exact application identity, paired device, and signing inputs have
@@ -105,6 +110,8 @@ def main():
             "Windows LAN operation failed or was interrupted",
             "Windows LAN worker has no verified completion receipt",
             "registered_lan_device_unreachable",
+            "registered_lan_pair_record_missing",
+            "registered_lan_pair_record_unavailable",
             "existing_fifa_app_required",
             "installed_signing_identity_unverified",
             "installed_data_container_unverified",
