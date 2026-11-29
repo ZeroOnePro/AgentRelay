@@ -47,6 +47,22 @@ class LanWorkerTest(unittest.TestCase):
             if False: yield
         self.assertEqual(asyncio.run(w.find_registered_endpoint(req,direct,never,(TimeoutError,))), (req["host"],right))
 
+    def test_registered_pair_record_missing_and_available(self):
+        request = {"udid": "A" * 40}
+        async def missing(udid, folder):
+            self.assertEqual(udid, request["udid"])
+            self.assertIsNone(folder)
+            return []
+        async def available(udid, folder):
+            return [{"HostID": "synthetic"}]
+        async def unavailable(udid, folder):
+            raise TimeoutError()
+        with self.assertRaisesRegex(w.UpdateStopped, "registered_lan_pair_record_missing"):
+            asyncio.run(w.require_registered_pair_record(request, missing))
+        with self.assertRaisesRegex(w.UpdateStopped, "registered_lan_pair_record_unavailable"):
+            asyncio.run(w.require_registered_pair_record(request, unavailable))
+        self.assertIsNone(asyncio.run(w.require_registered_pair_record(request, available)))
+
     def test_identity_and_data_container_required(self):
         container = "/var/mobile/Containers/Data/Application/" + "01234567-89ab-cdef-0123-456789abcdef"
         app = {"CFBundleIdentifier": w.BUNDLE, "ApplicationIdentifier": w.APP_ID, "Container": "/private" + container,
