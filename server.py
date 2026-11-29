@@ -213,7 +213,7 @@ def deployment_activity():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.13', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.14', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -4604,11 +4604,14 @@ def ios_install_progress(record,stage,percent=None,**extra):
     record.update(status='running',stage=stage,percent=percent,updated_at=time.time(),**extra)
     broker_save(record)
 
-def ios_install_run_tool(argv,work,seconds,on_output,env=None):
+def ios_install_run_tool(argv,work,seconds,on_output,env=None,payload=None):
     # Do not persist or return tool stdout; only parsed stage and percentages.
-    proc=subprocess.Popen(argv,cwd=work,env=env if env is not None else {**ENV,'HOME':str(work)},stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True,umask=0o077)
+    proc=subprocess.Popen(argv,cwd=work,env=env if env is not None else {**ENV,'HOME':str(work)},stdin=subprocess.PIPE if payload is not None else subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True,umask=0o077)
     end=time.monotonic()+seconds;tail=b''
     try:
+        if payload is not None:
+            if len(payload)>4096:raise ValueError('iOS worker request too large')
+            with proc.stdin as stream:stream.write(payload)
         while True:
             left=end-time.monotonic()
             if left<=0:raise TimeoutError('iOS tool timeout')
@@ -4698,12 +4701,313 @@ def ios_install_worker(record):
             with LOCK:IOS_INSTALL_ACTIVE=False
             IOS_LOCK.release()
 
+
+FIFA_LAN_ROOT = Path('/usr/local/libexec/wsl-dev-harness/fifa-lan')
+FIFA_LAN_REQUEST = re.compile(r'HarnessOutputs/FIFA16_Offline_Test([0-9]+)[A-Za-z0-9_.-]*\.ipa')
+FIFA_LAN_PROGRESS = {'CHECKING_DEVICE', 'TRANSFERRING', 'INSTALLING', 'VERIFYING_INSTALLATION', 'READY', 'COMPLETED', 'BLOCKED', 'FAILED'}
+FIFA_LAN_ERRORS = {'existing_fifa_app_required', 'installed_signing_identity_unavailable',
+                   'installed_signing_identity_unverified', 'installed_data_container_unverified',
+                   'invalid_signed_ipa', 'invalid_signed_ipa_identity', 'data_container_identity_changed',
+                   'installed_version_unverified', 'pymobiledevice3_version_mismatch',
+                   'transferred_bytes_hash_mismatch', 'lan_operation_failed'}
+
+
+class FifaLanBlocked(ValueError):
+    pass
+
+
+def fifa_lan_host(address):
+    import ipaddress
+    ip = ipaddress.IPv4Address(address)
+    if not any(ip in ipaddress.IPv4Network(net) for net in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')):
+        raise ValueError('Private IPv4 address required')
+    return str(ip)
+
+
+def fifa_lan_tools(windows_python):
+    python = Path(windows_python)
+    if not python.is_absolute() or not python.is_relative_to('/mnt/c') or python.name.lower() != 'python.exe' or python.resolve(strict=True) != python:
+        raise ValueError('Locally installed Windows Python required')
+    directory = FIFA_LAN_ROOT
+    tools = {'windows_python': python, 'host_worker': directory/'windows_lan_update.py',
+             'prepare': directory/'prepare.py', 'verify': directory/'verify.py',
+             'provider': directory/'harness-ios-provisioner', 'apple_ca': directory/'apple-ca.pem',
+             'zsign': Path('/usr/local/bin/zsign')}
+    for name, path in tools.items():
+        if any(p.is_symlink() for p in (path, *path.parents)) or not path.is_file():
+            raise ValueError('A required local FIFA tool is missing')
+        info = path.stat()
+        if name != 'windows_python' and (info.st_uid != 0 or info.st_mode & 0o022):
+            raise ValueError('FIFA tools must be controlled by the local administrator')
+        if not 0 < info.st_size <= 200_000_000:
+            raise ValueError('Unexpected local FIFA tool size')
+    return tools
+
+
+def fifa_lan_configured():
+    path = ios_install_policy_path()
+    if not path.exists() and not path.is_symlink():
+        return False
+    return json.loads(ios_install_secure_file(path, 4096).read_text()).get('provider') == 'fifa-lan'
+
+
+def fifa_lan_policy():
+    path = ios_install_policy_path()
+    if not path.is_file() and not path.is_symlink():
+        raise FifaLanBlocked('Local FIFA LAN setup required')
+    config = json.loads(ios_install_secure_file(path, 4096).read_text())
+    registered = ios_policy('fifa16')
+    if (config.get('provider') != 'fifa-lan' or config.get('identity') != registered['identity']
+            or config.get('device_hash') != digest(registered['udid'].encode())
+            or config.get('bundle') != FIFA_DIAGNOSTIC_BUNDLE or config.get('team') != FIFA_APPLE_TEAM
+            or registered['process'] != 'fifa'):
+        raise FifaLanBlocked('Local FIFA LAN approval required')
+    config['host'] = fifa_lan_host(config['host'])
+    tools = fifa_lan_tools(config['windows_python'])
+    if ios_install_fingerprint(tools.values()) != config.get('tool_hashes'):
+        raise FifaLanBlocked('Local FIFA LAN executable or trust material changed')
+    return registered, config, tools
+
+
+def fifa_lan_wslpath(path):
+    value = subprocess.check_output(['/usr/bin/wslpath', '-w', str(path)], env={**ENV, 'WSL_INTEROP': os.environ.get('WSL_INTEROP', '')}, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, text=True).strip()
+    if not value or len(value) > 2048 or any(ch in value for ch in '\r\n\0'):
+        raise ValueError('Windows path conversion failed')
+    return value
+
+
+def fifa_lan_win_env():
+    return {**ENV, **{key: os.environ[key] for key in ('WSL_INTEROP', 'WSL_DISTRO_NAME') if key in os.environ}}
+
+
+def fifa_lan_host_call(device, config, tools, work, on_progress, package=None, package_hash=None):
+    command = [str(tools['windows_python']), '-I', '-u', fifa_lan_wslpath(tools['host_worker'])]
+    payload = {'action': 'inspect', 'host': config['host'], 'udid': device['udid']}
+    if package is not None:
+        payload.update(action='upgrade', ipa=fifa_lan_wslpath(package), sha256=package_hash)
+    final = {}
+
+    def parse(line):
+        try:
+            data = json.loads(line)
+        except ValueError:
+            return
+        if not isinstance(data, dict) or data.get('stage') not in FIFA_LAN_PROGRESS:
+            return
+        stage = data['stage']
+        if stage in ('COMPLETED', 'READY', 'BLOCKED', 'FAILED'):
+            final.clear()
+            final.update(data)
+        else:
+            on_progress(stage, data)
+
+    rc = ios_install_run_tool(command, work, 1810 if package else 55, parse, env=fifa_lan_win_env(),
+                              payload=json.dumps(payload).encode())
+    if rc != 0:
+        reason = final.get('reason')
+        if final.get('stage') == 'BLOCKED' and reason in FIFA_LAN_ERRORS:
+            raise FifaLanBlocked(reason)
+        raise ValueError('Windows LAN operation failed or was interrupted')
+    if not package and final.get('stage') == 'READY':
+        return
+    if package and final == {'stage': 'COMPLETED', 'upgrade_confirmed': True, 'data_container_preserved': True}:
+        return
+    raise ValueError('Windows LAN worker has no verified completion receipt')
+
+
+def fifa_lan_material(device, config, tools, mode=''):
+    command = ['/usr/bin/python3', str(tools['prepare']), '--udid', device['udid'], '--apple-ca', str(tools['apple_ca'])]
+    if mode:
+        command += ['--'+mode, '--account', config['account'], '--anisette', config['anisette'], '--provider', str(tools['provider'])]
+    env = {**ENV, 'HOME': str(Path.home()), 'PYTHONNOUSERSITE': '1'}
+    env.update({k: os.environ[k] for k in ('DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR') if k in os.environ})
+    if mode == 'login':
+        subprocess.run(command, env=env, check=True, timeout=360)
+        return fifa_lan_material(device, config, tools)
+    result = subprocess.run([*command, '--result-json'], env=env, check=True, timeout=360,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if not result.stdout.strip() or len(result.stdout) > 4096:
+        raise FifaLanBlocked('Unexpected provisioner output')
+    root = Path.home()/'.local/state/harness-fifa-provisioner'
+    pointer = json.loads(result.stdout.splitlines()[-1])
+    if not isinstance(pointer, dict) or not re.fullmatch(r'validated-[A-Za-z0-9_-]{8,40}', pointer.get('generation', '')):
+        raise FifaLanBlocked('Validated Apple signing material unavailable')
+    generation = root/pointer['generation']
+    return [ios_install_secure_file(generation/name) for name in IOS_SIGNING_NAMES]
+
+
+def fifa_lan_install_progress(record, stage, **details):
+    record.update(stage=stage, percent=details.pop('percent', None), updated_at=time.time(), **details)
+    broker_save(record)
+
+
+def fifa_lan_view(record):
+    try:
+        _, _, tools = fifa_lan_policy()
+        subprocess.Popen([str(tools['windows_python']), '-I', fifa_lan_wslpath(tools['host_worker']),
+                          '--view', fifa_lan_wslpath(broker_request_path(record['id']))],
+                         env=fifa_lan_win_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        record['progress_window'] = 'launch_failed'
+        broker_save(record)
+
+
+def fifa_lan_install_worker(record, registered, config, tools):
+    global IOS_INSTALL_ACTIVE
+    try:
+        fifa_lan_view(record)
+        fifa_lan_install_progress(record, 'VERIFYING_IPA')
+        if shutil.disk_usage(STATE).free < 8_000_000_000:
+            raise FifaLanBlocked('Insufficient signing workspace space')
+        with tempfile.TemporaryDirectory(prefix='fifa-lan-install-', dir=STATE) as scratch:
+            import zipfile
+            work = Path(scratch)
+            source, signed = work/'input.ipa', work/'signed.ipa'
+            parts = broker_path_parts(record['path'])
+            with broker_host_dir('fifa16', 'desktop', parts[:-1]) as fd, broker_open_read(fd, parts[-1]) as src, broker_dir(work) as dest:
+                broker_copy(src, dest, source.name, record['sha256'])
+            if ios_install_ipa_info(source).get('CFBundleIdentifier') not in ('store.ipa.ios.fifaworld', FIFA_DIAGNOSTIC_BUNDLE):
+                raise ValueError('Unexpected FIFA input bundle identity')
+            with zipfile.ZipFile(source) as archive:
+                if archive.testzip() is not None:
+                    raise ValueError('IPA CRC verification failed')
+            fifa_lan_install_progress(record, 'CHECKING_DEVICE')
+            fifa_lan_host_call(registered, config, tools, work, lambda stage, data: None)
+            fifa_lan_install_progress(record, 'CHECKING_CREDENTIALS')
+            try:
+                key, cert, profile = fifa_lan_material(registered, config, tools)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                fifa_lan_install_progress(record, 'PROVISIONING')
+                try:
+                    key, cert, profile = fifa_lan_material(registered, config, tools, 'renew')
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    raise FifaLanBlocked('Apple session, profile renewal, or local keyring needs review') from exc
+            fifa_lan_install_progress(record, 'SIGNING')
+            rc = ios_install_run_tool([str(tools['zsign']), '-f', '-k', str(key), '-c', str(cert), '-m', str(profile),
+                                       '-b', FIFA_DIAGNOSTIC_BUNDLE, '-o', str(signed), str(source)],
+                                      work, 900, lambda line: None)
+            if rc or not signed.is_file() or signed.is_symlink():
+                raise ValueError('Signing failed')
+            if ios_install_ipa_info(signed).get('CFBundleIdentifier') != FIFA_DIAGNOSTIC_BUNDLE:
+                raise ValueError('Signed app identity differs')
+            with zipfile.ZipFile(signed) as archive:
+                provision = archive.getinfo('Payload/fifa.app/embedded.mobileprovision')
+                if provision.file_size > 2_000_000 or archive.read(provision) != profile.read_bytes():
+                    raise ValueError('Signed provisioning profile differs')
+            with signed.open('rb') as f:
+                signed_hash = hashlib.file_digest(f, 'sha256').hexdigest()
+
+            def progress(stage, data):
+                if stage == 'CHECKING_DEVICE':
+                    return
+                fields = {}
+                if stage == 'TRANSFERRING':
+                    sent, total = data.get('bytes_sent'), data.get('total_bytes')
+                    if type(sent) is int and type(total) is int and 0 <= sent <= total == signed.stat().st_size:
+                        fields.update(bytes_sent=sent, total_bytes=total, percent=round(sent * 100 / total, 2))
+                if stage == 'INSTALLING':
+                    record['upgrade_started'] = True
+                    value = data.get('percent')
+                    if type(value) in (int, float) and 0 <= value <= 100:
+                        fields['percent'] = value
+                fifa_lan_install_progress(record, stage, **fields)
+            fifa_lan_host_call(registered, config, tools, work, progress, signed, signed_hash)
+        record.update(status='succeeded', stage='COMPLETED', signed_sha256=signed_hash, percent=None,
+                      upgrade_confirmed=True, data_container_preserved=True)
+    except Exception as exc:
+        stage = record['stage']
+        blocked = isinstance(exc, FifaLanBlocked) and not record.get('upgrade_started')
+        reason = str(exc) if blocked else 'No verified update completion at ' + stage
+        if record.get('upgrade_started'):
+            reason += '; inspect the installed app before any further operation'
+        record.update(status='blocked' if blocked else 'failed', stage='BLOCKED' if blocked else 'FAILED',
+                      failed_stage=stage, reason=reason, percent=None)
+    finally:
+        now = time.time()
+        record.update(updated_at=now, finished_at=now)
+        try:
+            broker_save(record)
+            audit('ios_install', project='fifa16', id=record['id'], status=record['status'], stage=record['stage'])
+        finally:
+            with LOCK:
+                IOS_INSTALL_ACTIVE = False
+            IOS_LOCK.release()
+
+
+def fifa_lan_install_start(project: str, path: str, expected_sha256: str):
+    """Queue a hash-pinned update of only the locally enrolled FIFA app over Windows LAN."""
+    global IOS_INSTALL_ACTIVE
+    match = FIFA_LAN_REQUEST.fullmatch(path)
+    if project != 'fifa16' or not match or not re.fullmatch(r'[a-f0-9]{64}', expected_sha256):
+        raise ValueError('Only an exact FIFA HarnessOutputs IPA is permitted')
+    device, config, tools = fifa_lan_policy()
+    request_id = digest(('fifa-lan:' + config['device_hash'] + ':' + expected_sha256).encode())[:32]
+    with LOCK, deployment_admission(), BROKER_LOCK:
+        if broker_request_path(request_id).is_file():
+            return ios_install_status(request_id)
+        if not IOS_LOCK.acquire(blocking=False):
+            raise ValueError('iOS operation already active')
+        try:
+            if len(list(broker_request_path(request_id).parent.glob('*.json'))) >= 256:
+                raise ValueError('Broker request retention limit')
+            record = {'kind': 'ios_install', 'project': project, 'id': request_id, 'path': path,
+                      'sha256': expected_sha256, 'status': 'running', 'stage': 'QUEUED', 'transport': 'lan',
+                      'test_version': int(match[1]), 'percent': None, 'created_at': time.time()}
+            broker_save(record)
+            IOS_INSTALL_ACTIVE = True
+            threading.Thread(target=fifa_lan_install_worker, args=(record, device, config, tools),
+                             daemon=True, name='fifa-lan-install').start()
+            return dict(record)
+        except BaseException:
+            IOS_INSTALL_ACTIVE = False
+            IOS_LOCK.release()
+            raise
+
+
+def fifa_lan_readiness(project: str):
+    """Verify local LAN enrolment and device identity. Return a public reason without identifiers."""
+    if project != 'fifa16':
+        raise ValueError('FIFA project required')
+    try:
+        device, config, tools = fifa_lan_policy()
+        with tempfile.TemporaryDirectory(prefix='fifa-lan-readiness-', dir=STATE) as work:
+            fifa_lan_host_call(device, config, tools, Path(work), lambda stage, data: None)
+        try:
+            fifa_lan_material(device, config, tools)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return {'status': 'credentials_need_check', 'transport': 'lan'}
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        return {'status': 'local_setup_required', 'transport': 'lan',
+                'reason': str(exc) if isinstance(exc, FifaLanBlocked) else 'Local LAN worker or paired device unavailable'}
+    return {'status': 'ready', 'transport': 'lan'}
+
+
+def fifa_lan_recover():
+    directory = STATE/'broker-requests'
+    if directory.is_symlink():
+        return
+    for path in directory.glob('*.json'):
+        try:
+            record = broker_status_request(path.stem)
+            if record.get('kind') == 'ios_install' and record.get('transport') == 'lan' and record.get('status') == 'running':
+                now = time.time()
+                record.update(status='interrupted', stage='INTERRUPTED', previous_stage=record.get('stage'),
+                              updated_at=now, finished_at=now, percent=None,
+                              reason='Server restarted before verified completion')
+                broker_save(record)
+        except (OSError, ValueError, KeyError):
+            continue
+
+
 def ios_install_start(project: str, path: str, expected_sha256: str):
     """Start a locally enabled FIFA update from the exact approved HarnessOutputs IPA."""
     global IOS_INSTALL_ACTIVE
+    if fifa_lan_configured():
+        return fifa_lan_install_start(project,path,expected_sha256)
     if project!='fifa16' or not re.fullmatch(r'HarnessOutputs/FIFA16_Offline_Test[0-9]+[A-Za-z0-9_.-]*\.ipa',path) or not re.fullmatch(r'[a-f0-9]{64}',expected_sha256):raise ValueError('Only an exact FIFA HarnessOutputs IPA is permitted')
     ios_install_policy()
-    with deployment_admission():
+    with LOCK,deployment_admission():
         if not IOS_LOCK.acquire(blocking=False):raise ValueError('iOS operation already active')
         try:
             record=broker_request({'kind':'ios_install','project':project,'path':path,'sha256':expected_sha256})
@@ -4777,6 +5081,7 @@ def ios_sideloadly_installed(project: str):
 
 def ios_install_readiness(project: str):
     """Report local signing setup readiness without returning certificate or device identifiers."""
+    if project=='fifa16' and fifa_lan_configured():return fifa_lan_readiness(project)
     if project!='fifa16':raise ValueError('Only FIFA installation is supported')
     try:p,tools,materials=ios_install_policy()
     except (ValueError,OSError):return {'status':'local_setup_required'}
@@ -4897,7 +5202,7 @@ def capability_registry():
         'artifact.inspect':inspect_artifact,'artifact.export':export_artifact,
         'broker.status':broker_status,'broker.request_status':broker_status_request,'host.list':host_list,'host.inspect':host_inspect,'host.read':host_read,'host.create':host_create,'host.import':host_import,'host.export':host_export,'job.run_with_host_inputs':run_with_host_inputs,'host.request':host_request,'host.replace_request':host_replace_request,'git.conflicts':git_conflicts,'git.resolve_request':git_resolve_request,'git.remote.refs':git_remote_refs,'git.remote.fetch':git_remote_fetch,'git.remote.drift':git_remote_drift,'git.remote.request':git_remote_request,
         'docker.request':request_docker_build,'docker.status':get_docker_build_status,
-        'device.ios.status':ios_status,'device.ios.lan.status':ios_lan_status,'device.ios.syslog':ios_syslog,'device.ios.crashes':ios_crashes,'device.ios.documents':ios_documents,'device.ios.sideloadly.prepare':ios_sideloadly_prepare,'device.ios.sideloadly.installed':ios_sideloadly_installed,'device.ios.install.start':ios_install_start,'device.ios.install.status':ios_install_status,'device.ios.install.readiness':ios_install_readiness,'device.ios.install.refresh':ios_install_refresh,'gradle.cache.status':gradle_cache_status,'gradle.cache.request':gradle_cache_request,
+        'device.ios.status':ios_status,'device.ios.lan.status':ios_lan_status,'device.ios.syslog':ios_syslog,'device.ios.crashes':ios_crashes,'device.ios.documents':ios_documents,'device.ios.sideloadly.prepare':ios_sideloadly_prepare,'device.ios.sideloadly.installed':ios_sideloadly_installed,'device.ios.install.start':ios_install_start,'device.ios.install.status':ios_install_status,'device.ios.install.readiness':ios_install_readiness,'device.ios.install.lan_readiness':fifa_lan_readiness,'device.ios.install.lan_start':fifa_lan_install_start,'device.ios.install.refresh':ios_install_refresh,'gradle.cache.status':gradle_cache_status,'gradle.cache.request':gradle_cache_request,
         'terminal.run':run_terminal,'terminal.write':terminal_write,'terminal.resize':terminal_resize
     }
 
@@ -4971,6 +5276,7 @@ if __name__ == '__main__':
     recover_jobs()
     recover_workflows()
     recover_agents()
+    fifa_lan_recover()
     threading.Thread(target=execution_worker,daemon=True,name='task-orchestrator').start()
     if model_update_policy() is not None:
         threading.Thread(target=model_update_worker,daemon=True,name='model-updater').start()

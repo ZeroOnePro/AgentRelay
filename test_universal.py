@@ -195,6 +195,49 @@ class UniversalTest(unittest.TestCase):
         self.assertTrue(s.workflow_path(execution['workflow_id']).is_file())
         s.WORKFLOW_THREADS.pop(execution['workflow_id'])
 
+
+    def test_fifa_lan_binds_request_to_device_and_artifact_without_replaying(self):
+        match = {'udid': 'A' * 40}
+        config = {'device_hash': '1' * 64}
+        path = 'HarnessOutputs/FIFA16_Offline_Test136_NativePerf.ipa'
+        with patch.object(s, 'fifa_lan_policy', return_value=(match, config, {})), \
+             patch.object(s.threading.Thread, 'start') as start:
+            first = s.fifa_lan_install_start('fifa16', path, '2' * 64)
+            try:
+                replay = s.fifa_lan_install_start('fifa16', path, '2' * 64)
+                self.assertEqual(replay['id'], first['id'])
+                self.assertEqual(replay['stage'], 'QUEUED')
+                start.assert_called_once()
+                with self.assertRaises(ValueError):
+                    s.fifa_lan_install_start('Demo', path, '2' * 64)
+                with self.assertRaises(ValueError):
+                    s.fifa_lan_install_start('fifa16', '../' + path, '2' * 64)
+            finally:
+                s.IOS_INSTALL_ACTIVE = False
+                s.IOS_LOCK.release()
+            s.fifa_lan_recover()
+            interrupted = s.fifa_lan_install_start('fifa16', path, '2' * 64)
+            self.assertEqual(interrupted['status'], 'interrupted')
+            self.assertEqual(interrupted['previous_stage'], 'QUEUED')
+            start.assert_called_once()
+
+    def test_fifa_lan_rejects_host_exit_without_verified_receipt(self):
+        device = {'udid': 'A' * 40}
+        config = {'host': '172.30.1.30'}
+        tools = {'windows_python': Path('/mnt/c/Python/python.exe'), 'host_worker': Path('/approved/worker.py')}
+        with patch.object(s, 'fifa_lan_wslpath', side_effect=str), patch.object(s, 'ios_install_run_tool') as invoke:
+            def fake_run(cmd, work, seconds, output, env, payload):
+                req = json.loads(payload)
+                self.assertEqual(req, {'action': 'upgrade', 'host': config['host'], 'udid': device['udid'],
+                                       'ipa': '/private/signed.ipa', 'sha256': 'b' * 64})
+                output(json.dumps({'stage': 'COMPLETED', 'upgrade_confirmed': True}))
+                return 0
+            invoke.side_effect = fake_run
+            with self.assertRaisesRegex(ValueError, 'no verified completion receipt'):
+                s.fifa_lan_host_call(device, config, tools, Path('/private'), lambda *args: None,
+                                     Path('/private/signed.ipa'), 'b' * 64)
+            self.assertEqual(invoke.call_args.args[0], ['/mnt/c/Python/python.exe', '-I', '-u', '/approved/worker.py'])
+
     def test_web_check_executes_real_loopback_http(self):
         s.create_project('WebDemo')
         p=self.root/'WebDemo';(p/'index.html').write_text('<h1>DEMO_OK</h1>')

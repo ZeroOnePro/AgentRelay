@@ -35,16 +35,16 @@ async def integration(port,root):
                             return result
                     raise TimeoutError(job)
                 info=await call('server_info')
-                assert info['version']=='0.11.13' and info['executable_tasks'],info
+                assert info['version']=='0.11.14' and info['executable_tasks'],info
                 assert len((await session.list_tools()).tools)==44
                 catalog=await call('capability_catalog')
                 assert catalog['contract_version']==1
-                assert {'task.execute','task.executions','workflow.start','agent.start','agent.report','agent.resume','runtime.prepare','model.status','model.rollback','device.ios.status','device.ios.syslog','device.ios.crashes','device.ios.documents','device.ios.install.start','device.ios.install.status','device.ios.install.readiness','device.ios.install.refresh','gradle.cache.status','gradle.cache.request'} <= {x['name'] for x in catalog['capabilities']}
+                assert {'task.execute','task.executions','device.ios.install.lan_start','device.ios.install.lan_readiness','workflow.start','agent.start','agent.report','agent.resume','runtime.prepare','model.status','model.rollback','device.ios.status','device.ios.syslog','device.ios.crashes','device.ios.documents','device.ios.install.start','device.ios.install.status','device.ios.install.readiness','device.ios.install.refresh','gradle.cache.status','gradle.cache.request'} <= {x['name'] for x in catalog['capabilities']}
                 async def invoke(capability,**args):return await call('invoke_capability',name=capability,arguments=args)
                 name='UniversalSmoke'
                 created=await invoke('workspace.create',name=name,description='Disposable integration project')
                 assert created['created'] and (root/name).is_dir()
-                for cap in ('device.ios.status','gradle.cache.status'):
+                for cap in ('device.ios.status','device.ios.install.lan_readiness','gradle.cache.status'):
                     denied=await session.call_tool('invoke_capability',{'name':cap,'arguments':{'project':name}})
                     assert denied.isError, (cap,denied)
                 task=await call('create_task',project=name,goal='Implement a new feature',steps=['Python tests','JS tests','Web integration'])

@@ -1,0 +1,84 @@
+"""One-time local enrolment of the exact FIFA LAN update provider."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from urllib.parse import urlsplit
+
+
+def enroll(args):
+    installed = Path.home()/".local/share/wsl-dev-harness"
+    sys.path.insert(0, str(installed))
+    import server
+    if Path(server.__file__).resolve() != (installed/"server.py").resolve():
+        raise ValueError("Unexpected Harness module")
+    server.recover_projects()
+    registered = server.ios_policy("fifa16")
+    if registered["process"] != "fifa":
+        raise ValueError("Exact registered FIFA device required")
+    tools = server.fifa_lan_tools(args.windows_python)
+    target = server.ios_install_policy_path()
+    if target.exists() or target.is_symlink():
+        raise ValueError("Existing local approval must be reviewed before changing providers")
+    config = {
+        "provider": "fifa-lan", "identity": registered["identity"],
+        "device_hash": server.digest(registered["udid"].encode()),
+        "bundle": server.FIFA_DIAGNOSTIC_BUNDLE, "team": server.FIFA_APPLE_TEAM,
+        "windows_python": str(tools["windows_python"]), "host": server.fifa_lan_host(args.host),
+        "anisette": args.anisette,
+        "tool_hashes": server.ios_install_fingerprint(tools.values()),
+    }
+    with tempfile.TemporaryDirectory(prefix="fifa-lan-enroll-", dir=server.STATE) as work:
+        server.fifa_lan_host_call(registered, config, tools, Path(work), lambda stage, data: None)
+    if input("Enable automatic FIFA16 updates over this paired LAN connection? Type ENABLE: ") != "ENABLE":
+        return False
+    config["account"] = input("Apple ID (local terminal): ").strip()
+    if "@" not in config["account"] or len(config["account"]) > 254:
+        raise ValueError("Valid Apple ID required")
+    try:
+        server.fifa_lan_material(registered, config, tools)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        server.fifa_lan_material(registered, config, tools, "login")
+    if server.ios_install_fingerprint(tools.values()) != config["tool_hashes"]:
+        raise ValueError("Local tool changed during setup")
+    # The exact application identity, paired device, and signing inputs have
+    # all been verified. Publish approval atomically without replacement.
+    fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=".fifa-lan-policy-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(config, stream, ensure_ascii=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, target)
+    finally:
+        os.unlink(temporary)
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", required=True, help="Paired iPhone private IPv4 address")
+    parser.add_argument("--windows-python", required=True, help="Local WSL path to Windows Python")
+    parser.add_argument("--anisette", required=True, help="Operator-reviewed HTTPS Anisette v3 endpoint")
+    args = parser.parse_args()
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        parser.error("Use a local interactive terminal")
+    endpoint = urlsplit(args.anisette)
+    if endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None or endpoint.password is not None or endpoint.query or endpoint.fragment:
+        parser.error("Anisette endpoint must be HTTPS without embedded credentials")
+    os.umask(0o077)
+    try:
+        if not enroll(args):
+            return 1
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        print("Setup stopped. Verify the registered app identity, trusted tools, and local Apple provisioning.")
+        return 2
+    print("FIFA LAN approval recorded. Apple signing inputs and paired app identity verified.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
