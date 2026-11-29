@@ -4994,12 +4994,26 @@ def fifa_lan_host_call(device, config, tools, work, on_progress, package=None, p
     raise ValueError('Windows LAN worker has no verified completion receipt')
 
 
+def fifa_local_user_bus_env():
+    """Resolve only the current user's systemd session bus, never an arbitrary address."""
+    runtime=Path('/run/user')/str(os.getuid())
+    bus=runtime/'bus'
+    try:
+        info=runtime.lstat();sock=bus.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode&0o077 or not stat.S_ISSOCK(sock.st_mode) or sock.st_uid!=os.getuid():
+            return {},'unsafe_session_bus'
+        return {'XDG_RUNTIME_DIR':str(runtime),'DBUS_SESSION_BUS_ADDRESS':'unix:path='+str(bus)},'socket_present'
+    except FileNotFoundError:return {},'socket_missing'
+    except OSError:return {},'socket_unavailable'
+
+
 def fifa_lan_material(device, config, tools, mode=''):
     command = ['/usr/bin/python3', str(tools['prepare']), '--udid', device['udid'], '--apple-ca', str(tools['apple_ca'])]
     if mode:
         command += ['--'+mode, '--account', config['account'], '--anisette', config['anisette'], '--provider', str(tools['provider'])]
     env = {**ENV, 'HOME': str(Path.home()), 'PYTHONNOUSERSITE': '1'}
-    env.update({k: os.environ[k] for k in ('DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR') if k in os.environ})
+    bus_env,_=fifa_local_user_bus_env()
+    env.update(bus_env)
     if mode == 'login':
         subprocess.run(command, env=env, check=True, timeout=360)
         return fifa_lan_material(device, config, tools)
@@ -5898,18 +5912,30 @@ def fifa_anisette_health(project: str):
     base=Path.home()/'.local/share/fifa-anisette-v3'
     ca=base/'ca.pem'
     bundle=base/'ca-bundle.pem'
-    result={'service':'unknown','ca':'unknown','https':'not_checked','wss':'not_checked','keyring_bus':'unknown'}
-    try:
-        env={**ENV,'HOME':str(Path.home())}
-        env.update({k:os.environ[k] for k in ('XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS') if k in os.environ})
-        status=subprocess.run(['/usr/bin/systemctl','--user','is-active','fifa-anisette-v3.service'],env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=4)
-        state=status.stdout.decode('ascii','replace').strip()
-        if state in {'active','inactive','failed','activating','deactivating','unknown'}:result['service']=state
-        if Path('/usr/bin/busctl').is_file():
-            bus=subprocess.run(['/usr/bin/busctl','--user','call','org.freedesktop.DBus','/org/freedesktop/DBus','org.freedesktop.DBus','NameHasOwner','s','org.freedesktop.secrets'],env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=4)
+    result={'service':'not_checked','ca':'unknown','https':'not_checked','wss':'not_checked','keyring_bus':'not_checked'}
+    env={**ENV,'HOME':str(Path.home())}
+    bus_env,bus_state=fifa_local_user_bus_env()
+    env.update(bus_env)
+    result['session_bus']=bus_state
+    if not bus_env:
+        result['service']='session_bus_unavailable'
+        result['keyring_bus']='session_bus_unavailable'
+    else:
+        try:
+            status=subprocess.run(['/usr/bin/systemctl','--user','is-active','fifa-anisette-v3.service'],env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=4)
+            state=status.stdout.decode('ascii','replace').strip()
+            result['service']=state if state in {'active','inactive','failed','activating','deactivating','unknown'} else 'query_failed'
+        except FileNotFoundError:result['service']='systemctl_missing'
+        except subprocess.TimeoutExpired:result['service']='query_timeout'
+        except OSError:result['service']='query_failed'
+        try:
+            bus=subprocess.run(['/usr/bin/busctl','--address='+bus_env['DBUS_SESSION_BUS_ADDRESS'],'call','org.freedesktop.DBus','/org/freedesktop/DBus','org.freedesktop.DBus','NameHasOwner','s','org.freedesktop.secrets'],env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=4)
             if bus.returncode==0 and bus.stdout.strip() in (b'b true',b'b false'):
                 result['keyring_bus']='available' if bus.stdout.strip()==b'b true' else 'not_running'
-    except (OSError,subprocess.SubprocessError):pass
+            else:result['keyring_bus']='query_failed'
+        except FileNotFoundError:result['keyring_bus']='busctl_missing'
+        except subprocess.TimeoutExpired:result['keyring_bus']='query_timeout'
+        except OSError:result['keyring_bus']='query_failed'
     try:
         if base.is_symlink() or base.stat().st_uid!=os.getuid() or base.stat().st_mode&0o077:raise ValueError()
         for path in (ca,bundle):

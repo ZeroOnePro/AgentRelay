@@ -513,6 +513,22 @@ class HostOperationTests(unittest.TestCase):
         self.assertNotIn("host.operation.enable_fifa_lan",s.capability_registry())
         with self.assertRaises(ValueError):s.host_ops_fifa_lan("arbitrary","172.30.1.30","/tmp/not-python")
 
+    def test_fifa_user_bus_missing_unsafe_and_owned_socket(self):
+        from types import SimpleNamespace
+        import stat
+        with patch.object(s.Path,'lstat',side_effect=FileNotFoundError):
+            self.assertEqual(s.fifa_local_user_bus_env(),({},'socket_missing'))
+        uid=s.os.getuid()
+        directory=SimpleNamespace(st_mode=stat.S_IFDIR|0o700,st_uid=uid)
+        wrong=SimpleNamespace(st_mode=stat.S_IFSOCK|0o600,st_uid=uid+1)
+        with patch.object(s.Path,'lstat',side_effect=[directory,wrong]):
+            self.assertEqual(s.fifa_local_user_bus_env(),({},'unsafe_session_bus'))
+        socket=SimpleNamespace(st_mode=stat.S_IFSOCK|0o600,st_uid=uid)
+        with patch.object(s.Path,'lstat',side_effect=[directory,socket]):
+            env,status=s.fifa_local_user_bus_env()
+            self.assertEqual(status,'socket_present')
+            self.assertEqual(env['DBUS_SESSION_BUS_ADDRESS'],f'unix:path=/run/user/{uid}/bus')
+
     def test_symlink_policy_rejected(self):
         self.install()
         policy=s.host_ops_root()/'policy.json'
