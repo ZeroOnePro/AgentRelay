@@ -15,6 +15,7 @@ import time
 from verify import openssl, validate
 
 NAMES=("key.pem","cert.pem","cert.der","profile.mobileprovision")
+MANUAL_LOGIN_POLICY = "explicit-local-no-fixed-cooldown"
 
 def private_dir(p):
     s=p.lstat()
@@ -59,6 +60,10 @@ class AuthenticationCooldown(ValueError):
 
 def attempt_guard(root,kind,now=None):
     if kind not in ("login","renew"):raise ValueError("Invalid guard mode")
+    # Manual login is already gated by a local TTY and the exclusive process lock.
+    # Legacy timestamps are not server rate-limit responses. Do not read or mutate them.
+    if kind == "login":
+        return
     now=time.time() if now is None else now
     p=root/(kind+"-attempts.json")
     if p.exists() or p.is_symlink():
@@ -154,6 +159,6 @@ def main():
 if __name__=="__main__":
     try:main()
     except AuthenticationCooldown as error:
-        raise SystemExit(f"Provisioning stopped: local authentication cooldown active; retry after {error.retry_after_seconds} seconds. No Apple request sent.")
+        raise SystemExit(f"Provisioning stopped: local automatic renewal cooldown active; retry after {error.retry_after_seconds} seconds. No Apple request sent.")
     except (ValueError,OSError,KeyError,subprocess.SubprocessError):
         raise SystemExit("Provisioning stopped: local prerequisites, validation or provider failure. No automatic retry.")

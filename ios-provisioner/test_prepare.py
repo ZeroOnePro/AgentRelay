@@ -17,39 +17,34 @@ class PrepareTests(unittest.TestCase):
     def tearDown(self):
         os.umask(self.oldmask)
         self.tmp.cleanup()
-    def test_guard_reserves_before_network(self):
-        attempt_guard(self.root,"login",100000)
-        with self.assertRaises(ValueError):
-            attempt_guard(self.root,"login",100001)
-        attempt_guard(self.root,"login",103600)
-        attempt_guard(self.root,"login",107200)
-        with self.assertRaises(ValueError):
-            attempt_guard(self.root,"login",110800)
-        attempt_guard(self.root,"login",186401)
-    def test_cooldown_reports_exact_seconds_without_mutation(self):
-        attempt_guard(self.root,"login",100000)
+    def test_manual_login_has_no_fixed_cooldown_or_daily_quota(self):
         ledger=self.root/"login-attempts.json"
+        atomic_json(ledger,[99999,100000,100001])
         before=ledger.read_bytes()
-        with self.assertRaises(AuthenticationCooldown) as error:
-            attempt_guard(self.root,"login",100001)
-        self.assertEqual(error.exception.retry_after_seconds,3599)
+        for _ in range(5):
+            attempt_guard(self.root,"login",100002)
         self.assertEqual(ledger.read_bytes(),before)
-        attempt_guard(self.root,"login",103600)
-        attempt_guard(self.root,"login",107200)
-        with self.assertRaises(AuthenticationCooldown) as error:
-            attempt_guard(self.root,"login",110800)
-        self.assertEqual(error.exception.retry_after_seconds,75600)
-    def test_nonfinite_ledger_rejected(self):
-        atomic_json(self.root/"login-attempts.json",[float("nan")])
-        with self.assertRaisesRegex(ValueError,"Invalid login ledger"):
-            attempt_guard(self.root,"login",100000)
-    def test_separate_renew_guard(self):
+    def test_manual_login_does_not_create_ledger(self):
+        attempt_guard(self.root,"login",100000)
+        self.assertFalse((self.root/"login-attempts.json").exists())
+    def test_renew_guard_reserves_before_network(self):
         attempt_guard(self.root,"renew",100000)
-        attempt_guard(self.root,"login",100001)
-        with self.assertRaises(ValueError):attempt_guard(self.root,"renew",100002)
-    def test_corrupt_ledger_fails_closed(self):
-        atomic_json(self.root/"login-attempts.json",{"unexpected":True})
-        with self.assertRaises(ValueError):attempt_guard(self.root,"login",100000)
+        with self.assertRaises(AuthenticationCooldown) as error:
+            attempt_guard(self.root,"renew",100001)
+        self.assertEqual(error.exception.retry_after_seconds,3599)
+        attempt_guard(self.root,"renew",103600)
+        attempt_guard(self.root,"renew",107200)
+        with self.assertRaises(AuthenticationCooldown) as error:
+            attempt_guard(self.root,"renew",110800)
+        self.assertEqual(error.exception.retry_after_seconds,75600)
+        attempt_guard(self.root,"renew",186401)
+    def test_nonfinite_renew_ledger_rejected(self):
+        atomic_json(self.root/"renew-attempts.json",[float("nan")])
+        with self.assertRaisesRegex(ValueError,"Invalid login ledger"):
+            attempt_guard(self.root,"renew",100000)
+    def test_corrupt_renew_ledger_fails_closed(self):
+        atomic_json(self.root/"renew-attempts.json",{"unexpected":True})
+        with self.assertRaises(ValueError):attempt_guard(self.root,"renew",100000)
     def test_missing_cache_fails_without_network(self):
         with patch("prepare.subprocess.run") as run:
             with self.assertRaises(ValueError):cached(self.root,"a"*40,self.root/"ca")

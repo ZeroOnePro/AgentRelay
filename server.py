@@ -4968,6 +4968,20 @@ def fifa_lan_install_start(project: str, path: str, expected_sha256: str):
 def fifa_lan_login_guard_status(root=None, now=None):
     """Read only bounded cooldown metadata, never account or session material."""
     import math
+    # The provisioner is separately root-installed. Do not report the source
+    # policy as active until the trusted installed script has been updated.
+    if root is None:
+        installed = FIFA_LAN_ROOT/'prepare.py'
+        try:
+            with os.fdopen(os.open(installed, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+                st = os.fstat(stream.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022 or st.st_size > 100_000:
+                    return {'status': 'unavailable'}
+                source = stream.read(100_001)
+            if len(source) <= 100_000 and b'MANUAL_LOGIN_POLICY = "explicit-local-no-fixed-cooldown"\n' in source:
+                return {'status': 'available', 'policy': 'explicit_local_login_no_fixed_cooldown'}
+        except OSError:
+            return {'status': 'unavailable'}
     root = root if root is not None else Path.home()/'.local/state/harness-fifa-provisioner'
     now = time.time() if now is None else now
     path = root/'login-attempts.json'
