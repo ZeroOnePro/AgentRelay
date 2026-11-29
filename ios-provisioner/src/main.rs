@@ -166,3 +166,28 @@ async fn run() -> R<()> {
     println!("Provisioning received. Local cryptographic validation is required before zsign.");
     Ok(())
 }
+
+#[cfg(test)]
+mod auth_diagnostic_tests {
+    use super::*;
+    #[test]
+    fn typed_apple_code_does_not_disclose_server_message() {
+        let report = rootcause::report!(isideload::SideloadError::AuthWithMessage(-21669, "PRIVATE RESPONSE".into()));
+        let result = login_failure(report.into());
+        assert!(result.contains("Apple error code=-21669"), "{result}");
+        assert!(!result.contains("PRIVATE RESPONSE"));
+    }
+    #[test]
+    fn rate_limit_stops() {
+        let result = login_failure(rootcause::report!("Received 429 Too Many Requests, no retries left"));
+        assert!(result.contains("HTTP 429"), "{result}");
+    }
+    #[test]
+    fn stage_is_allowlisted() {
+        let result = login_failure(rootcause::report!("Failed to get anisette data for login"));
+        assert!(result.contains("stage=anisette"), "{result}");
+        let result = login_failure(rootcause::report!("PRIVATE RESPONSE"));
+        assert!(!result.contains("PRIVATE RESPONSE"));
+        assert!(result.contains("stage=unknown"));
+    }
+}
