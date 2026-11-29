@@ -1,0 +1,22 @@
+flowchart TD
+    U[User] --> G[ChatGPT Supervisor]
+    G -->|Goal, write scope, acceptance tests| M[Secure MCP Tunnel]
+    M --> S[WSL MCP Server / Stable Capability API]
+    S --> A[Bounded Agent Loop]
+    A -->|Compact context and JSON actions| L[Ollama / Qwen3.6 35B A3B]
+    L --> A
+    D[Official Ollama catalog] --> C[Idle-only candidate evaluation]
+    C --> B[Isolated coding benchmark]
+    B --> K[Versioned model registry]
+    K -->|Verified model pin| L
+    A --> R[Project-scoped tools]
+    R --> F[SHA256 guarded patch]
+    R --> J[Offline sandbox jobs]
+    J --> T[Build / tests / logs]
+    T --> A
+    A --> E{Acceptance and retry limits}
+    E -->|Repairable failure| A
+    E -->|Pass or escalation| P[Compact evidence report]
+    P --> M
+    G -->|Reviewed correction or final review| M
+    O[Local operator] -->|Exact release and dependency approval| S
