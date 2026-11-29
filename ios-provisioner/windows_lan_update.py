@@ -33,7 +33,7 @@ class UpdateStopped(ValueError):
 def validate_request(request):
     common = {"action", "host", "udid"}
     extra = {"ipa", "sha256"} if request.get("action") == "upgrade" else set()
-    if request.get("action") not in {"inspect", "upgrade"} or set(request) != common | extra:
+    if request.get("action") not in {"inspect", "discover", "upgrade"} or set(request) != common | extra:
         raise UpdateStopped("invalid_request")
     try:
         address = ipaddress.IPv4Address(request["host"])
@@ -137,15 +137,50 @@ def verify_update(app, container, original_container, expected):
         raise UpdateStopped("installed_version_unverified")
 
 
+async def find_registered_endpoint(request, connect, browse, network_errors):
+    """Read-only local enrollment probe: no subnet scan, no new pairing."""
+    try:
+        client = await asyncio.wait_for(connect(hostname=request["host"], udid=request["udid"]), timeout=8)
+    except network_errors:
+        pass
+    else:
+        if client.paired and client.udid == request["udid"]:
+            return request["host"], client
+        await client.close()
+    async with contextlib.aclosing(browse(udid=request["udid"], only_paired=True, timeout=8)) as candidates:
+        try:
+            async with asyncio.timeout(20):
+                async for address, client in candidates:
+                    try:
+                        ip = ipaddress.IPv4Address(address)
+                        valid = any(ip in network for network in PRIVATE_NETWORKS)
+                    except ValueError:
+                        valid = False
+                    if valid and client.paired and client.udid == request["udid"]:
+                        return str(ip), client
+                    await client.close()
+        except TimeoutError:
+            pass
+    raise UpdateStopped("registered_lan_device_unreachable")
+
+
 async def execute(request):
     validate_request(request)
     if importlib.metadata.version("pymobiledevice3") != CLIENT_VERSION:
         raise UpdateStopped("pymobiledevice3_version_mismatch")
-    from pymobiledevice3.lockdown import create_using_mobdev2
+    from pymobiledevice3.lockdown import create_using_mobdev2, get_mobdev2_lockdowns
+    from pymobiledevice3.exceptions import NoDeviceConnectedError, NotPairedError, DeviceNotFoundError
     from pymobiledevice3.services.afc import AfcService
     from pymobiledevice3.services.installation_proxy import InstallationProxyService
 
     emit("CHECKING_DEVICE")
+    if request["action"] == "discover":
+        host, client = await find_registered_endpoint(request, create_using_mobdev2, get_mobdev2_lockdowns,
+            (OSError, TimeoutError, NoDeviceConnectedError, NotPairedError, DeviceNotFoundError))
+        async with client:
+            await asyncio.wait_for(lookup(InstallationProxyService, client), timeout=15)
+            emit("READY", host=host)
+        return
     async with await asyncio.wait_for(
         create_using_mobdev2(hostname=request["host"], udid=request["udid"]), timeout=20
     ) as lockdown:

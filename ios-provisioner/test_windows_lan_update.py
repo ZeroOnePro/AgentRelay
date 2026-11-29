@@ -16,6 +16,37 @@ class LanWorkerTest(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(w.UpdateStopped):
                 w.validate_request({**valid, **change})
 
+    def test_discovery_uses_exact_pair_and_private_ipv4(self):
+        req = {"action":"discover","host":"172.30.1.30","udid":"A"*40}
+        w.validate_request(req)
+        class Client:
+            def __init__(self, udid, paired=True):
+                self.udid, self.paired, self.closed = udid, paired, False
+            async def close(self): self.closed = True
+        wrong, public, right = Client("B"*40), Client(req["udid"]), Client(req["udid"])
+        async def fail(**kwargs):
+            self.assertEqual(kwargs,{"hostname":req["host"],"udid":req["udid"]})
+            raise TimeoutError()
+        async def browse(**kwargs):
+            self.assertEqual(kwargs,{"udid":req["udid"],"only_paired":True,"timeout":8})
+            yield "172.30.1.31", wrong
+            yield "8.8.8.8", public
+            yield "172.30.1.32", right
+        host, client = asyncio.run(w.find_registered_endpoint(req,fail,browse,(TimeoutError,)))
+        self.assertEqual(host,"172.30.1.32")
+        self.assertIs(client,right)
+        self.assertTrue(wrong.closed and public.closed)
+        self.assertFalse(right.closed)
+        async def no_match(**kwargs):
+            if False: yield
+        with self.assertRaisesRegex(w.UpdateStopped,"registered_lan_device_unreachable"):
+            asyncio.run(w.find_registered_endpoint(req,fail,no_match,(TimeoutError,)))
+        async def direct(**kwargs): return right
+        async def never(**kwargs):
+            self.fail("discovery must not run on healthy fixed endpoint")
+            if False: yield
+        self.assertEqual(asyncio.run(w.find_registered_endpoint(req,direct,never,(TimeoutError,))), (req["host"],right))
+
     def test_identity_and_data_container_required(self):
         container = "/var/mobile/Containers/Data/Application/" + "01234567-89ab-cdef-0123-456789abcdef"
         app = {"CFBundleIdentifier": w.BUNDLE, "ApplicationIdentifier": w.APP_ID, "Container": "/private" + container,

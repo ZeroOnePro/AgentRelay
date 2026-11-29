@@ -52,7 +52,7 @@ def enroll(args):
     }
     args.stage = "Windows LAN pairing and existing FIFA app"
     with tempfile.TemporaryDirectory(prefix="fifa-lan-enroll-", dir=server.STATE) as work:
-        server.fifa_lan_host_call(registered, config, tools, Path(work), lambda stage, data: None)
+        config['host'] = server.fifa_lan_host_call(registered, config, tools, Path(work), lambda stage, data: None, discover=True)
     args.stage = "local Apple sign-in and provisioning"
     if input("Enable automatic FIFA16 updates over this paired LAN connection? Type ENABLE: ") != "ENABLE":
         return False
@@ -104,6 +104,7 @@ def main():
             "Existing local approval must be reviewed before changing providers",
             "Windows LAN operation failed or was interrupted",
             "Windows LAN worker has no verified completion receipt",
+            "registered_lan_device_unreachable",
             "existing_fifa_app_required",
             "installed_signing_identity_unverified",
             "installed_data_container_unverified",

@@ -4709,7 +4709,7 @@ FIFA_LAN_ERRORS = {'existing_fifa_app_required', 'installed_signing_identity_una
                    'installed_signing_identity_unverified', 'installed_data_container_unverified',
                    'invalid_signed_ipa', 'invalid_signed_ipa_identity', 'data_container_identity_changed',
                    'installed_version_unverified', 'pymobiledevice3_version_mismatch',
-                   'transferred_bytes_hash_mismatch', 'lan_operation_failed'}
+                   'transferred_bytes_hash_mismatch', 'lan_operation_failed', 'registered_lan_device_unreachable'}
 
 
 class FifaLanBlocked(ValueError):
@@ -4780,9 +4780,11 @@ def fifa_lan_win_env():
     return {**ENV, **{key: os.environ[key] for key in ('WSL_INTEROP', 'WSL_DISTRO_NAME') if key in os.environ}}
 
 
-def fifa_lan_host_call(device, config, tools, work, on_progress, package=None, package_hash=None):
+def fifa_lan_host_call(device, config, tools, work, on_progress, package=None, package_hash=None, discover=False):
     command = [str(tools['windows_python']), '-I', '-u', fifa_lan_wslpath(tools['host_worker'])]
-    payload = {'action': 'inspect', 'host': config['host'], 'udid': device['udid']}
+    if discover and package is not None:
+        raise ValueError('Discovery is enrollment-only')
+    payload = {'action': 'discover' if discover else 'inspect', 'host': config['host'], 'udid': device['udid']}
     if package is not None:
         payload.update(action='upgrade', ipa=fifa_lan_wslpath(package), sha256=package_hash)
     final = {}
@@ -4801,7 +4803,7 @@ def fifa_lan_host_call(device, config, tools, work, on_progress, package=None, p
         else:
             on_progress(stage, data)
 
-    rc = ios_install_run_tool(command, work, 1810 if package else 55, parse, env=fifa_lan_win_env(),
+    rc = ios_install_run_tool(command, work, 1810 if package else (70 if discover else 55), parse, env=fifa_lan_win_env(),
                               payload=json.dumps(payload).encode())
     if rc != 0:
         reason = final.get('reason')
@@ -4809,6 +4811,8 @@ def fifa_lan_host_call(device, config, tools, work, on_progress, package=None, p
             raise FifaLanBlocked(reason)
         raise ValueError('Windows LAN operation failed or was interrupted')
     if not package and final.get('stage') == 'READY':
+        if discover:
+            return fifa_lan_host(final['host'])
         return
     if package and final == {'stage': 'COMPLETED', 'upgrade_confirmed': True, 'data_container_preserved': True}:
         return
