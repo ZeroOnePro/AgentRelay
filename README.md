@@ -96,6 +96,8 @@ systemd가 없다면 기존 Ollama 인스턴스를 종료한 후 같은 환경 �
     "provider": "ollama",
     "model": "qwen3.6:35b-a3b-coding-mtp-q4_K_M",
     "num_ctx": 8192,
+    "num_gpu": -1,
+    "num_thread": 4,
     "projects": ["MyProject"],
     "allow_source_writes": true,
     "auto_update": {
@@ -112,6 +114,8 @@ systemd가 없다면 기존 Ollama 인스턴스를 종료한 후 같은 환경 �
 ```
 
 위 JSON은 전체 설정 교체용 파일이 아니라 추가할 필드의 예시다. [config.example.json](config.example.json)의 초기값은 모델 및 소스 수정이 비활성화되어 있다. provider를 openai로 바꿀 수 있으나 그 경우 OPENAI_API_KEY를 로컬 서비스 환경에 별도로 설정해야 하며 소스 일부가 API로 전송되고 API 과금이 발생한다. 자동 클라우드 fallback은 없다.
+
+Ollama의 `num_gpu: -1`은 가용 VRAM 기준 자동 레이어 배치이며, CPU/GPU 연산 사용률의 고정 비율이 아니다. `num_thread: 4`는 CPU 추론 스레드 수로서 기존 설정에 키가 없는 경우에도 최대 4를 기본값으로 사용한다. `model.runtime`에서 요청 옵션과 로드된 모델의 메모리 상주 비율을 확인한다. 추론 성능과 실제 CPU 사용률은 별도 실측이 필요하다. Flash Attention 및 KV cache 양자화는 Ollama 서비스의 별도 운영 설정이며 자동 변경하지 않는다.
 
 자동 모델 관리는 명시적으로 활성화한 경우에만 실행된다. `store_path`는 실제 Ollama 모델 저장소가 위치한 파일시스템의 접근 가능한 디렉터리로 맞춘다. 설정 변경 후 승인된 배포/서비스 재시작으로 반영한다. server_info의 independent_model_agent는 설정 가능 여부이며 실제 모델 연결 성공 증거가 아니다. 아래 실제 Agent 작업을 실행해야 한다.
 

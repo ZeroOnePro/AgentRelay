@@ -471,10 +471,21 @@ class UniversalTest(unittest.TestCase):
         self.assertEqual(req.full_url,'http://127.0.0.1:11434/api/chat')
         self.assertNotIn('Authorization',req.headers)
         data=json.loads(req.data);self.assertEqual(data['options']['num_ctx'],8192);self.assertFalse(data['stream']);self.assertEqual(data['format'],s.agent_decision_schema())
+        self.assertEqual(data['options']['num_gpu'],-1)
+        self.assertEqual(data['options']['num_thread'],min(4,s.os.cpu_count() or 1))
         self.assertEqual((metrics['input_tokens'],metrics['output_tokens'],metrics['calls']),(23,7,1))
         self.assertEqual(metrics['decode_ns'],350000000)
         self.assertEqual(metrics['load_ns'],100)
         self.assertEqual(metrics['prefill_ns'],200)
+
+    def test_ollama_runtime_options_and_benchmark_identity(self):
+        self.assertEqual(s.ollama_runtime_options({'num_gpu':-1,'num_thread':4}),{'num_gpu':-1,'num_thread':4})
+        self.assertEqual(s.ollama_runtime_options({'num_gpu':12,'num_thread':2}),{'num_gpu':12,'num_thread':2})
+        for cfg in ({'num_gpu':-2},{'num_gpu':True},{'num_thread':0},{'num_thread':'4'},{'num_thread':129}):
+            with self.subTest(cfg=cfg),self.assertRaises(ValueError):s.ollama_runtime_options(cfg)
+        pin={'digest':'a'*64}
+        self.assertNotEqual(s.model_benchmark_key(pin,{'num_thread':2}),s.model_benchmark_key(pin,{'num_thread':4}))
+        self.assertNotEqual(s.model_benchmark_key(pin,{'num_gpu':12}),s.model_benchmark_key(pin,{'num_gpu':-1}))
 
     def test_agent_acceptance_failure_escalates_and_success_requires_test(self):
         s.create_project('Demo')
@@ -784,6 +795,8 @@ class UniversalTest(unittest.TestCase):
         with patch.object(s,'model_api',return_value={'models':[{'name':'local:latest','size':10,'size_vram':8,'context_length':8192}]}),patch.object(s.subprocess,'check_output',return_value='NVIDIA RTX, 42, 10000, 16000\n'):
             out=s.model_runtime()
             self.assertEqual(out['models'][0]['size_vram'],8)
+            self.assertEqual(out['models'][0]['gpu_residency_percent'],80.0)
+            self.assertEqual(out['models'][0]['cpu_residency_percent'],20.0)
             self.assertEqual(out['gpu'][0]['utilization_percent'],'42')
             self.assertEqual(out['gpu'][0]['memory_total_mib'],'16000')
 
