@@ -221,6 +221,25 @@ class UniversalTest(unittest.TestCase):
             self.assertEqual(interrupted['previous_stage'], 'QUEUED')
             start.assert_called_once()
 
+    def test_fifa_lan_queues_release_candidate(self):
+        path = 'HarnessOutputs/FIFA16_Offline_ReleaseCandidate_138.ipa'
+        device = {'udid': 'A' * 40}
+        config = {'device_hash': 'a' * 64}
+        with patch.object(s, 'fifa_lan_policy', return_value=(device, config, {})), \
+             patch.object(s.threading.Thread, 'start') as start:
+            for bad in (path.replace('138.ipa', '138_extra.ipa'), path.replace('_138', '_x'),
+                        path.replace('HarnessOutputs/', 'Downloads/')):
+                with self.assertRaisesRegex(ValueError, 'Only an exact FIFA'):
+                    s.fifa_lan_install_start('fifa16', bad, '3' * 64)
+            record = s.fifa_lan_install_start('fifa16', path, '3' * 64)
+            try:
+                self.assertEqual(record['test_version'], 138)
+                self.assertEqual(record['path'], path)
+                start.assert_called_once()
+            finally:
+                s.IOS_INSTALL_ACTIVE = False
+                s.IOS_LOCK.release()
+
     def test_fifa_lan_rejects_host_exit_without_verified_receipt(self):
         device = {'udid': 'A' * 40}
         config = {'host': '172.30.1.30'}

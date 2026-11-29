@@ -213,7 +213,7 @@ def deployment_activity():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.14', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.15', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -4703,7 +4703,7 @@ def ios_install_worker(record):
 
 
 FIFA_LAN_ROOT = Path('/usr/local/libexec/wsl-dev-harness/fifa-lan')
-FIFA_LAN_REQUEST = re.compile(r'HarnessOutputs/FIFA16_Offline_Test([0-9]+)[A-Za-z0-9_.-]*\.ipa')
+FIFA_LAN_REQUEST = re.compile(r'HarnessOutputs/FIFA16_Offline_(?:Test([0-9]+)[A-Za-z0-9_.-]*|ReleaseCandidate_([0-9]+))\.ipa')
 FIFA_LAN_PROGRESS = {'CHECKING_DEVICE', 'TRANSFERRING', 'INSTALLING', 'VERIFYING_INSTALLATION', 'READY', 'COMPLETED', 'BLOCKED', 'FAILED'}
 FIFA_LAN_ERRORS = {'existing_fifa_app_required', 'installed_signing_identity_unavailable',
                    'installed_signing_identity_unverified', 'installed_data_container_unverified',
@@ -4953,7 +4953,7 @@ def fifa_lan_install_start(project: str, path: str, expected_sha256: str):
                 raise ValueError('Broker request retention limit')
             record = {'kind': 'ios_install', 'project': project, 'id': request_id, 'path': path,
                       'sha256': expected_sha256, 'status': 'running', 'stage': 'QUEUED', 'transport': 'lan',
-                      'test_version': int(match[1]), 'percent': None, 'created_at': time.time()}
+                      'test_version': int(match[1] or match[2]), 'percent': None, 'created_at': time.time()}
             broker_save(record)
             IOS_INSTALL_ACTIVE = True
             threading.Thread(target=fifa_lan_install_worker, args=(record, device, config, tools),
