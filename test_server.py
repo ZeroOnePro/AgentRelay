@@ -513,6 +513,34 @@ class HostOperationTests(unittest.TestCase):
         self.assertNotIn("host.operation.enable_fifa_lan",s.capability_registry())
         with self.assertRaises(ValueError):s.host_ops_fifa_lan("arbitrary","172.30.1.30","/tmp/not-python")
 
+    def test_fifa_recipe_review_preserves_other_operations(self):
+        import sys
+        names=['fifa16.lan-status','fifa16.lan-start-services']
+        old={name:{**self.entry,'project':'fifa16'} for name in names}
+        new={name:{**entry,'timeout':125} for name,entry in old.items()}
+        policy={**old,'diagnostic':self.entry}
+        s.host_ops_save(s.host_ops_root()/'policy.json',{'version':1,'operations':policy})
+        with patch.object(s,'host_ops_fifa_lan_entries',return_value=new),patch.object(sys.stdin,'isatty',return_value=True),patch.object(sys.stdout,'isatty',return_value=True),patch('builtins.print'),patch('builtins.input',return_value='REVIEW FIFA LAN'):
+            self.assertEqual(s.host_ops_review_fifa_lan('host','python')['status'],'reviewed')
+        self.assertEqual(s.host_ops_policy(),{**new,'diagnostic':self.entry})
+        self.assertNotIn('host.operation.review_fifa_lan',s.capability_registry())
+
+    def test_fifa_recipe_review_rejects_noninteractive_decline_and_changed_tools(self):
+        import sys
+        names=['fifa16.lan-status','fifa16.lan-start-services']
+        old={name:{**self.entry,'project':'fifa16'} for name in names}
+        new={name:{**entry,'timeout':125} for name,entry in old.items()}
+        policy={**old,'diagnostic':self.entry}
+        s.host_ops_save(s.host_ops_root()/'policy.json',{'version':1,'operations':policy})
+        with patch.object(sys.stdin,'isatty',return_value=False):
+            with self.assertRaises(ValueError):s.host_ops_review_fifa_lan('host','python')
+        with patch.object(sys.stdin,'isatty',return_value=True),patch.object(sys.stdout,'isatty',return_value=True),patch('builtins.print'):
+            with patch.object(s,'host_ops_fifa_lan_entries',return_value=new),patch('builtins.input',return_value='no'):
+                self.assertEqual(s.host_ops_review_fifa_lan('host','python')['status'],'declined')
+            with patch.object(s,'host_ops_fifa_lan_entries',side_effect=[new,old]),patch('builtins.input',return_value='REVIEW FIFA LAN'):
+                with self.assertRaises(ValueError):s.host_ops_review_fifa_lan('host','python')
+        self.assertEqual(s.host_ops_policy(),policy)
+
     def test_fifa_user_bus_missing_unsafe_and_owned_socket(self):
         from types import SimpleNamespace
         import stat
