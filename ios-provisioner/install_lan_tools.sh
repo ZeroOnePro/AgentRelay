@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 [[ $# -le 1 ]] || { echo 'Usage: bash install_lan_tools.sh [reviewed-apple-ca.pem]' >&2; exit 2; }
+if ! command -v pkg-config >/dev/null || ! pkg-config --exists 'dbus-1 >= 1.6'; then
+  echo 'Installing the D-Bus build requirements for the FIFA provisioner.'
+  sudo apt-get update
+  sudo apt-get install -y libdbus-1-dev pkg-config
+  pkg-config --exists 'dbus-1 >= 1.6'
+fi
 scratch=$(mktemp -d)
 trap 'rm -f -- "$scratch/apple-ca.pem"; rmdir -- "$scratch"' EXIT
 if [[ $# == 1 ]]; then
