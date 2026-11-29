@@ -2,6 +2,7 @@
 import argparse
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -51,18 +52,25 @@ def cached(root,udid,ca):
         raise ValueError("PEM certificate changed")
     return d,expiry
 
+class AuthenticationCooldown(ValueError):
+    def __init__(self, retry_after_seconds):
+        self.retry_after_seconds = retry_after_seconds
+        super().__init__("Authentication cooldown active")
+
 def attempt_guard(root,kind,now=None):
     if kind not in ("login","renew"):raise ValueError("Invalid guard mode")
     now=time.time() if now is None else now
     p=root/(kind+"-attempts.json")
     if p.exists() or p.is_symlink():
         attempts=json.loads(private_file(p).read_text())
-        if not isinstance(attempts,list) or any(type(t) not in (int,float) or t>now for t in attempts):
+        if not isinstance(attempts,list) or any(type(t) not in (int,float) or not math.isfinite(t) or t<0 or t>now for t in attempts):
             raise ValueError("Invalid login ledger")
     else: attempts=[]
     attempts=[t for t in attempts if now-t<86400]
-    if len(attempts)>=3 or (attempts and now-max(attempts)<3600):
-        raise ValueError("Authentication cooldown active")
+    retry = max(0, max(attempts)+3600-now if attempts else 0,
+                sorted(attempts)[-3]+86400-now if len(attempts)>=3 else 0)
+    if retry > 0:
+        raise AuthenticationCooldown(math.ceil(retry))
     # Reserve before contacting Apple; crashes cannot bypass this guard.
     atomic_json(p,attempts+[now])
 
@@ -129,13 +137,13 @@ def main():
                 shutil.copyfile(key,d/"key.pem")
                 (d/"public.der").write_bytes(openssl("pkey","-in",key,"-pubout","-outform","DER"))
                 (d/"request.csr").write_bytes(openssl("req","-config","/dev/null","-new","-key",key,"-subj","/CN=Harness FIFA Provisioner"))
-                attempt_guard(root,"login" if a.login else "renew")
                 provider_env = os.environ.copy()
                 if a.anisette == "https://127.0.0.1:16969":
                     bundle = Path.home()/".local/share/fifa-anisette-v3/ca-bundle.pem"
                     private_dir(bundle.parent)
                     provider_env["SSL_CERT_FILE"] = str(private_file(bundle))
                     provider_env["NO_PROXY"] = "127.0.0.1"
+                attempt_guard(root,"login" if a.login else "renew")
                 subprocess.run([str(provider),str(d),a.udid,a.anisette,a.account,"login" if a.login else "renew"],env=provider_env,check=True,timeout=300)
                 expiry,pem=validate(d,a.udid,ca)
                 gen=publish(root,d,expiry,pem)
@@ -145,5 +153,7 @@ def main():
             print("Profile expires:",expiry)
 if __name__=="__main__":
     try:main()
+    except AuthenticationCooldown as error:
+        raise SystemExit(f"Provisioning stopped: local authentication cooldown active; retry after {error.retry_after_seconds} seconds. No Apple request sent.")
     except (ValueError,OSError,KeyError,subprocess.SubprocessError):
         raise SystemExit("Provisioning stopped: local prerequisites, validation or provider failure. No automatic retry.")

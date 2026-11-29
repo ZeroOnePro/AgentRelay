@@ -4965,6 +4965,38 @@ def fifa_lan_install_start(project: str, path: str, expected_sha256: str):
             raise
 
 
+def fifa_lan_login_guard_status(root=None, now=None):
+    """Read only bounded cooldown metadata, never account or session material."""
+    import math
+    root = root if root is not None else Path.home()/'.local/state/harness-fifa-provisioner'
+    now = time.time() if now is None else now
+    path = root/'login-attempts.json'
+    try:
+        if not root.exists() and not root.is_symlink():
+            return {'status': 'available'}
+        st = root.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            return {'status': 'unavailable'}
+        if not path.exists() and not path.is_symlink():
+            return {'status': 'available'}
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+            st = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 or st.st_mode & 0o077 or st.st_size > 4096:
+                return {'status': 'unavailable'}
+            raw = stream.read(4097)
+        if len(raw) > 4096:
+            return {'status': 'unavailable'}
+        attempts = json.loads(raw)
+        if not isinstance(attempts, list) or any(type(t) not in (int, float) or not math.isfinite(t) or t < 0 or t > now for t in attempts):
+            return {'status': 'unavailable'}
+        attempts = sorted(t for t in attempts if now-t < 86400)
+        retry = max(0, attempts[-1]+3600-now if attempts else 0,
+                    attempts[-3]+86400-now if len(attempts) >= 3 else 0)
+        return {'status': 'cooldown_active', 'retry_after_seconds': math.ceil(retry)} if retry > 0 else {'status': 'available'}
+    except (OSError, ValueError, OverflowError):
+        return {'status': 'unavailable'}
+
+
 def fifa_lan_readiness(project: str):
     """Verify local LAN enrolment and device identity. Return a public reason without identifiers."""
     if project != 'fifa16':
@@ -4978,8 +5010,11 @@ def fifa_lan_readiness(project: str):
         except (OSError, ValueError, subprocess.SubprocessError):
             return {'status': 'credentials_need_check', 'transport': 'lan'}
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-        return {'status': 'local_setup_required', 'transport': 'lan',
-                'reason': str(exc) if isinstance(exc, FifaLanBlocked) else 'Local LAN worker or paired device unavailable'}
+        result = {'status': 'local_setup_required', 'transport': 'lan',
+                  'reason': str(exc) if isinstance(exc, FifaLanBlocked) else 'Local LAN worker or paired device unavailable'}
+        if isinstance(exc, FifaLanBlocked) and str(exc) == 'Local FIFA LAN setup required':
+            result['login_guard'] = fifa_lan_login_guard_status()
+        return result
     return {'status': 'ready', 'transport': 'lan'}
 
 

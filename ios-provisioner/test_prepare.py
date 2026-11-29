@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-from prepare import atomic_json, attempt_guard, cached, publish, private_file
+from prepare import atomic_json, attempt_guard, cached, publish, private_file, AuthenticationCooldown
 from verify import openssl, TEAM, BUNDLE
 import plistlib
 
@@ -26,6 +26,23 @@ class PrepareTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             attempt_guard(self.root,"login",110800)
         attempt_guard(self.root,"login",186401)
+    def test_cooldown_reports_exact_seconds_without_mutation(self):
+        attempt_guard(self.root,"login",100000)
+        ledger=self.root/"login-attempts.json"
+        before=ledger.read_bytes()
+        with self.assertRaises(AuthenticationCooldown) as error:
+            attempt_guard(self.root,"login",100001)
+        self.assertEqual(error.exception.retry_after_seconds,3599)
+        self.assertEqual(ledger.read_bytes(),before)
+        attempt_guard(self.root,"login",103600)
+        attempt_guard(self.root,"login",107200)
+        with self.assertRaises(AuthenticationCooldown) as error:
+            attempt_guard(self.root,"login",110800)
+        self.assertEqual(error.exception.retry_after_seconds,75600)
+    def test_nonfinite_ledger_rejected(self):
+        atomic_json(self.root/"login-attempts.json",[float("nan")])
+        with self.assertRaisesRegex(ValueError,"Invalid login ledger"):
+            attempt_guard(self.root,"login",100000)
     def test_separate_renew_guard(self):
         attempt_guard(self.root,"renew",100000)
         attempt_guard(self.root,"login",100001)
