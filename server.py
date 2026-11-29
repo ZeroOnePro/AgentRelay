@@ -213,7 +213,7 @@ def deployment_activity():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.16', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.17', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -3073,7 +3073,7 @@ def model_update_execute(r,policy,candidate=None):
         # Reuse local models when their registry digest matches; otherwise
         # never overwrite an existing local tag (including the current model).
         evaluated=r['evaluated']
-        base_key=active['digest']+':'+str(MODEL_BENCH_VERSION)+':'+str(cfg.get('num_ctx',8192))
+        base_key=model_benchmark_key(active,cfg)
         candidates=[candidate] if candidate is not None else model_discover()
         scan={'discovered':len(candidates),'same_or_previous':0,'manifest_error':0,'evaluated_or_same_digest':0,'resource_denied':0,'tag_conflict':0,'download_budget':0}
         r['scan']=scan
@@ -3088,7 +3088,7 @@ def model_update_execute(r,policy,candidate=None):
             try:pin=model_manifest(name)
             except (OSError,ValueError,KeyError,TypeError):
                 scan['manifest_error']+=1;continue
-            key=pin['digest']+':'+str(MODEL_BENCH_VERSION)+':'+str(cfg.get('num_ctx',8192))
+            key=model_benchmark_key(pin,cfg)
             if key in evaluated or pin['digest']==active['digest']:
                 scan['evaluated_or_same_digest']+=1;continue
             if not model_resources(pin['size'],policy):
@@ -3166,10 +3166,18 @@ def model_status():
 def model_runtime():
     """Read actual local Ollama residency and GPU utilization; no model loading or shell."""
     result={'maintenance':MODEL_UPDATING,'active_agents':len(AGENT_THREADS),'models':[],'gpu':[]}
+    cfg=CONFIG.get('model_agent',{})
+    if isinstance(cfg,dict) and cfg.get('provider')=='ollama':
+        try:result['requested_options']=ollama_runtime_options(cfg)
+        except ValueError as exc:result['configuration_error']=str(exc)
     try:
         data=model_api('/api/ps',timeout=5)
         for model in data.get('models',[])[:8]:
-            result['models'].append({k:model.get(k) for k in ('name','digest','size','size_vram','context_length','expires_at')})
+            row={k:model.get(k) for k in ('name','digest','size','size_vram','context_length','expires_at')}
+            size,vram=row['size'],row['size_vram']
+            if type(size) is int and type(vram) is int and 0<=vram<=size and size>0:
+                row.update(gpu_residency_percent=round(100*vram/size,2),cpu_residency_percent=round(100*(size-vram)/size,2))
+            result['models'].append(row)
     except (OSError,ValueError,TypeError) as exc:result['ollama_error']=type(exc).__name__
     exe=shutil.which('nvidia-smi',path=ENV['PATH']) or '/usr/lib/wsl/lib/nvidia-smi'
     try:
@@ -3206,6 +3214,23 @@ def model_runtime_result(cfg,success):
         model_registry_save(r)
 
 
+def ollama_runtime_options(cfg):
+    # Layer count is not a CPU/GPU utilization ratio. Let Ollama size the
+    # offload against actual free VRAM, including cache and runtime buffers.
+    gpu=cfg.get('num_gpu',-1)
+    threads=cfg.get('num_thread',min(4,os.cpu_count() or 1))
+    if type(gpu) is not int or not -1<=gpu<=256:
+        raise ValueError('num_gpu must be -1 (auto), 0 (CPU), or 1–256 layers')
+    if type(threads) is not int or not 1<=threads<=128:
+        raise ValueError('num_thread must be 1–128')
+    return {'num_gpu':gpu,'num_thread':threads}
+
+
+def model_benchmark_key(pin,cfg):
+    options=ollama_runtime_options(cfg)
+    return ':'.join(str(x) for x in (pin['digest'],MODEL_BENCH_VERSION,cfg.get('num_ctx',8192),options['num_gpu'],options['num_thread']))
+
+
 def agent_policy(project):
     project_root(project)
     cfg=CONFIG.get('model_agent',{})
@@ -3222,6 +3247,7 @@ def agent_policy(project):
     context=cfg.get('num_ctx',8192)
     if type(context) is not int or not 4096<=context<=32768:raise ValueError('num_ctx must be 4096–32768')
     cfg=dict(cfg)
+    if provider=='ollama':cfg.update(ollama_runtime_options(cfg))
     if provider=='ollama' and model_update_policy() is not None:
         active=model_registry().get('active')
         if active:cfg.update(model=active['name'],model_digest=active['digest'])
@@ -3310,7 +3336,7 @@ def agent_model(cfg,messages,metrics=None):
         endpoint='http://127.0.0.1:11434/api/chat'
         payload={'model':cfg['model'],'messages':messages,'stream':False,'format':agent_decision_schema(),
                  'think':False,'keep_alive':'5m','options':{'num_ctx':cfg.get('num_ctx',8192),
-                     'num_predict':4096,'temperature':0}}
+                     'num_predict':4096,'temperature':0,**ollama_runtime_options(cfg)}}
         headers={'Content-Type':'application/json'}
         timeout=120
     elif provider=='openai':
