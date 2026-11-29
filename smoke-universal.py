@@ -35,11 +35,11 @@ async def integration(port,root):
                             return result
                     raise TimeoutError(job)
                 info=await call('server_info')
-                assert info['version']=='0.11.12',info
+                assert info['version']=='0.11.13' and info['executable_tasks'],info
                 assert len((await session.list_tools()).tools)==44
                 catalog=await call('capability_catalog')
                 assert catalog['contract_version']==1
-                assert {'workflow.start','agent.start','agent.report','agent.resume','runtime.prepare','model.status','model.rollback','device.ios.status','device.ios.syslog','device.ios.crashes','device.ios.documents','device.ios.install.start','device.ios.install.status','device.ios.install.readiness','device.ios.install.refresh','gradle.cache.status','gradle.cache.request'} <= {x['name'] for x in catalog['capabilities']}
+                assert {'task.execute','task.executions','workflow.start','agent.start','agent.report','agent.resume','runtime.prepare','model.status','model.rollback','device.ios.status','device.ios.syslog','device.ios.crashes','device.ios.documents','device.ios.install.start','device.ios.install.status','device.ios.install.readiness','device.ios.install.refresh','gradle.cache.status','gradle.cache.request'} <= {x['name'] for x in catalog['capabilities']}
                 async def invoke(capability,**args):return await call('invoke_capability',name=capability,arguments=args)
                 name='UniversalSmoke'
                 created=await invoke('workspace.create',name=name,description='Disposable integration project')
@@ -79,11 +79,24 @@ async def integration(port,root):
                 assert workflow['status']=='succeeded',workflow
                 assert all(x['status']=='succeeded' and x['job_id'] for x in workflow['steps']),workflow
                 print('PASS stable dispatcher and independent DAG workflow',flush=True)
-                return task['id'],wid
+                spec={'project':name,'goal':'Executable Task MCP round trip','idempotency_key':'release-smoke',
+                      'runner':'workflow','acceptance_steps':['verify'],
+                      'workflow':[{'id':'verify','commands':[['python3','-m','unittest','discover']]}]}
+                executable=await invoke('task.execute',**spec)
+                assert (await invoke('task.execute',**spec))['id']==executable['id'],executable
+                for _ in range(100):
+                    execution=(await invoke('task.status',task_id=executable['id']))['execution']
+                    if execution['state'] in {'SUCCEEDED','ESCALATED','BLOCKED','INTERRUPTED','FAILED','CANCELLED'}:break
+                    await asyncio.sleep(.5)
+                assert execution['state']=='SUCCEEDED',execution
+                assert execution['acceptance_evidence']['verify']['exit_code']==0,execution
+                assert (await invoke('task.executions',project=name))['tasks'][0]['id']==executable['id']
+                print('PASS executable task automatically scheduled and accepted through MCP',flush=True)
+                return task['id'],wid,executable['id'],execution['acceptance_evidence']
 
 
 async def verify_recovery(port,ids):
-    task_id,wid=ids
+    task_id,wid,executable_id,expected_evidence=ids
     async with asyncio.timeout(30):
         async with streamablehttp_client(f'http://127.0.0.1:{port}/mcp') as (r,w,_):
             async with ClientSession(r,w) as session:
@@ -91,7 +104,13 @@ async def verify_recovery(port,ids):
                 for tool,args in [('project_profile',{'project':'UniversalSmoke'}),('get_task',{'task_id':task_id}),('invoke_capability',{'name':'workflow.status','arguments':{'workflow_id':wid}})]:
                     result=await session.call_tool(tool,args)
                     assert not result.isError,result
-    print('PASS temporary server restart: dynamic project and task recovered',flush=True)
+                result=await session.call_tool('get_task',{'task_id':executable_id})
+                assert not result.isError,result
+                data=result.structuredContent or json.loads(result.content[0].text)
+                data=data.get('result',data)
+                assert data['execution']['state']=='SUCCEEDED',data
+                assert data['execution']['acceptance_evidence']==expected_evidence,data
+    print('PASS temporary server restart: project, checklist and executable evidence recovered',flush=True)
 
 
 def main():
