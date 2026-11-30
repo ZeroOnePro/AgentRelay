@@ -217,7 +217,7 @@ def deployment_activity():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.20', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'dependency_automatic_preparation': {'npm_bundle_revision':NPM_BUNDLE_REVISION,'approved_manifest_repair':True,'new_manifests':'local project-directory opt-in','managers':['npm','pip']}, 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.21', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'dependency_automatic_preparation': {'npm_bundle_revision':NPM_BUNDLE_REVISION,'approved_manifest_repair':True,'new_manifests':'local project-directory opt-in','managers':['npm','pip']}, 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -3677,7 +3677,9 @@ def agent_progress(r):
             'checkpoints':r.get('checkpoints',[])[-4:],
             'last_write_step':r.get('last_write_step',0),
             'history_compacted':r.get('history_compacted',0),
-            'repeated_operations':r.get('repeated_operations',0)}
+            'repeated_operations':r.get('repeated_operations',0),
+            'auto_advanced_reads':r.get('auto_advanced_reads',0),
+            'recovery_count':r.get('recovery_count',0)}
 
 def agent_stalled(r):
     return bool(r.get('write_paths')) and r.get('steps_used',0)-r.get('last_write_step',0)>=AGENT_STALL_STEPS
@@ -3717,13 +3719,63 @@ def agent_operation_guard(r,decision):
 def agent_record_page(r,result):
     if not isinstance(result,dict) or not all(k in result for k in ('path','sha256','offset','next_offset')):return
     page={k:result[k] for k in ('path','sha256','offset','next_offset')}
-    pages=[x for x in r.get('read_index',[]) if x!=page]
+    page['length']=result.get('length',result['next_offset'])
+    pages=[x for x in r.get('read_index',[]) if x['path']!=page['path'] or
+           (x['sha256']==page['sha256'] and x['offset']!=page['offset'])]
     r['read_index']=(pages+[page])[-64:]
+    evidence=[x for x in r.get('source_evidence',[]) if x['path']!=page['path'] or
+              (x['sha256']==page['sha256'] and x['offset']!=page['offset'])]
+    if result.get('text'):
+        evidence.append({**page,'text':result['text'][:2500]})
+    r['source_evidence']=evidence[-8:]
+
+def agent_advance_read(r,decision):
+    """Advance repeated page/EOF reads only against the current source digest."""
+    if decision.get('name')!='file.read':return decision
+    args=decision.get('arguments',{})
+    path=args.get('path');offset=args.get('offset',0)
+    if type(offset) is not int or offset<0:return decision
+    pages=[x for x in r.get('read_index',[]) if x['path']==path]
+    if not pages or not any(x['offset']<=offset<=x['next_offset'] or offset==x.get('length') for x in pages):
+        return decision
+    info=read_file(r['project'],path)
+    length=len(info['text'])
+    if any(x['sha256']!=info['sha256'] for x in pages):
+        r['read_index']=[x for x in r.get('read_index',[]) if x['path']!=path]
+        r['source_evidence']=[x for x in r.get('source_evidence',[]) if x['path']!=path]
+        # Fresh source must not be denied merely for reusing a read offset.
+        r['operation_counts']={}
+        return decision
+    if offset>length:return decision
+    # Keep explicitly requested unread offsets, including the next page boundary.
+    if offset<length and not any(x['offset']<=offset<x['next_offset'] for x in pages):
+        return decision
+    gap=0
+    for p in sorted(pages,key=lambda x:x['offset']):
+        if p['offset']>gap:break
+        gap=max(gap,p['next_offset'])
+    if gap>=length:return decision
+    r['auto_advanced_reads']=r.get('auto_advanced_reads',0)+1
+    return {**decision,'arguments':{**args,'offset':gap},
+            'summary':'Controller advanced duplicate/EOF read to uncovered offset '+str(gap)}
+
+def agent_replan(r,reason):
+    """Bounded recovery within the original deadline and cumulative step budget."""
+    if r.get('recoveries_since_write',0)>=2:return False
+    r['recoveries_since_write']=r.get('recoveries_since_write',0)+1
+    r['recovery_count']=r.get('recovery_count',0)+1
+    r['recovery_hint']=reason
+    r['recovery_checkpoint']={'step':r.get('steps_used',0),
+        'last_write_step':r.get('last_write_step',0),'jobs':r.get('jobs',[])[-5:]}
+    agent_failure_event(r,'replan',reason)
+    return True
 
 def agent_write_progress(r):
     r['last_write_step']=r.get('steps_used',0)
     r['operation_counts']={}
     r['repeats_since_write']=0
+    r['recoveries_since_write']=0
+    r.pop('recovery_hint',None)
 
 def agent_save(record):
     agent_compact_history(record)
@@ -3877,11 +3929,21 @@ def agent_track_write(r,path,before,result):
         r['write_hashes'][path]=seen[-32:]
         agent_write_progress(r)
     r['read_index']=[x for x in r.get('read_index',[]) if x['path']!=path]
+    r['source_evidence']=[x for x in r.get('source_evidence',[]) if x['path']!=path]
     return result
 
 
 # Supervisor routing and durable handoff. These capabilities never invoke a
 # ChatGPT session or give the local model permission to change its own scope.
+def agent_missing_write_scope(goal,write_paths):
+    # Advisory classification of explicit implementation requests; no implicit
+    # permissions and no inference of paths from model or source text.
+    if write_paths or not isinstance(goal,str):return False
+    if re.match(r'\s*(?:read.only|inspect|review|analyze|analyse|diagnose|verify|check|test|report)\b',goal,re.I):
+        return False
+    return bool(re.search(r'(?:^|:\s*)\s*(?:implement|fix|patch|modify|refactor|add|remove|develop|update)\b',goal,re.I)
+                or re.search(r'(?:^|:\s*)(?:구현|수정|개발|삭제)(?:해|하라|한다)',goal))
+
 def supervisor_route(project: str,goal: str,write_paths: list[str]=None,risks: list[str]=None):
     """Classify an explicit task conservatively and recommend a solver."""
     project_root(project)
@@ -3903,9 +3965,10 @@ def supervisor_route(project: str,goal: str,write_paths: list[str]=None,risks: l
         'migration':r'database migration|schema migration|breaking change|스키마 마이그레이션'}
     inferred={k for k,v in patterns.items() if re.search(v,goal,re.I)}
     flags=sorted(set(risks)|inferred)
+    if agent_missing_write_scope(goal,write_paths):flags=sorted(set(flags)|{'missing_write_scope'})
     if len(write_paths)>6:flags=sorted(set(flags)|{'cross_module'})
     high={'architecture','reverse_engineering','concurrency','unknown_root_cause','security','external_research','ambiguous_requirements','device_validation','migration'}
-    route='supervisor' if set(flags)&high or len(write_paths)>12 else ('hybrid' if flags else 'local')
+    route='supervisor' if set(flags)&(high|{'missing_write_scope'}) or len(write_paths)>12 else ('hybrid' if flags else 'local')
     return {'project':project,'route':route,'risks':flags,'write_path_count':len(write_paths),
             'policy':'heuristic advisory; supervisor can refine scope; never proof of model ability',
             'next_action':{'supervisor':'GPT investigates or implements using scoped MCP tools','hybrid':'GPT decomposes into bounded local tasks','local':'Submit agent.start with independent acceptance'}[route]}
@@ -4325,6 +4388,7 @@ def agent_messages(r,goal,history,read_only=False):
             'Use file.read(path, optional offset) for source; patch(path, expected_sha256, old, new) replaces one unique exact string; file.write only for new files. Use exact names and arguments. Do not declare success on failed tests. '
             'Avoid rereading inspected pages without a specific need; use next_offset or implement/test a bounded part. The caller acceptance runs independently. Never claim a file was created or modified unless a tool returned its SHA256. For a new file, use {"action":"tool","name":"file.write","arguments":{"path":"test.py","text":"actual code","expected_sha256":"NEW"},"summary":""}. For an existing file use patch. Required outputs must exist before finish. After a failed acceptance, fix the cause before retrying. '
             +('Read-only subagent: analyze, do not change or execute code. ' if read_only else '')
+            +('No source write paths: this task is inspection/verification only. Do not attempt patch or file.write. Report concrete findings or blockers. ' if not r.get('write_paths') else '')
             +'Allowed tools and arguments: '+json.dumps(agent_prompt_tools(read_only),ensure_ascii=False,separators=(',',':')))
     # Preserve task and recent observations; earlier tool evidence remains in durable record.
     payload={'project':r['project'],'goal':goal,'recent':history[-6:],'known_jobs':r['jobs'][-12:],
@@ -4339,7 +4403,12 @@ def agent_messages(r,goal,history,read_only=False):
     if r.get('parent_agent'):payload['prior_attempt_id']=r['parent_agent']
     if not read_only:
         payload['progress']=agent_progress(r)
-        payload['inspected_pages']=r.get('read_index',[])[-12:]
+        payload['inspected_pages']=r.get('read_index',[])[-16:]
+        if r.get('recovery_hint'):
+            payload['recovery']={'reason':r['recovery_hint'],
+                'checkpoint':r.get('recovery_checkpoint',{}),
+                'instruction':'Use existing observations; choose a different scoped tool or bounded implementation/test. If scope/authority is insufficient, report the exact blocker. Do not repeat the rejected operation.'}
+            payload['source_evidence']=r.get('source_evidence',[])[-2:]
         if r.get('resume_guidance'):payload['supervisor_guidance']=r['resume_guidance']
         if r.get('prior_checkpoint'):payload['prior_checkpoint']=r['prior_checkpoint']
         if r.get('write_paths') and r.get('steps_used',0)-r.get('last_write_step',0)>=30:
@@ -4347,11 +4416,13 @@ def agent_messages(r,goal,history,read_only=False):
     # Keep the configured context fixed; adapt observation bytes to measured
     # input pressure rather than blindly increasing the GPU KV cache.
     ctx=r.get('num_ctx',8192)
-    cap=max(4000,min(32000,(ctx-4096)*2))
+    cap=max(4000,min(32000,(ctx-4096)*3))
     if r.get('metrics',{}).get('last_input_tokens',0)>ctx*0.65:
         cap=max(3000,cap*3//4)
     payload['recent']=[{'decision':x['decision'][:600],'result':compact_agent_observation(x['result'],min(6000,cap//2))} for x in payload['recent']]
     while len(json.dumps(payload,ensure_ascii=False).encode())>cap and len(payload['recent'])>1:payload['recent'].pop(0)
+    if len(json.dumps(payload,ensure_ascii=False).encode())>cap and 'source_evidence' in payload:
+        payload['source_evidence']=[{**x,'text':compact_agent_observation(x['text'],700)} for x in payload['source_evidence']]
     if len(json.dumps(payload,ensure_ascii=False).encode())>cap:payload.pop('earlier_failures',None)
     if len(json.dumps(payload,ensure_ascii=False).encode())>cap:payload.pop('delegated_evidence',None)
     if len(json.dumps(payload,ensure_ascii=False).encode())>cap:payload.pop('prior_checkpoint',None)
@@ -4424,8 +4495,10 @@ def agent_worker(agent_id):
             if r['cancel_requested']:r['status']='cancelled';break
             if time.time()>r['deadline']:r['status']='blocked';r['summary']='Wall time budget exhausted';break
             if (STATE/'deployment-drain.json').exists():r['status']='interrupted';r['summary']='Deployment draining';break
-            if agent_stalled(r):
-                r.update(status='blocked',summary='No source progress for 120 model steps; supervisor review required');break
+            if agent_stalled(r) and r.get('steps_used',0)-max(r.get('last_replan_step',0),r.get('last_write_step',0))>=AGENT_STALL_STEPS:
+                if not agent_replan(r,'Source progress stalled; decompose into one small approved change and its test, or report exact blocker.'):
+                    r.update(status='blocked',summary='No source progress after bounded replans; supervisor review required');break
+                r['last_replan_step']=r.get('steps_used',0)
             if not agent_begin_step(r):break
             agent_persist(r)
             messages=agent_messages(r,r['goal'],r['history'])
@@ -4486,11 +4559,12 @@ def agent_worker(agent_id):
             else:
                 try:
                     if action!='tool':raise ValueError('Invalid action')
+                    decision=agent_advance_read(r,decision)
                     guard=agent_operation_guard(r,decision)
-                    if guard=='block':
-                        agent_failure_event(r,'repeated_operation','Repeated operation without new source progress; supervisor review required')
-                        r.update(status='blocked',summary='Repeated operation without progress; supervisor review required');break
-                    if guard=='redirect':
+                    if guard in ('block','redirect'):
+                        if guard=='block' and not agent_replan(r,'Repeated operation without progress. Reuse inspected source evidence, choose a different action, or state a concrete blocker.'):
+                            agent_failure_event(r,'repeated_operation','Repeated operation after bounded replans; supervisor review required')
+                            r.update(status='blocked',summary='Repeated operation without progress; supervisor review required');break
                         agent_failure_event(r,'repeated_operation','Already attempted this exact tool and arguments twice. Use prior evidence, a different read offset, or implement a scoped change.')
                         agent_persist(r);continue
                     # Delegation may call the model, so do not hold global job lock.
@@ -4504,7 +4578,9 @@ def agent_worker(agent_id):
                             agent_persist(r)
                 except (ValueError,KeyError,TypeError,OSError) as exc:
                     result={'error':str(exc)[:500]}
-                    r['last_failure']={'kind':'tool_rejected','detail':str(exc)[:300]}
+                    agent_failure_event(r,'tool_rejected',str(exc)[:300])
+                    if r['failure_counts']['tool_rejected']%3==0:
+                        agent_replan(r,'Tool arguments or permissions were rejected. Correct using the advertised schema; do not broaden authority.')
             # A submitted sandbox job is observed to completion by the worker, not the chat.
             if isinstance(result,dict) and result.get('id') in r['jobs'] and result.get('status') in ('queued','running'):
                 jid=result['id']
@@ -4541,6 +4617,10 @@ def _agent_start(project,goal,acceptance,max_steps,timeout_seconds,write_paths,p
     if previous and previous['project']!=project:raise ValueError('Parent project mismatch')
     if not isinstance(resume_guidance,str) or len(resume_guidance)>4000 or (resume_guidance and not previous):raise ValueError('Invalid resume guidance')
     if not isinstance(goal,str) or not goal.strip() or len(goal.encode())>8000:raise ValueError('Invalid goal')
+    if agent_missing_write_scope(goal,write_paths):
+        raise ValueError('Implementation goal requires exact supervisor-approved write paths; route to supervisor for scoping')
+    if write_paths and cfg.get('allow_source_writes') is not True:
+        raise ValueError('Implementation requires local source write opt-in')
     agent_budget(max_steps,timeout_seconds)
     if not isinstance(acceptance,list) or not 1<=len(acceptance)<=10 or len(json.dumps(acceptance).encode())>4000:raise ValueError('Bounded caller acceptance commands required')
     for argv in acceptance:validate_job_request(project,argv,300,1,'.')
@@ -4567,7 +4647,8 @@ def _agent_start(project,goal,acceptance,max_steps,timeout_seconds,write_paths,p
         if previous:
             r['prior_checkpoint']={'agent_id':parent_agent,'progress':agent_progress(previous),
                 'summary':(previous.get('summary') or '')[:500],
-                'changes':previous.get('changes',{}),'last_failure':previous.get('last_failure')}
+                'changes':previous.get('changes',{}),'last_failure':previous.get('last_failure'),
+                'recent_evidence':[{'decision':x.get('decision','')[:300],'result':compact_agent_observation(x.get('result',''),800)} for x in previous.get('history',[])[-4:]]}
             r['resume_guidance']=resume_guidance
         agent_save(r)
         t=threading.Thread(target=agent_worker,args=(r['id'],),daemon=True,name='agent-'+r['id'][:8])

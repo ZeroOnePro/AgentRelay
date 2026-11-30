@@ -581,6 +581,43 @@ class UniversalTest(unittest.TestCase):
         self.assertIsNone(s.agent_operation_guard(r,decision('AGENTS.md','now fresh')))
         self.assertEqual(r['last_write_step'],10)
 
+    def test_agent_recovery_advances_duplicate_and_eof_reads(self):
+        s.create_project('Demo')
+        f=self.root/'Demo'/'large.py';f.write_text('a'*6000)
+        r={'project':'Demo'}
+        d={'action':'tool','name':'file.read','arguments':{'path':'large.py'},'summary':'read'}
+        s.agent_record_page(r,s.agent_dispatch(r,'file.read',d['arguments'],{}))
+        advanced=s.agent_advance_read(r,d)
+        self.assertEqual(advanced['arguments']['offset'],2500)
+        s.agent_record_page(r,s.agent_dispatch(r,'file.read',advanced['arguments'],{}))
+        eof={**d,'arguments':{'path':'large.py','offset':6000}}
+        advanced=s.agent_advance_read(r,eof)
+        self.assertEqual(advanced['arguments']['offset'],5000)
+        s.agent_record_page(r,s.agent_dispatch(r,'file.read',advanced['arguments'],{}))
+        self.assertEqual(s.agent_advance_read(r,d),d)
+        f.write_text('b'*6000)
+        self.assertEqual(s.agent_advance_read(r,d),d)
+        self.assertEqual(r['read_index'],[])
+        self.assertEqual(r['source_evidence'],[])
+
+    def test_agent_recovery_scope_and_bounded_replan(self):
+        s.create_project('Demo')
+        self.assertTrue(s.agent_missing_write_scope('Fix native logic',[]))
+        self.assertTrue(s.agent_missing_write_scope('Latest policy: implement push-only collection',[]))
+        self.assertFalse(s.agent_missing_write_scope('Verify fix',[]))
+        self.assertFalse(s.agent_missing_write_scope('Fix native logic',['app.py']))
+        self.assertEqual(s.supervisor_route('Demo','Fix native logic')['route'],'supervisor')
+        with patch.object(s,'agent_policy',return_value={'allow_source_writes':True}):
+            with self.assertRaisesRegex(ValueError,'exact supervisor-approved write paths'):
+                s.agent_start('Demo','Fix native logic',[['python3','-V']])
+        r={'history':[],'steps_used':10}
+        self.assertTrue(s.agent_replan(r,'first'))
+        self.assertTrue(s.agent_replan(r,'second'))
+        self.assertFalse(s.agent_replan(r,'third'))
+        self.assertEqual(r['steps_used'],10)
+        s.agent_write_progress(r)
+        self.assertTrue(s.agent_replan(r,'after genuine progress'))
+
     def test_agent_history_compaction_bounds_persisted_state(self):
         s.create_project('Demo')
         r={'id':'4'*32,'project':'Demo','status':'blocked','jobs':[],
@@ -833,11 +870,12 @@ class UniversalTest(unittest.TestCase):
         self.assertEqual(s.supervisor_route('Demo','Add a unit test',['app.py'])['route'],'local')
         self.assertEqual(s.supervisor_route('Demo','Investigate a race condition')['route'],'supervisor')
         self.assertEqual(s.supervisor_route('Demo','원인 불명 간헐적 오류')['route'],'supervisor')
-        self.assertEqual(s.supervisor_route('Demo','Implement feature',risks=['cross_module'])['route'],'hybrid')
+        self.assertEqual(s.supervisor_route('Demo','Implement feature',['app.py'],risks=['cross_module'])['route'],'hybrid')
         with self.assertRaises(ValueError):s.supervisor_route('Demo','x',['../outside'])
         with patch.object(s,'agent_start',return_value={'id':'local'}) as start:
-            self.assertEqual(s.supervisor_submit('Demo','Implement helper',[['python3','-V']])['agent']['id'],'local')
+            self.assertEqual(s.supervisor_submit('Demo','Implement helper',[['python3','-V']],['app.py'])['agent']['id'],'local')
             self.assertIsNone(s.supervisor_submit('Demo','architecture',[['python3','-V']])['agent'])
+            self.assertIsNone(s.supervisor_submit('Demo','Implement helper',[['python3','-V']])['agent'])
             self.assertEqual(start.call_count,1)
 
     def test_supervisor_inbox_handoff_memory_and_resolution(self):

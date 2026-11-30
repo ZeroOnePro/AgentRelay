@@ -36,7 +36,7 @@ async def integration(port,root):
                             return result
                     raise TimeoutError(job)
                 info=await call('server_info')
-                assert info['version']=='0.11.20' and info['executable_tasks'] and info['host_operation_broker'],info
+                assert info['version']=='0.11.21' and info['executable_tasks'] and info['host_operation_broker'],info
                 assert info['agent_limits']=={'max_steps':1000,'max_seconds':86400,'slice_steps':60,'default_steps':240,'default_seconds':7200,'stall_steps':120},info
                 assert len((await session.list_tools()).tools)==44
                 catalog=await call('capability_catalog')
