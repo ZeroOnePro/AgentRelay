@@ -52,6 +52,72 @@ class HarnessTest(unittest.TestCase):
             self.assertEqual(args[2:],['--auto-prepare-dependency-request',request['id']])
         self.assertFalse(s.DEPENDENCY_PREPARING)
 
+    def test_failed_dependency_repair_retries_with_original_approval_and_limit(self):
+        (self.p/'package.json').write_text('{}')
+        (self.p/'package-lock.json').write_text('{"lockfileVersion":3,"packages":{"":{}}}')
+        old=s.request_dependency_bundle('demo','npm')
+        old.update(status='ready',bundle_revision=1)
+        s.write_build_record(s.dependency_folder(old['id']),old)
+        previous=s.request_dependency_bundle('demo','npm')
+        ids={old['id']}
+        for attempt in range(3):
+            self.assertNotIn(previous['id'],ids)
+            ids.add(previous['id'])
+            self.assertEqual(previous['repair_of'],old['id'])
+            self.assertTrue(s.dependency_auto_authorized(previous))
+            self.assertEqual(s.request_dependency_bundle('demo','npm')['id'],previous['id'])
+            with patch.object(s,'prepare_npm_bundle',side_effect=ValueError('fixture failure')):
+                with self.assertRaises(ValueError):
+                    s.approve_dependency_request(previous['id'],automatic=True)
+            failed=s.get_dependency_bundle_status(previous['id'])
+            self.assertEqual(failed['status'],'failed')
+            if attempt<2:
+                previous=s.request_dependency_bundle('demo','npm')
+                self.assertEqual(previous['retry_of'],failed['id'])
+                self.assertEqual(previous['retry_attempt'],attempt+1)
+                self.assertEqual(s.get_dependency_bundle_status(failed['id']),failed)
+        with self.assertRaisesRegex(ValueError,'retry limit'):
+            s.request_dependency_bundle('demo','npm')
+        (self.p/'package.json').write_text('{"changed":true}')
+        fresh=s.request_dependency_bundle('demo','npm')
+        self.assertFalse(s.dependency_auto_authorized(fresh))
+        self.assertNotIn('retry_of',fresh)
+
+    def test_dependency_retry_runs_worker_and_reuses_success(self):
+        (self.p/'package.json').write_text('{}')
+        (self.p/'package-lock.json').write_text('{"lockfileVersion":3,"packages":{"":{}}}')
+        old=s.request_dependency_bundle('demo','npm')
+        old.update(status='ready',bundle_revision=1)
+        s.write_build_record(s.dependency_folder(old['id']),old)
+        failed=s.request_dependency_bundle('demo','npm')
+        failed.update(status='failed',reason='ValueError')
+        s.write_build_record(s.dependency_folder(failed['id']),failed)
+        retry=s.request_dependency_bundle('demo','npm')
+        self.assertNotEqual(failed['id'],retry['id'])
+        def fake_prepare(package,lock,output,expected):
+            self.assertEqual(s.sha(Path(lock)),expected)
+            Path(output).write_bytes(b'fixture')
+        def launch(argv,**kwargs):
+            self.assertEqual(argv[-1],retry['id'])
+            s.approve_dependency_request(retry['id'],automatic=True)
+            return s.subprocess.CompletedProcess(argv,0)
+        with patch.object(s,'prepare_npm_bundle',side_effect=fake_prepare),patch.object(s.subprocess,'run',side_effect=launch):
+            s.dependency_prepare_once()
+        self.assertEqual(s.get_dependency_bundle_status(retry['id'])['status'],'ready')
+        self.assertEqual(s.request_dependency_bundle('demo','npm')['id'],retry['id'])
+        self.assertEqual(s.get_dependency_bundle_status(failed['id']),failed)
+
+    def test_unapproved_interrupted_dependency_retry_remains_unapproved(self):
+        (self.p/'requirements.lock').write_text('demo==1 --hash=sha256:'+'a'*64+'\n')
+        old=s.request_dependency_bundle('demo','pip')
+        old.update(status='interrupted')
+        s.write_build_record(s.dependency_folder(old['id']),old)
+        retry=s.request_dependency_bundle('demo','pip')
+        self.assertEqual(retry['retry_of'],old['id'])
+        self.assertFalse(s.dependency_auto_authorized(retry))
+        with self.assertRaises(ValueError):
+            s.approve_dependency_request(retry['id'],automatic=True)
+
     def test_project_list(self):
         self.assertEqual(s.list_projects(),['demo'])
     def test_write_conflict(self):
