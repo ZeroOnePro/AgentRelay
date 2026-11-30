@@ -378,6 +378,10 @@ Explicit implementation requests without exact write paths are routed to
 supervisor scoping rather than wasting local-model calls. No new permissions,
 provider access, or automatic GPT invocation are granted.
 
+### Project runtime parity (v0.11.23)
+
+Manifest-bound npm preparation automatically uses the locally registered project's Node/npm runtime, matching the sandbox. No project code, lifecycle scripts, inherited project environment, or new network permissions are introduced. Failures include fixed diagnostic codes without raw exception messages. Existing ready revision 3 bundles remain valid.
+
 ### Dependency preparation (v0.11.20)
 Older npm bundles are repaired automatically only for previously approved exact manifest hashes. New npm bundles explicitly cache platform-native tarballs, verify SHA512 and test a clean offline installation. To opt in to future changed manifests for a configured project and directory, run locally:
 ```bash
