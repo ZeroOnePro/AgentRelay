@@ -17,6 +17,41 @@ class HarnessTest(unittest.TestCase):
     def tearDown(self):
         for p in reversed(self.patches):p.stop()
         self.tmp.cleanup()
+    def test_deployed_dependency_worker_uses_installed_server_and_approved_manifest(self):
+        (self.p/'package.json').write_text('{}')
+        (self.p/'package-lock.json').write_text('{"lockfileVersion":3,"packages":{"":{}}}')
+        old=s.request_dependency_bundle('demo','npm')
+        old.update(status='ready',bundle_revision=1)
+        s.write_build_record(s.dependency_folder(old['id']),old)
+        request=s.request_dependency_bundle('demo','npm')
+        self.assertTrue(s.dependency_auto_authorized(request))
+        def fake_prepare(package,lock,output,expected):
+            self.assertEqual(s.sha(Path(lock)),expected)
+            Path(output).write_bytes(b'fixture')
+        with patch.object(s,'prepare_npm_bundle',side_effect=fake_prepare):
+            ready=s.approve_dependency_request(request['id'],automatic=True)
+        self.assertEqual(ready['status'],'ready')
+        self.assertEqual(ready['bundle_revision'],s.NPM_BUNDLE_REVISION)
+        (self.p/'package.json').write_text('{"changed":true}')
+        new=s.request_dependency_bundle('demo','npm')
+        self.assertFalse(s.dependency_auto_authorized(new))
+        with self.assertRaises(ValueError):s.approve_dependency_request(new['id'],automatic=True)
+
+    def test_dependency_worker_invokes_only_installed_runtime(self):
+        (self.p/'package.json').write_text('{}')
+        (self.p/'package-lock.json').write_text('{"lockfileVersion":3,"packages":{"":{}}}')
+        old=s.request_dependency_bundle('demo','npm')
+        old.update(status='ready',bundle_revision=1)
+        s.write_build_record(s.dependency_folder(old['id']),old)
+        request=s.request_dependency_bundle('demo','npm')
+        with patch.object(s.subprocess,'run') as run:
+            run.return_value.returncode=0
+            s.dependency_prepare_once()
+            args=run.call_args.args[0]
+            self.assertEqual(Path(args[1]),Path(s.__file__).resolve())
+            self.assertEqual(args[2:],['--auto-prepare-dependency-request',request['id']])
+        self.assertFalse(s.DEPENDENCY_PREPARING)
+
     def test_project_list(self):
         self.assertEqual(s.list_projects(),['demo'])
     def test_write_conflict(self):
