@@ -387,3 +387,6 @@ cd ~/.local/share/wsl-dev-harness
 Revoke with `--disable-auto-dependencies` and the same arguments. pip retains hash-pinned wheelhouse verification; Gradle retains its separate reviewed cache flow. No arbitrary host commands or package lifecycle scripts are enabled. Failed automatic requests remain inspectable and can be retried by explicit local approval. Use dependency.request, dependency.status and dependency.run for offline preparation and execution.
 
 Dependency preparation runs from the deployed server.py runtime, not a separate checkout-only helper. Revision 3 supersedes failed revision 2 automatic requests.
+
+### Dependency retry (v0.11.22)
+Identical failed or interrupted requests create a new request ID with retry lineage; active and ready requests remain deduplicated. Three failures per exact manifest and current bundle revision require local review. Automatic preparation still requires a configured local scope or an older ready npm bundle with identical manifest hashes. No failed record is deleted.
