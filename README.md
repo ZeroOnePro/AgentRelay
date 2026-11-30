@@ -368,3 +368,11 @@ Use `device.ios.sideloadly.prepare(project="fifa16",path=...,expected_sha256=...
 - Repeated identical operations (including alternating reads and omitted versus zero offsets) are redirected and eventually escalated. Source-write tasks without new source progress for 120 steps are escalated; revisiting a previous file hash is not new progress.
 - Bounded journal compaction preserves recent observations, progress and older evidence hashes without growing past the state cap. The prompt includes recent inspected-page metadata and reduces observation bytes under measured context pressure. No automatic increase of the locally configured model context or concurrency.
 - Write permissions require canonical exact file paths with existing parents, never directory wildcards. Supervisor-reviewed `agent.resume` can explicitly correct an invalid write scope while preserving the original goal and acceptance. Process restarts mark active attempts interrupted; unconfirmed operations are not automatically replayed. Restart recovery still requires reviewed resume. No change to host approval, network, deployment or isolation boundaries.
+
+### Dependency preparation (v0.11.19)
+Older npm bundles are repaired automatically only for previously approved exact manifest hashes. New npm bundles explicitly cache platform-native tarballs, verify SHA512 and test a clean offline installation. To opt in to future changed manifests for a configured project and directory, run locally:
+```bash
+cd ~/.local/share/wsl-dev-harness
+.venv/bin/python local-preflight.py --enable-auto-dependencies BudgeBook npm frontend
+```
+Revoke with `--disable-auto-dependencies` and the same arguments. pip retains hash-pinned wheelhouse verification; Gradle retains its separate reviewed cache flow. No arbitrary host commands or package lifecycle scripts are enabled. Failed automatic requests remain inspectable and can be retried by explicit local approval. Use dependency.request, dependency.status and dependency.run for offline preparation and execution.

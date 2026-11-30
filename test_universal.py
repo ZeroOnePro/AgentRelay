@@ -330,6 +330,29 @@ class UniversalTest(unittest.TestCase):
         with self.assertRaises(ValueError):s.approved_dependency_bundle(req['id'],'Other')
         with self.assertRaises(ValueError):s.approved_dependency_bundle(req['id'],'Deps','npm')
 
+    def test_old_npm_bundle_auto_repairs_exact_manifest_only(self):
+        s.create_project('Repair')
+        root=self.root/'Repair'
+        (root/'package.json').write_text('{}')
+        (root/'package-lock.json').write_text('{"lockfileVersion":3,"packages":{"":{}}}')
+        old=s.request_dependency_bundle('Repair','npm')
+        folder=s.dependency_folder(old['id'])
+        old.pop('bundle_revision',None)
+        old['status']='ready'
+        s.write_build_record(folder,old)
+        repair=s.request_dependency_bundle('Repair','npm')
+        self.assertNotEqual(repair['id'],old['id'])
+        self.assertEqual(repair['repair_of'],old['id'])
+        self.assertEqual(repair['bundle_revision'],2)
+        self.assertTrue(s.dependency_auto_authorized(repair))
+        self.assertEqual(s.request_dependency_bundle('Repair','npm')['id'],repair['id'])
+        modified=dict(repair,manifest_hashes={'package.json':'0'*64})
+        self.assertFalse(s.dependency_auto_authorized(modified))
+        (root/'package.json').write_text('{"changed":true}')
+        new=s.request_dependency_bundle('Repair','npm')
+        self.assertFalse(s.dependency_auto_authorized(new))
+        self.assertNotIn('repair_of',new)
+
     def test_npm_manifest_protocols_rejected(self):
         lock={'lockfileVersion':3,'packages':{'':{}}}
         for spec in ('git+https://github.com/a/b','file:../other','https://example.com/a.tgz','github:a/b','workspace:*'):
