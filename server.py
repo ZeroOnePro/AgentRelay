@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import uuid
+import zipfile
 
 CONFIG_PATH = Path(os.environ.get('DEV_HARNESS_CONFIG', str(Path.home() / '.config/wsl-dev-harness/config.json')))
 CONFIG = json.loads(CONFIG_PATH.read_text()) if CONFIG_PATH.is_file() else {}
@@ -41,7 +42,8 @@ LOCK = threading.RLock()
 CANCEL = {}
 ACTIVE_WEIGHT = 0
 DEPENDENCY_PREPARING=False
-NPM_BUNDLE_REVISION=2
+NPM_BUNDLE_REVISION=3
+DEPENDENCY_FETCH_ENV={'PATH':'/usr/local/bin:/usr/bin:/bin','LANG':'C.UTF-8'}
 TERMINALS = {}
 SCHEDULE = threading.Condition(LOCK)
 TERMINAL = {'succeeded', 'failed', 'cancelled', 'timeout', 'log_limit', 'interrupted'}
@@ -215,7 +217,7 @@ def deployment_activity():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.19', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'dependency_automatic_preparation': {'npm_bundle_revision':NPM_BUNDLE_REVISION,'approved_manifest_repair':True,'new_manifests':'local project-directory opt-in','managers':['npm','pip']}, 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.20', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'dependency_automatic_preparation': {'npm_bundle_revision':NPM_BUNDLE_REVISION,'approved_manifest_repair':True,'new_manifests':'local project-directory opt-in','managers':['npm','pip']}, 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -1090,6 +1092,285 @@ def dependency_auto_authorized(record):
     except (OSError,ValueError,KeyError):return False
 
 
+def atomic_json(path,data):
+    if path.is_symlink(): raise ValueError('Refusing symlink configuration')
+    path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    fd,tmp=tempfile.mkstemp(prefix='.local-preflight-',dir=path.parent)
+    try:
+        with os.fdopen(fd,'w') as f:
+            json.dump(data,f,indent=2);f.write('\n');f.flush();os.fsync(f.fileno())
+        os.replace(tmp,path)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+
+def regular_input(path):
+    p=Path(path).expanduser()
+    if not p.is_absolute() or any(x=='..' or not allowed(x) for x in p.parts[1:]):
+        raise ValueError('Input must be an absolute path without restricted components')
+    for part in (p,*p.parents):
+        if part.is_symlink():raise ValueError('Symlink input or parent is not permitted')
+    st=p.stat()
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1:
+        raise ValueError('Input must be a single regular file')
+    return p
+
+
+def sha(path):
+    with path.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+
+def locked_requirements(text):
+    """Only pinned PyPI package names and SHA256 wheel hashes; no URLs/options/includes."""
+    clean=[]
+    pattern=re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*==[A-Za-z0-9][A-Za-z0-9.+!_-]*(?:\s+--hash=sha256:[a-fA-F0-9]{64})+')
+    for line in text.splitlines():
+        line=line.strip()
+        if not line or line.startswith('#'):continue
+        if not pattern.fullmatch(line):raise ValueError('Each requirement must be name==version followed by SHA256 hashes, on one line')
+        clean.append(line)
+    if not clean or len(clean)>500:raise ValueError('Select 1–500 pinned requirements')
+    return '\n'.join(clean)+'\n'
+
+
+def prepare_wheelhouse(lock,output):
+    """Local network fetch, explicit CLI consent; only wheels, no project code execution."""
+    lock=regular_input(lock)
+    output=Path(output).expanduser().absolute()
+    if output.suffix!='.zip' or output.exists() or output.is_symlink() or not output.parent.is_dir():
+        raise ValueError('Choose a new .zip output in an existing directory')
+    normalized=locked_requirements(lock.read_text())
+    with tempfile.TemporaryDirectory(prefix='harness-wheelhouse-') as tmp:
+        folder=Path(tmp); req=folder/'requirements.lock';req.write_text(normalized)
+        wheels=folder/'wheels';wheels.mkdir()
+        env=dict(DEPENDENCY_FETCH_ENV,HOME=tmp,PIP_CONFIG_FILE=os.devnull)
+        cmd=['/usr/bin/python3','-m','pip','--isolated','download','--disable-pip-version-check','--no-input',
+             '--index-url','https://pypi.org/simple','--require-hashes','--only-binary=:all:',
+             '--dest',str(wheels),'-r',str(req)]
+        print('Fetching reviewed hash-pinned wheels for system Python:',flush=True)
+        subprocess.run(cmd,env=env,check=True,timeout=900)
+        entries=sorted(wheels.iterdir())
+        if not entries or any(p.suffix!='.whl' or p.is_symlink() or not p.is_file() for p in entries):
+            raise ValueError('Unexpected wheelhouse download')
+        if sum(p.stat().st_size for p in entries)>1_000_000_000:raise ValueError('Wheelhouse exceeds 1 GB')
+        # Exclusive creation prevents overwrite, including a concurrent destination.
+        with output.open('xb') as stream:
+            with zipfile.ZipFile(stream,'w',compression=zipfile.ZIP_STORED) as z:
+                z.write(req,'requirements.lock')
+                for wheel in entries:z.write(wheel,'wheels/'+wheel.name)
+    print('Wheelhouse:',output)
+    print('SHA256:',sha(output))
+    return output
+
+def validate_npm_lock(package,lock):
+    """Limit the network fetch to integrity-pinned npm registry packages, no Git/file/workspace dependencies."""
+    from urllib.parse import urlsplit
+    if not isinstance(package,dict) or not isinstance(lock,dict) or lock.get('lockfileVersion') not in (2,3):
+        raise ValueError('npm lockfile v2/v3 required')
+    packages=lock.get('packages')
+    if not isinstance(packages,dict) or '' not in packages or len(packages)>10000 or package.get('workspaces'):
+        raise ValueError('Expected a bounded non-workspace npm lockfile')
+    def validate_specs(obj):
+        for field in ('dependencies','devDependencies','optionalDependencies','peerDependencies'):
+            specs=obj.get(field,{})
+            if not isinstance(specs,dict):raise ValueError('Invalid npm dependency map')
+            for name,spec in specs.items():
+                if not isinstance(spec,str) or not re.fullmatch(r'[0-9A-Za-z*^~<>=|.+ -]+',spec) or spec.startswith('.'):
+                    raise ValueError('Non-registry npm dependency spec: '+name)
+        if obj.get('overrides'):raise ValueError('npm overrides require separate review')
+    validate_specs(package)
+    for key,item in packages.items():
+        if not isinstance(item,dict):raise ValueError('Invalid npm lock entry')
+        validate_specs(item)
+        if key=='':continue
+        if not key.startswith('node_modules/') or '..' in Path(key).parts or item.get('link'):
+            raise ValueError('Local, linked or workspace package not supported')
+        # npm v3 records bundled children without their own tarball URL/hash.
+        # Permit only a direct declared bundle member of a separately pinned
+        # registry archive. The archive SHA512 covers the bundled bytes.
+        if item.get('inBundle') is True:
+            parent, separator, name = key.rpartition('/node_modules/')
+            owner = packages.get(parent)
+            if (lock['lockfileVersion'] != 3 or not separator or not isinstance(owner,dict)
+                    or owner.get('inBundle') or owner.get('link')
+                    or not re.fullmatch(r'(?:@[a-z0-9_.-]+/)?[a-z0-9_.-]+',name)
+                    or not isinstance(owner.get('bundleDependencies'),list)
+                    or name not in owner['bundleDependencies']
+                    or name not in owner.get('dependencies',{})
+                    or 'resolved' in item or 'integrity' in item
+                    or not isinstance(item.get('version'),str)
+                    or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?',item['version'])):
+                raise ValueError('Unverified npm bundled package: '+key)
+            # Every owner is independently validated by this same loop.
+            continue
+        resolved=item.get('resolved','')
+        u=urlsplit(resolved)
+        if u.scheme!='https' or u.netloc!='registry.npmjs.org' or not u.path.startswith('/') or u.query or u.fragment:
+            raise ValueError('Only npm registry HTTPS tarballs are allowed: '+key)
+        if not isinstance(item.get('integrity'),str) or not re.fullmatch(r'sha512-[A-Za-z0-9+/]+={0,2}',item['integrity']):
+            raise ValueError('SHA512 integrity required: '+key)
+    # v2 may contain a duplicate legacy dependency tree. Reject inconsistent
+    # or unreviewed URLs there rather than allowing npm to interpret them.
+    def validate_legacy(tree,depth=0):
+        if not isinstance(tree,dict) or depth>30:raise ValueError('Invalid legacy npm lock tree')
+        for name,item in tree.items():
+            if not isinstance(item,dict):raise ValueError('Invalid legacy npm entry')
+            resolved=item.get('resolved')
+            if resolved:
+                u=urlsplit(resolved)
+                if u.scheme!='https' or u.netloc!='registry.npmjs.org' or u.query or u.fragment:
+                    raise ValueError('Unreviewed legacy npm URL: '+name)
+                if not re.fullmatch(r'sha512-[A-Za-z0-9+/]+={0,2}',item.get('integrity','')):
+                    raise ValueError('Unpinned legacy npm dependency: '+name)
+            if 'dependencies' in item:validate_legacy(item['dependencies'],depth+1)
+    if 'dependencies' in lock:validate_legacy(lock['dependencies'])
+    return len(packages)-1
+
+
+def npm_native_entries(lock,system='linux',arch=None,libc=None):
+    import platform
+    arch=arch or {'x86_64':'x64','aarch64':'arm64'}.get(platform.machine())
+    libc=libc or ('glibc' if platform.libc_ver()[0]=='glibc' else 'musl')
+    if arch not in ('x64','arm64'):raise ValueError('Unsupported npm native architecture')
+    result=[]
+    for name,item in lock['packages'].items():
+        if not name or item.get('inBundle') or not any(k in item for k in ('os','cpu','libc')):continue
+        def accepts(values,value):
+            return not values or ('!'+value not in values and
+                (not any(not v.startswith('!') for v in values) or value in values))
+        if all(accepts(item.get(k,[]),v) for k,v in [('os',system),('cpu',arch),('libc',libc)]):
+            # Many native lock entries omit libc; platform-specific names still identify ABI.
+            if name.endswith('-musl') and libc!='musl' or name.endswith('-gnu') and libc!='glibc':continue
+            result.append((name,item))
+    return result
+
+
+def verify_npm_cached_integrity(cache,integrity):
+    import base64
+    raw=base64.b64decode(integrity.removeprefix('sha512-'),validate=True)
+    if len(raw)!=64:raise ValueError('Invalid npm SHA512 digest')
+    h=raw.hex()
+    path=cache/'_cacache'/'content-v2'/'sha512'/h[:2]/h[2:4]/h[4:]
+    if path.is_symlink() or not path.is_file():raise ValueError('Native npm tarball absent from cache')
+    with path.open('rb') as stream:
+        if hashlib.file_digest(stream,'sha512').digest()!=raw:raise ValueError('Native npm tarball integrity mismatch')
+
+
+def prepare_npm_bundle(package_path,lock_path,output,expected_lock_hash):
+    package_path=regular_input(package_path);lock_path=regular_input(lock_path)
+    output=Path(output).expanduser().absolute()
+    if output.suffix!='.zip' or output.exists() or output.is_symlink() or not output.parent.is_dir():
+        raise ValueError('Choose a new .zip output in an existing directory')
+    if max(package_path.stat().st_size,lock_path.stat().st_size)>16_000_000:raise ValueError('npm manifest too large')
+    package_bytes=package_path.read_bytes();lock_bytes=lock_path.read_bytes()
+    if hashlib.sha256(lock_bytes).hexdigest()!=expected_lock_hash:raise ValueError('Reviewed npm lock hash mismatch')
+    parsed_lock=json.loads(lock_bytes)
+    count=validate_npm_lock(json.loads(package_bytes),parsed_lock)
+    native=npm_native_entries(parsed_lock)
+    with tempfile.TemporaryDirectory(prefix='harness-npm-bundle-') as tmp:
+        root=Path(tmp);project=root/'project';project.mkdir();cache=root/'cache';cache.mkdir()
+        (project/'package.json').write_bytes(package_bytes);(project/'package-lock.json').write_bytes(lock_bytes)
+        # npm rejects loading one path as both the user and global config.
+        # Isolate each with a different empty file instead of sharing /dev/null.
+        user_config=root/'user.npmrc';global_config=root/'global.npmrc'
+        user_config.touch(mode=0o600);global_config.touch(mode=0o600)
+        env=dict(DEPENDENCY_FETCH_ENV,HOME=tmp,NPM_CONFIG_USERCONFIG=str(user_config),NPM_CONFIG_GLOBALCONFIG=str(global_config))
+        cmd=['/usr/bin/npm','ci','--include=optional','--ignore-scripts','--no-audit','--no-fund','--registry=https://registry.npmjs.org/',
+             '--cache',str(cache),'--userconfig='+str(user_config),'--globalconfig='+str(global_config)]
+        print('Fetching reviewed npm lock:',count,'packages; lifecycle scripts disabled',flush=True)
+        # Explicitly cache native tarballs even when host npm silently omits optional packages.
+        for name,item in native:
+            try:verify_npm_cached_integrity(cache,item['integrity'])
+            except ValueError:
+                subprocess.run(['/usr/bin/npm','cache','add',item['resolved'],*cmd[2:]],
+                               cwd=project,env=env,check=True,timeout=120)
+                verify_npm_cached_integrity(cache,item['integrity'])
+        subprocess.run(cmd,cwd=project,env=env,check=True,timeout=900)
+        # A clean offline install must work from the exact bundle that will enter the sandbox.
+        shutil.rmtree(project/'node_modules',ignore_errors=True)
+        subprocess.run([*cmd,'--offline'],cwd=project,env=env,check=True,timeout=900)
+        for name,item in native:
+            verify_npm_cached_integrity(cache,item['integrity'])
+            parent=project/Path(name).parent
+            # Nested packages whose owning dependency was not installed are not required.
+            if (parent.is_dir() or '/node_modules/' not in name) and not (project/name/'package.json').is_file():
+                raise ValueError('Native npm dependency missing after offline install: '+name)
+        files=[]
+        if (cache/'_cacache').is_dir():
+            for p in sorted((cache/'_cacache').rglob('*')):
+                if p.is_symlink():raise ValueError('Unexpected symlink in npm cache')
+                if p.is_file():
+                    if p.stat().st_nlink!=1:raise ValueError('Unexpected hard link in npm cache')
+                    files.append(p)
+        if len(files)>60000 or sum(p.stat().st_size for p in files)>1_000_000_000:
+            raise ValueError('npm cache exceeds bundle limit')
+        with output.open('xb') as stream:
+            with zipfile.ZipFile(stream,'w',compression=zipfile.ZIP_STORED) as z:
+                z.writestr('package.json',package_bytes);z.writestr('package-lock.json',lock_bytes)
+                for p in files:z.write(p,'cache/'+p.relative_to(cache).as_posix())
+    print('npm offline bundle:',output)
+    print('SHA256:',sha(output))
+    return output
+
+def set_dependency_auto_scope(project,manager,directory,enabled=True):
+    if project not in PROJECT_CONFIG or manager not in ('npm','pip'):
+        raise ValueError('An existing locally configured project and npm/pip are required')
+    if Path(directory).as_posix()!=directory or not path_for(project,directory).is_dir():
+        raise ValueError('Canonical project-relative directory required')
+    path=STATE/'dependency-auto-policy.json'
+    if path.exists():
+        st=path.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_mode&0o077 or st.st_size>32768:
+            raise ValueError('Unsafe dependency auto policy')
+        config=json.loads(path.read_text())
+    else:config={}
+    scope=config.setdefault(project,{}).setdefault(manager,[])
+    if enabled and directory not in scope:scope.append(directory)
+    if not enabled and directory in scope:scope.remove(directory)
+    atomic_json(path,config)
+    return {'project':project,'manager':manager,'directory':directory,'enabled':enabled}
+
+def approve_dependency_request(request_id,automatic=False):
+    """Local invocation explicitly approves one frozen request; no general network grant."""
+    import fcntl
+    import time
+    folder=dependency_folder(request_id)
+    with (folder/'operator.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        record=get_dependency_bundle_status(request_id)
+        if record['status']!='awaiting_approval' and not (not automatic and record['status']=='failed'):raise ValueError('Request is not pending')
+        if automatic and not dependency_auto_authorized(record):raise ValueError('No local automatic dependency approval')
+        expected_names=('requirements.lock',) if record['manager']=='pip' else ('package.json','package-lock.json')
+        expected_paths={(Path(record['directory'])/n).as_posix() for n in expected_names}
+        if set(record['manifest_hashes'])!=expected_paths:raise ValueError('Invalid request manifests')
+        with tempfile.TemporaryDirectory(prefix='harness-dependency-review-') as tmp:
+            review=Path(tmp)
+            for relative,expected in record['manifest_hashes'].items():
+                info=read_file(record['project'],relative)
+                if info['sha256']!=expected:raise ValueError('Manifest changed since request: '+relative)
+                (review/Path(relative).name).write_bytes(info['text'].encode())
+            print('APPROVED: exact manifest hashes:',json.dumps(record['manifest_hashes']),flush=True)
+            record.update(status='preparing',started_at=time.time())
+            write_build_record(folder,record)
+            try:
+                bundle=folder/'bundle.zip'
+                # An explicit local retry can discard only the incomplete bundle for this request.
+                if bundle.exists():
+                    if bundle.is_symlink() or not bundle.is_file():raise ValueError('Unsafe incomplete bundle')
+                    bundle.unlink()
+                if record['manager']=='pip':
+                    prepare_wheelhouse(str(review/'requirements.lock'),str(bundle))
+                else:
+                    expected=record['manifest_hashes'][(Path(record['directory'])/'package-lock.json').as_posix()]
+                    prepare_npm_bundle(str(review/'package.json'),str(review/'package-lock.json'),str(bundle),expected)
+                record.update(status='ready',bundle_sha256=sha(bundle),bundle_label='dependency-'+request_id+'.zip',finished_at=time.time())
+                if record['manager']=='npm':record['bundle_revision']=NPM_BUNDLE_REVISION
+                write_build_record(folder,record)
+                print('READY: '+record['bundle_label']+'; no MCP restart required',flush=True)
+                return record
+            except BaseException as exc:
+                record.update(status='failed',reason=type(exc).__name__,finished_at=time.time())
+                write_build_record(folder,record)
+                raise
+
 def dependency_prepare_once():
     global DEPENDENCY_PREPARING
     base=STATE/'dependency-requests'
@@ -1111,7 +1392,7 @@ def dependency_prepare_once():
              'DEV_HARNESS_STATE':str(STATE),'DEV_HARNESS_WORKSPACE':str(ROOT),'DEV_HARNESS_PROJECTS':','.join(PROJECTS)}
         # Fixed trusted installation script; no project source or arbitrary argv executed.
         try:
-            result=subprocess.run([sys.executable,str(Path(__file__).with_name('local-preflight.py')),
+            result=subprocess.run([sys.executable,str(Path(__file__).resolve()),
                                    '--auto-prepare-dependency-request',selected['id']],
                                   env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=3600)
             failed=result.returncode!=0
@@ -1165,7 +1446,9 @@ def request_dependency_bundle(project: str, manager: str, directory: str = '.'):
             if manager=='npm' and existing['status']=='ready' and existing.get('bundle_revision',1)<NPM_BUNDLE_REVISION:
                 repair_of=existing['id'];continue
             if existing['status'] in ('awaiting_approval','preparing','ready'):return existing
-            if existing['status']=='failed' and dependency_auto_authorized(existing):return existing
+            if existing['status']=='failed' and dependency_auto_authorized(existing):
+                if manager=='npm' and existing.get('bundle_revision',1)<NPM_BUNDLE_REVISION:continue
+                return existing
         rid=uuid.uuid4().hex;folder=base/rid;folder.mkdir(mode=0o700)
         record={'id':rid,'project':project,'manager':manager,'directory':directory,'manifest_hashes':files,
                 'status':'awaiting_approval','created_at':time.time()}
@@ -6348,6 +6631,10 @@ def invoke_capability(name: str, arguments: dict):
 
 if __name__ == '__main__':
     import sys
+    if len(sys.argv)==3 and sys.argv[1]=='--auto-prepare-dependency-request':
+        recover_projects();approve_dependency_request(sys.argv[2],automatic=True);sys.exit(0)
+    if len(sys.argv)==5 and sys.argv[1] in ('--enable-auto-dependencies','--disable-auto-dependencies'):
+        print(json.dumps(set_dependency_auto_scope(*sys.argv[2:],enabled=sys.argv[1]=='--enable-auto-dependencies')));sys.exit(0)
     if any(x in sys.argv for x in ('--host-ops-approve','--host-ops-install-policy','--host-ops-enable-diagnostics','--host-ops-enable-fifa-lan','--host-ops-review-fifa-lan','--host-ops-diagnostic')):
         host_ops_local_cli();sys.exit(0)
     recover_projects()

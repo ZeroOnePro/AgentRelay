@@ -343,7 +343,7 @@ class UniversalTest(unittest.TestCase):
         repair=s.request_dependency_bundle('Repair','npm')
         self.assertNotEqual(repair['id'],old['id'])
         self.assertEqual(repair['repair_of'],old['id'])
-        self.assertEqual(repair['bundle_revision'],2)
+        self.assertEqual(repair['bundle_revision'],s.NPM_BUNDLE_REVISION)
         self.assertTrue(s.dependency_auto_authorized(repair))
         self.assertEqual(s.request_dependency_bundle('Repair','npm')['id'],repair['id'])
         modified=dict(repair,manifest_hashes={'package.json':'0'*64})
