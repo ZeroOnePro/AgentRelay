@@ -380,6 +380,32 @@ class UniversalTest(unittest.TestCase):
             self.assertNotIn('--force',argv)
 
 
+    def test_npm_preparation_runtime_uses_local_project_node(self):
+        s.create_project('NodeProject')
+        home=Path(self.tmp.name)/'npm-home'
+        root=home/'.local/share/wsl-dev-harness-runtime/NodeProject/node24'
+        (root/'bin').mkdir(parents=True)
+        for name in ('node','npm'):
+            exe=root/'bin'/name
+            exe.write_text('#!/bin/sh\nexit 0\n')
+            exe.chmod(0o700)
+        spec=Path(self.tmp.name)/'npm-profile.json'
+        spec.write_text(json.dumps({'bins':['bin'],'executables':['node','npm'],'env':{}}))
+        with patch.object(s.Path,'home',return_value=home):
+            ops['register_runtime_profile']('NodeProject','node24',str(spec))
+            npm, path=s.npm_preparation_runtime('NodeProject')
+            self.assertEqual(npm,str(root/'bin/npm'))
+            self.assertEqual(path.split(':')[0],str(root/'bin'))
+            self.assertEqual(s.npm_preparation_runtime(None),('/usr/bin/npm',s.DEPENDENCY_FETCH_ENV['PATH']))
+            (root/'bin/npm').unlink()
+            (root/'bin/npm').symlink_to('/usr/bin/python3')
+            with self.assertRaises(ValueError):s.npm_preparation_runtime('NodeProject')
+
+    def test_npm_prepare_failure_reports_safe_category(self):
+        self.assertEqual(s.dependency_failure_code(ValueError('Native npm dependency missing after offline install: arbitrary details')),'NPM_NATIVE_INSTALL_MISSING')
+        self.assertEqual(s.dependency_failure_code(ValueError('private error detail')),'VALIDATION_FAILED')
+        self.assertEqual(s.dependency_failure_code(subprocess.CalledProcessError(1,['private'])),'COMMAND_FAILED')
+
     def test_generic_runtime_profile_non_java_and_registration(self):
         s.create_project('NovelStack')
         home=Path(self.tmp.name)/'home'

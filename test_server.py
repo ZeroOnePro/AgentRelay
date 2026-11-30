@@ -25,7 +25,8 @@ class HarnessTest(unittest.TestCase):
         s.write_build_record(s.dependency_folder(old['id']),old)
         request=s.request_dependency_bundle('demo','npm')
         self.assertTrue(s.dependency_auto_authorized(request))
-        def fake_prepare(package,lock,output,expected):
+        def fake_prepare(package,lock,output,expected,*,project_name):
+            self.assertEqual(project_name,'demo')
             self.assertEqual(s.sha(Path(lock)),expected)
             Path(output).write_bytes(b'fixture')
         with patch.object(s,'prepare_npm_bundle',side_effect=fake_prepare):
@@ -94,7 +95,8 @@ class HarnessTest(unittest.TestCase):
         s.write_build_record(s.dependency_folder(failed['id']),failed)
         retry=s.request_dependency_bundle('demo','npm')
         self.assertNotEqual(failed['id'],retry['id'])
-        def fake_prepare(package,lock,output,expected):
+        def fake_prepare(package,lock,output,expected,*,project_name):
+            self.assertEqual(project_name,'demo')
             self.assertEqual(s.sha(Path(lock)),expected)
             Path(output).write_bytes(b'fixture')
         def launch(argv,**kwargs):

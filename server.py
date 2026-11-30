@@ -217,7 +217,7 @@ def deployment_activity():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.22', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'dependency_automatic_preparation': {'npm_bundle_revision':NPM_BUNDLE_REVISION,'approved_manifest_repair':True,'new_manifests':'local project-directory opt-in','managers':['npm','pip']}, 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.23', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'dependency_automatic_preparation': {'npm_bundle_revision':NPM_BUNDLE_REVISION,'approved_manifest_repair':True,'new_manifests':'local project-directory opt-in','managers':['npm','pip']}, 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -1254,7 +1254,61 @@ def verify_npm_cached_integrity(cache,integrity):
         if hashlib.file_digest(stream,'sha512').digest()!=raw:raise ValueError('Native npm tarball integrity mismatch')
 
 
-def prepare_npm_bundle(package_path,lock_path,output,expected_lock_hash):
+def npm_preparation_runtime(project=None):
+    """Use the same locally registered Node/npm toolchain as the sandbox.
+    Never execute project files or import project environment into network fetches.
+    """
+    if project is None:
+        return '/usr/bin/npm', DEPENDENCY_FETCH_ENV['PATH']
+    profiles=runtime_profiles(project)
+    _, flags, executables=runtime_profile_args(project,profiles)
+    declared=set(executables)
+    if not declared.intersection({'node','npm'}):
+        return '/usr/bin/npm', DEPENDENCY_FETCH_ENV['PATH']
+    if not {'node','npm'}.issubset(declared):
+        raise ValueError('Incomplete staged Node/npm runtime')
+    paths=flags[2].split(':')
+    root=runtime_root(project)
+    selected={}
+    for entry in paths:
+        if not entry.startswith('/toolchains/'):continue
+        rel=Path(entry).relative_to('/toolchains')
+        profile=root/rel.parts[0]
+        directory=root/rel
+        for exe in ('node','npm'):
+            p=directory/exe
+            if exe not in selected and p.is_file() and os.access(p,os.X_OK):
+                if not p.resolve().is_relative_to(profile.resolve()):
+                    raise ValueError('Unsafe staged Node/npm executable')
+                selected[exe]=p
+    if set(selected)!={'node','npm'} or selected['node'].parent!=selected['npm'].parent:
+        raise ValueError('Inconsistent staged Node/npm runtime')
+    directory=selected['node'].parent
+    return str(selected['npm']), str(directory)+':'+DEPENDENCY_FETCH_ENV['PATH']
+
+
+def dependency_failure_code(exc):
+    """Return fixed, non-secret diagnostic categories; never expose exception text."""
+    if isinstance(exc, subprocess.TimeoutExpired):return 'COMMAND_TIMEOUT'
+    if isinstance(exc, subprocess.CalledProcessError):return 'COMMAND_FAILED'
+    if isinstance(exc, ValueError):
+        message=str(exc)
+        for prefix,code in (
+            ('Incomplete staged Node/npm runtime','NPM_RUNTIME_INCOMPLETE'),
+            ('Inconsistent staged Node/npm runtime','NPM_RUNTIME_INCONSISTENT'),
+            ('Unsafe staged Node/npm executable','NPM_RUNTIME_UNSAFE'),
+            ('Native npm dependency missing after offline install:','NPM_NATIVE_INSTALL_MISSING'),
+            ('Native npm tarball absent from cache','NPM_NATIVE_CACHE_MISSING'),
+            ('Native npm tarball integrity mismatch','NPM_NATIVE_INTEGRITY'),
+            ('Reviewed npm lock hash mismatch','NPM_MANIFEST_HASH_MISMATCH'),
+            ('Unverified npm bundled package:','NPM_BUNDLED_LOCK_INVALID'),
+        ):
+            if message.startswith(prefix):return code
+        return 'VALIDATION_FAILED'
+    return 'PREPARATION_FAILED'
+
+
+def prepare_npm_bundle(package_path,lock_path,output,expected_lock_hash,project_name=None):
     package_path=regular_input(package_path);lock_path=regular_input(lock_path)
     output=Path(output).expanduser().absolute()
     if output.suffix!='.zip' or output.exists() or output.is_symlink() or not output.parent.is_dir():
@@ -1272,15 +1326,16 @@ def prepare_npm_bundle(package_path,lock_path,output,expected_lock_hash):
         # Isolate each with a different empty file instead of sharing /dev/null.
         user_config=root/'user.npmrc';global_config=root/'global.npmrc'
         user_config.touch(mode=0o600);global_config.touch(mode=0o600)
-        env=dict(DEPENDENCY_FETCH_ENV,HOME=tmp,NPM_CONFIG_USERCONFIG=str(user_config),NPM_CONFIG_GLOBALCONFIG=str(global_config))
-        cmd=['/usr/bin/npm','ci','--include=optional','--ignore-scripts','--no-audit','--no-fund','--registry=https://registry.npmjs.org/',
+        npm, runtime_path=npm_preparation_runtime(project_name)
+        env=dict(DEPENDENCY_FETCH_ENV,PATH=runtime_path,HOME=tmp,NPM_CONFIG_USERCONFIG=str(user_config),NPM_CONFIG_GLOBALCONFIG=str(global_config))
+        cmd=[npm,'ci','--include=optional','--ignore-scripts','--no-audit','--no-fund','--registry=https://registry.npmjs.org/',
              '--cache',str(cache),'--userconfig='+str(user_config),'--globalconfig='+str(global_config)]
         print('Fetching reviewed npm lock:',count,'packages; lifecycle scripts disabled',flush=True)
         # Explicitly cache native tarballs even when host npm silently omits optional packages.
         for name,item in native:
             try:verify_npm_cached_integrity(cache,item['integrity'])
             except ValueError:
-                subprocess.run(['/usr/bin/npm','cache','add',item['resolved'],*cmd[2:]],
+                subprocess.run([npm,'cache','add',item['resolved'],*cmd[2:]],
                                cwd=project,env=env,check=True,timeout=120)
                 verify_npm_cached_integrity(cache,item['integrity'])
         subprocess.run(cmd,cwd=project,env=env,check=True,timeout=900)
@@ -1360,14 +1415,15 @@ def approve_dependency_request(request_id,automatic=False):
                     prepare_wheelhouse(str(review/'requirements.lock'),str(bundle))
                 else:
                     expected=record['manifest_hashes'][(Path(record['directory'])/'package-lock.json').as_posix()]
-                    prepare_npm_bundle(str(review/'package.json'),str(review/'package-lock.json'),str(bundle),expected)
+                    prepare_npm_bundle(str(review/'package.json'),str(review/'package-lock.json'),str(bundle),expected,project_name=record['project'])
+                record.pop('reason',None);record.pop('failure_code',None)
                 record.update(status='ready',bundle_sha256=sha(bundle),bundle_label='dependency-'+request_id+'.zip',finished_at=time.time())
                 if record['manager']=='npm':record['bundle_revision']=NPM_BUNDLE_REVISION
                 write_build_record(folder,record)
                 print('READY: '+record['bundle_label']+'; no MCP restart required',flush=True)
                 return record
             except BaseException as exc:
-                record.update(status='failed',reason=type(exc).__name__,finished_at=time.time())
+                record.update(status='failed',reason=type(exc).__name__,failure_code=dependency_failure_code(exc),finished_at=time.time())
                 write_build_record(folder,record)
                 raise
 
