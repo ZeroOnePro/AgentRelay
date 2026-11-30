@@ -217,7 +217,7 @@ def deployment_activity():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.21', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'dependency_automatic_preparation': {'npm_bundle_revision':NPM_BUNDLE_REVISION,'approved_manifest_repair':True,'new_manifests':'local project-directory opt-in','managers':['npm','pip']}, 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.22', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'dependency_automatic_preparation': {'npm_bundle_revision':NPM_BUNDLE_REVISION,'approved_manifest_repair':True,'new_manifests':'local project-directory opt-in','managers':['npm','pip']}, 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -1436,24 +1436,37 @@ def request_dependency_bundle(project: str, manager: str, directory: str = '.'):
         base=STATE/'dependency-requests';base.mkdir(mode=0o700,parents=True,exist_ok=True)
         if base.is_symlink():raise ValueError('Invalid dependency request directory')
         entries=list(base.iterdir())
-        if len(entries)>=256:raise ValueError('Dependency request limit reached; local retention review required')
-        repair_of=None
+        matches=[]
         for folder in entries:
             if not valid_job_id(folder.name):continue
             try: existing=get_dependency_bundle_status(folder.name)
             except (OSError,ValueError,KeyError):continue
-            if not all(existing.get(k)==v for k,v in [('project',project),('manager',manager),('directory',directory),('manifest_hashes',files)]):continue
-            if manager=='npm' and existing['status']=='ready' and existing.get('bundle_revision',1)<NPM_BUNDLE_REVISION:
-                repair_of=existing['id'];continue
-            if existing['status'] in ('awaiting_approval','preparing','ready'):return existing
-            if existing['status']=='failed' and dependency_auto_authorized(existing):
-                if manager=='npm' and existing.get('bundle_revision',1)<NPM_BUNDLE_REVISION:continue
+            if all(existing.get(k)==v for k,v in [('project',project),('manager',manager),('directory',directory),('manifest_hashes',files)]):
+                matches.append(existing)
+        matches.sort(key=lambda x:(x.get('created_at',0),x['id']),reverse=True)
+        repair_of=None
+        failed=[]
+        for existing in matches:
+            status=existing['status']
+            current=manager!='npm' or existing.get('bundle_revision',1)>=NPM_BUNDLE_REVISION
+            if status=='ready':
+                if current:return existing
+                if repair_of is None:repair_of=existing['id']
+            elif status in ('awaiting_approval','preparing') and current:
                 return existing
+            elif status in ('failed','interrupted') and current:
+                failed.append(existing)
+        if len(failed)>=3:
+            raise ValueError('Dependency retry limit reached for exact manifest; review latest failed request '+failed[0]['id']+' locally')
+        if len(entries)>=256:raise ValueError('Dependency request limit reached; local retention review required')
         rid=uuid.uuid4().hex;folder=base/rid;folder.mkdir(mode=0o700)
         record={'id':rid,'project':project,'manager':manager,'directory':directory,'manifest_hashes':files,
                 'status':'awaiting_approval','created_at':time.time()}
         if manager=='npm':record['bundle_revision']=NPM_BUNDLE_REVISION
         if repair_of:record['repair_of']=repair_of
+        if failed:
+            record['retry_of']=failed[0]['id']
+            record['retry_attempt']=len(failed)
         write_build_record(folder,record)
     audit('dependency_requested',id=rid,project=project,manager=manager)
     return record
