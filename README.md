@@ -369,6 +369,15 @@ Use `device.ios.sideloadly.prepare(project="fifa16",path=...,expected_sha256=...
 - Bounded journal compaction preserves recent observations, progress and older evidence hashes without growing past the state cap. The prompt includes recent inspected-page metadata and reduces observation bytes under measured context pressure. No automatic increase of the locally configured model context or concurrency.
 - Write permissions require canonical exact file paths with existing parents, never directory wildcards. Supervisor-reviewed `agent.resume` can explicitly correct an invalid write scope while preserving the original goal and acceptance. Process restarts mark active attempts interrupted; unconfirmed operations are not automatically replayed. Restart recovery still requires reviewed resume. No change to host approval, network, deployment or isolation boundaries.
 
+### Agent recovery (v0.11.21)
+
+Repeated source-page requests advance to the first uncovered page only after
+revalidating the current file hash. Bounded recovery replans retain source
+evidence and the original budget; stalled or invalid tasks still escalate.
+Explicit implementation requests without exact write paths are routed to
+supervisor scoping rather than wasting local-model calls. No new permissions,
+provider access, or automatic GPT invocation are granted.
+
 ### Dependency preparation (v0.11.20)
 Older npm bundles are repaired automatically only for previously approved exact manifest hashes. New npm bundles explicitly cache platform-native tarballs, verify SHA512 and test a clean offline installation. To opt in to future changed manifests for a configured project and directory, run locally:
 ```bash
