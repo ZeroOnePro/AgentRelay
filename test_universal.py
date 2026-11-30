@@ -503,6 +503,100 @@ class UniversalTest(unittest.TestCase):
             self.assertEqual(result['status'],expected,result)
             self.assertEqual(len(result['jobs']),3 if status=='failed' else 1)
 
+    def test_agent_cumulative_budget_and_exact_scope(self):
+        s.create_project('Demo')
+        (self.root/'Demo'/'src').mkdir()
+        self.assertEqual(s.agent_exact_write_paths('Demo',['src/new.py']),['src/new.py'])
+        for paths in (['src'],['.'],['src/missing/new.py'],['src/new.py','src/new.py']):
+            with self.subTest(paths=paths),self.assertRaises(ValueError):
+                s.agent_exact_write_paths('Demo',paths)
+        s.agent_budget(1000,86400)
+        plan=s.execution_plan('Demo','agent',[['python3','-V']],[],[],[],['src/new.py'],[],1000,86400)
+        self.assertEqual(plan['max_steps'],1000)
+        self.assertEqual(plan['timeout_seconds'],86400)
+        for steps,seconds in [(1001,86400),(1000,86401),(True,900),(0,900)]:
+            with self.assertRaises(ValueError):s.agent_budget(steps,seconds)
+        r={'max_steps':121,'changes':{},'jobs':[]}
+        for step in range(121):
+            self.assertTrue(s.agent_begin_step(r))
+        self.assertFalse(s.agent_begin_step(r))
+        self.assertEqual(r['steps_used'],121)
+        self.assertEqual([x['step'] for x in r['checkpoints']],[60,120])
+
+    def test_agent_continues_across_checkpoint_and_checks_acceptance(self):
+        s.create_project('Demo')
+        r={'id':'6'*32,'project':'Demo','goal':'verify','status':'running','jobs':[],'history':[],
+           'acceptance':[['python3','-V']],'deadline':s.time.time()+300,'max_steps':65,
+           'cancel_requested':False,'write_paths':[]}
+        s.agent_save(r)
+        decisions=[{'action':'tool','name':'file.read','arguments':{'path':'AGENTS.md','offset':i},'summary':'read'} for i in range(61)]
+        decisions.append({'action':'finish','name':'','arguments':{},'summary':'done'})
+        jid='5'*32;s.JOBS[jid]={'id':jid,'project':'Demo','status':'succeeded'}
+        with patch.object(s,'agent_policy',return_value={'provider':'ollama','model':'local'}),patch.object(s,'agent_model',side_effect=decisions),patch.object(s,'agent_messages',return_value=[]),patch.object(s,'agent_dispatch',return_value={'result':'ok'}),patch.object(s,'run_pipeline',return_value=s.JOBS[jid]) as run:
+            s.agent_worker(r['id'])
+        out=s.agent_status(r['id'])
+        self.assertEqual(out['status'],'succeeded',out)
+        self.assertEqual(out['steps_used'],62)
+        self.assertEqual(out['checkpoints'][0]['step'],60)
+        self.assertGreater(out['history_compacted'],0)
+        self.assertEqual(out['acceptance_job'],jid)
+        run.assert_called_once()
+
+    def test_agent_repeat_guard_catches_alternating_reads(self):
+        r={'steps_used':10}
+        def decision(path,summary):
+            return {'name':'file.read','arguments':{'path':path,'offset':0},'summary':summary}
+        for i in range(2):
+            for path in ('AGENTS.md','README.md'):
+                self.assertIsNone(s.agent_operation_guard(r,decision(path,str(i))))
+        for i in range(2):
+            for path in ('AGENTS.md','README.md'):
+                self.assertEqual(s.agent_operation_guard(r,decision(path,str(i+2))),'redirect')
+        self.assertEqual(s.agent_operation_guard(r,decision('AGENTS.md','another summary')),'block')
+        self.assertEqual(s.agent_operation_guard(r,{'name':'file.read','arguments':{'path':'AGENTS.md'},'summary':'omitted offset'}),'block')
+        s.agent_write_progress(r)
+        self.assertIsNone(s.agent_operation_guard(r,decision('AGENTS.md','now fresh')))
+        self.assertEqual(r['last_write_step'],10)
+
+    def test_agent_history_compaction_bounds_persisted_state(self):
+        s.create_project('Demo')
+        r={'id':'4'*32,'project':'Demo','status':'blocked','jobs':[],
+           'history':[{'decision':'read '+str(i),'result':'x'*16000} for i in range(200)]}
+        s.agent_save(r)
+        out=s.agent_status(r['id'])
+        self.assertEqual(len(out['history']),s.AGENT_HISTORY_LIMIT)
+        self.assertEqual(out['history_compacted'],160)
+        self.assertEqual(len(out['archived_evidence']),128)
+        self.assertLess(s.agent_path(r['id']).stat().st_size,2000000)
+
+    def test_agent_progress_stall_and_resume_scope(self):
+        s.create_project('Demo')
+        (self.root/'Demo'/'src').mkdir()
+        r={'id':'3'*32,'project':'Demo','goal':'original objective '*200,
+           'status':'blocked','history':[],'jobs':[],'acceptance':[['python3','-V']],
+           'write_paths':['src'],'steps_used':120,'max_steps':1000}
+        s.agent_save(r)
+        self.assertTrue(s.agent_stalled(r))
+        s.agent_write_progress(r)
+        self.assertFalse(s.agent_stalled(r))
+        self.assertFalse(s.agent_stalled({'steps_used':1000,'write_paths':[]}))
+        with patch.object(s,'_agent_start',return_value={'id':'resumed'}) as start:
+            self.assertEqual(s.agent_resume(r['id'],'fix exact scope',1000,86400,
+                                            ['src/new.py'],['src/new.py'])['id'],'resumed')
+            self.assertEqual(start.call_args.args[1],r['goal'])
+            self.assertEqual(start.call_args.args[2],r['acceptance'])
+            self.assertEqual(start.call_args.args[5],['src/new.py'])
+            self.assertEqual(start.call_args.kwargs['resume_guidance'],'fix exact scope')
+
+    def test_agent_write_cycles_not_new_progress(self):
+        r={'steps_used':1,'changes':{}}
+        s.agent_track_write(r,'app.py','before',{'sha256':'after'})
+        self.assertEqual(r['last_write_step'],1)
+        r['steps_used']=99
+        s.agent_track_write(r,'app.py','after',{'sha256':'before'})
+        self.assertEqual(r['last_write_step'],1)
+        self.assertEqual(r['revisited_write_states'],1)
+
     def test_agent_recovery_and_log_compaction(self):
         s.create_project('Demo')
         r={'id':'c'*32,'project':'Demo','status':'running','history':[],'jobs':[]};s.agent_save(r)

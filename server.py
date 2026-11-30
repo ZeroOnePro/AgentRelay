@@ -213,7 +213,7 @@ def deployment_activity():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.17', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.18', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -404,6 +404,14 @@ def create_task(project: str, goal: str, steps: list[str]):
 
 # Executable tasks own a reserved child ID. The reservation is durable before
 # either scheduler can perform work, including a lost MCP response.
+# Independent model task limits. Checkpoint slices never reset task budgets.
+AGENT_MAX_STEPS=1000
+AGENT_MAX_SECONDS=86400
+AGENT_SLICE_STEPS=60
+AGENT_DEFAULT_STEPS=240
+AGENT_DEFAULT_SECONDS=7200
+AGENT_HISTORY_LIMIT=40
+AGENT_STALL_STEPS=120
 EXECUTION_TERMINAL = {'BLOCKED', 'ESCALATED', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'INTERRUPTED'}
 EXECUTION_TRANSITIONS = {
     'CREATED': {'PLANNING', 'CANCELLED'},
@@ -433,17 +441,13 @@ def execution_save(task):
 
 
 def execution_plan(project, runner, acceptance, workflow, acceptance_steps, outputs, write_paths, risks, max_steps, timeout_seconds):
-    if type(timeout_seconds) is not int or not 60 <= timeout_seconds <= 3600:
+    if type(timeout_seconds) is not int or not 60 <= timeout_seconds <= (AGENT_MAX_SECONDS if runner=='agent' else 3600):
         raise ValueError('Invalid execution timeout')
     if runner == 'agent':
         if workflow or acceptance_steps or len(acceptance) not in range(1, 11) or len(json.dumps(acceptance).encode()) > 4000:
             raise ValueError('Agent requires bounded caller-owned acceptance commands')
-        if type(max_steps) is not int or not 1 <= max_steps <= 60:
-            raise ValueError('Invalid agent budget')
-        if len(write_paths) > 40 or len(write_paths) != len(set(write_paths)):
-            raise ValueError('Invalid write scope')
-        for path in write_paths:
-            path_for(project, path, missing=True)
+        agent_budget(max_steps,timeout_seconds)
+        agent_exact_write_paths(project,write_paths)
         for argv in acceptance:
             validate_job_request(project, argv, 300, 1, '.')
         gates = ['acceptance']
@@ -3269,7 +3273,96 @@ def agent_path(agent_id):
     if root.is_symlink():raise ValueError('Unsafe agent state')
     return root/(agent_id+'.json')
 
+def agent_budget(max_steps,timeout_seconds):
+    if type(max_steps) is not int or not 1<=max_steps<=AGENT_MAX_STEPS or type(timeout_seconds) is not int or not 60<=timeout_seconds<=AGENT_MAX_SECONDS:
+        raise ValueError('Invalid agent budget')
+
+def agent_exact_write_paths(project,write_paths):
+    if type(write_paths) is not list or len(write_paths)>40 or any(type(x) is not str for x in write_paths) or len(set(write_paths))!=len(write_paths):
+        raise ValueError('Invalid write scope')
+    for path in write_paths:
+        if not path or path=='.' or Path(path).as_posix()!=path:
+            raise ValueError('Use canonical relative file write paths')
+        target=path_for(project,path,missing=True)
+        if target.is_dir():
+            raise ValueError('Write scope requires exact file paths, not directories: '+path)
+        if not target.parent.is_dir():
+            raise ValueError('Write path parent must exist: '+path)
+    return write_paths
+
+def agent_compact_history(r):
+    # Keep a bounded working journal; older observations retain evidence hashes,
+    # not another copy of potentially sensitive source/log content.
+    history=r.get('history',[])
+    # Non-ASCII observations can exceed the state cap even with a count cap.
+    keep=history[-AGENT_HISTORY_LIMIT:]
+    while len(keep)>1 and len(json.dumps(keep,ensure_ascii=False).encode())>700000:keep=keep[1:]
+    if len(keep)==len(history):return
+    old=history[:-len(keep)]
+    evidence=r.setdefault('archived_evidence',[])
+    for item in old:
+        evidence.append({'decision_sha256':digest(str(item.get('decision','')).encode()),
+                         'result_sha256':digest(str(item.get('result','')).encode())})
+    r['archived_evidence']=evidence[-128:]
+    r['history_compacted']=r.get('history_compacted',0)+len(old)
+    r['history']=keep
+
+def agent_progress(r):
+    return {'steps_used':r.get('steps_used',0),'steps_limit':r.get('max_steps',0),
+            'slice_steps':AGENT_SLICE_STEPS,'checkpoint_count':len(r.get('checkpoints',[])),
+            'checkpoints':r.get('checkpoints',[])[-4:],
+            'last_write_step':r.get('last_write_step',0),
+            'history_compacted':r.get('history_compacted',0),
+            'repeated_operations':r.get('repeated_operations',0)}
+
+def agent_stalled(r):
+    return bool(r.get('write_paths')) and r.get('steps_used',0)-r.get('last_write_step',0)>=AGENT_STALL_STEPS
+
+def agent_begin_step(r):
+    # Count before dispatch so failures/restarts cannot silently reset budgets.
+    used=r.get('steps_used',0)
+    if used>=r['max_steps']:return False
+    if used and used%AGENT_SLICE_STEPS==0:
+        checkpoint={'step':used,'changed_files':len(r.get('changes',{})),
+                    'jobs':len(r.get('jobs',[])),'at':time.time()}
+        if not r.get('checkpoints') or r['checkpoints'][-1]['step']!=used:
+            r.setdefault('checkpoints',[]).append(checkpoint)
+    r['steps_used']=used+1
+    return True
+
+def agent_operation_guard(r,decision):
+    # Summary wording must not bypass repeat detection. Do not grant any new
+    # permissions or cache tool results; a fresh read may still be necessary.
+    name=decision.get('name')
+    args=dict(decision.get('arguments',{}))
+    # A job's status or output legitimately changes between observations.
+    if name in AGENT_JOB:return None
+    if name=='file.read':args.setdefault('offset',0)
+    key=digest(json.dumps([name,args],sort_keys=True,ensure_ascii=False,separators=(',',':')).encode())
+    counts=r.setdefault('operation_counts',{})
+    if key not in counts and len(counts)>=256:
+        del counts[next(iter(counts))]
+    counts[key]=counts.get(key,0)+1
+    if counts[key]<=2:return None
+    r['repeated_operations']=r.get('repeated_operations',0)+1
+    r['repeats_since_write']=r.get('repeats_since_write',0)+1
+    if counts[key]>=5 or r['repeats_since_write']>=8:
+        return 'block'
+    return 'redirect'
+
+def agent_record_page(r,result):
+    if not isinstance(result,dict) or not all(k in result for k in ('path','sha256','offset','next_offset')):return
+    page={k:result[k] for k in ('path','sha256','offset','next_offset')}
+    pages=[x for x in r.get('read_index',[]) if x!=page]
+    r['read_index']=(pages+[page])[-64:]
+
+def agent_write_progress(r):
+    r['last_write_step']=r.get('steps_used',0)
+    r['operation_counts']={}
+    r['repeats_since_write']=0
+
 def agent_save(record):
+    agent_compact_history(record)
     path=agent_path(record['id']);path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
     data=json.dumps(record,ensure_ascii=False)
     if len(data.encode())>2_000_000:raise ValueError('Agent state limit')
@@ -3366,6 +3459,8 @@ def agent_model(cfg,messages,metrics=None):
     if metrics is not None:
         metrics['calls']=metrics.get('calls',0)+1
         metrics['input_tokens']=metrics.get('input_tokens',0)+int(inp or 0)
+        metrics['last_input_tokens']=int(inp or 0)
+        metrics['peak_input_tokens']=max(metrics.get('peak_input_tokens',0),int(inp or 0))
         metrics['output_tokens']=metrics.get('output_tokens',0)+int(out or 0)
         metrics['request_bytes']=metrics.get('request_bytes',0)+len(data)
         metrics['wall_ms']=metrics.get('wall_ms',0)+elapsed_ms
@@ -3410,6 +3505,14 @@ def agent_patch(r,args,cfg):
 def agent_track_write(r,path,before,result):
     changes=r.setdefault('changes',{})
     changes[path]={'before':changes.get(path,{}).get('before',before),'after':result['sha256']}
+    seen=r.setdefault('write_hashes',{}).setdefault(path,[before])
+    if result['sha256'] in seen:
+        r['revisited_write_states']=r.get('revisited_write_states',0)+1
+    else:
+        seen.append(result['sha256'])
+        r['write_hashes'][path]=seen[-32:]
+        agent_write_progress(r)
+    r['read_index']=[x for x in r.get('read_index',[]) if x['path']!=path]
     return result
 
 
@@ -3421,8 +3524,7 @@ def supervisor_route(project: str,goal: str,write_paths: list[str]=None,risks: l
     write_paths=[] if write_paths is None else write_paths
     risks=[] if risks is None else risks
     if not isinstance(goal,str) or not goal.strip() or len(goal.encode())>8000:raise ValueError('Invalid goal')
-    if type(write_paths) is not list or len(write_paths)>40 or any(type(x) is not str for x in write_paths):raise ValueError('Invalid write paths')
-    for path in write_paths:path_for(project,path,missing=True)
+    agent_exact_write_paths(project,write_paths)
     categories={'architecture','reverse_engineering','concurrency','unknown_root_cause','security','external_research','cross_module','ambiguous_requirements','device_validation','migration'}
     if type(risks) is not list or any(type(x) is not str or x not in categories for x in risks):raise ValueError('Unknown risk classification')
     patterns={
@@ -3444,13 +3546,13 @@ def supervisor_route(project: str,goal: str,write_paths: list[str]=None,risks: l
             'policy':'heuristic advisory; supervisor can refine scope; never proof of model ability',
             'next_action':{'supervisor':'GPT investigates or implements using scoped MCP tools','hybrid':'GPT decomposes into bounded local tasks','local':'Submit agent.start with independent acceptance'}[route]}
 
-def supervisor_submit(project: str,goal: str,acceptance: list[list[str]],write_paths: list[str]=None,risks: list[str]=None,max_steps: int=24,timeout_seconds: int=900,required_outputs: list[str]=None):
+def supervisor_submit(project: str,goal: str,acceptance: list[list[str]],write_paths: list[str]=None,risks: list[str]=None,max_steps: int=AGENT_DEFAULT_STEPS,timeout_seconds: int=AGENT_DEFAULT_SECONDS,required_outputs: list[str]=None):
     """Route a task; start local work only when classified local, otherwise return a supervisor plan."""
     route=supervisor_route(project,goal,write_paths,risks)
     required_outputs=agent_output_requirements(project,write_paths,required_outputs)
     if not isinstance(acceptance,list) or not 1<=len(acceptance)<=10 or len(json.dumps(acceptance).encode())>4000:raise ValueError('Bounded caller acceptance commands required')
     for argv in acceptance:validate_job_request(project,argv,300,1,'.')
-    if type(max_steps) is not int or not 1<=max_steps<=60 or type(timeout_seconds) is not int or not 60<=timeout_seconds<=3600:raise ValueError('Invalid agent budget')
+    agent_budget(max_steps,timeout_seconds)
     if route['route']!='local':return {'routing':route,'agent':None,'goal':goal,'acceptance':acceptance,'write_paths':write_paths or [],'required_outputs':required_outputs}
     return {'routing':route,'agent':agent_start(project,goal,acceptance,max_steps,timeout_seconds,write_paths,required_outputs=required_outputs)}
 
@@ -3471,8 +3573,8 @@ def escalation_reason(r):
     if r.get('acceptance_failures',0)>=3:return 'acceptance_exhausted'
     if 'protocol errors' in summary:return 'protocol_exhausted'
     if 'Required outputs missing' in summary:return 'missing_deliverables'
-    if 'without source progress' in summary:return 'no_progress'
-    if 'Repeated identical' in summary:return 'repeated_operation'
+    if 'without source progress' in summary or 'No source progress' in summary:return 'no_progress'
+    if 'Repeated identical' in summary or 'Repeated operation' in summary:return 'repeated_operation'
     if 'budget' in summary.lower():return 'budget_exhausted'
     if 'deployment' in summary.lower() or 'restarted' in summary.lower():return 'runtime_interruption'
     if 'Agent execution stopped' in summary:return 'provider_or_runtime_error'
@@ -3700,16 +3802,19 @@ def agent_report(agent_id: str):
     elapsed=round(max(0,r.get('finished_at',time.time())-r.get('created_at',time.time())),3)
     metrics=r.get('metrics',{})
     timing={'elapsed_seconds':elapsed,'decode_tokens_per_second':round(metrics['output_tokens']*1e9/metrics['decode_ns'],2) if metrics.get('decode_ns') and metrics.get('output_tokens') else None}
-    return {k:r.get(k) for k in ('id','project','goal','status','summary','acceptance_job','jobs','changes','metrics','parent_agent','model_pin')}|{'escalation_reason':escalation_reason(r),'last_failure':r.get('last_failure'),'failure_counts':r.get('failure_counts',{}),'timing':timing,'recent_evidence':[{'decision':x.get('decision','')[:300],'result':x.get('result','')[-1000:]} for x in r['history'][-3:]],'review_required':True}
+    return {k:r.get(k) for k in ('id','project','goal','status','summary','acceptance_job','jobs','changes','metrics','parent_agent','model_pin')}|{'escalation_reason':escalation_reason(r),'last_failure':r.get('last_failure'),'failure_counts':r.get('failure_counts',{}),'timing':timing,'recent_evidence':[{'decision':x.get('decision','')[:300],'result':x.get('result','')[-1000:]} for x in r['history'][-3:]],'review_required':True,'progress':agent_progress(r)}
 
-def agent_resume(agent_id: str,guidance: str,max_steps: int=24,timeout_seconds: int=900):
+def agent_resume(agent_id: str,guidance: str,max_steps: int=AGENT_DEFAULT_STEPS,timeout_seconds: int=AGENT_DEFAULT_SECONDS,write_paths: list[str]=None,required_outputs: list[str]=None):
     """Supervisor provides a revised plan after reviewing a terminal agent; no implicit GPT API call."""
     previous=agent_status(agent_id)
     if previous['status'] not in ('blocked','failed','interrupted'):raise ValueError('Only stopped unsuccessful agents can resume')
     if not isinstance(guidance,str) or not guidance.strip() or len(guidance)>4000:raise ValueError('Supervisor guidance required')
-    evidence='\nPrior attempt: '+agent_id+'; '+(previous.get('summary') or '')[:600]+'; changed paths: '+json.dumps(previous.get('changes',{}),ensure_ascii=False)[:600]+'; read current source before applying changes.'
-    goal=previous['goal'][:2400]+'\nSupervisor correction: '+guidance[:2200]+evidence
-    return agent_start(previous['project'],goal.encode()[:7900].decode('utf-8','ignore'),previous['acceptance'],max_steps,timeout_seconds,previous.get('write_paths',[]),agent_id,previous.get('required_outputs',[]))
+    # The supervisor can explicitly correct an invalid scope, but the worker
+    # cannot grant itself paths. Original acceptance and goal remain intact.
+    paths=previous.get('write_paths',[]) if write_paths is None else write_paths
+    outputs=previous.get('required_outputs',[]) if required_outputs is None else required_outputs
+    return _agent_start(previous['project'],previous['goal'],previous['acceptance'],
+                        max_steps,timeout_seconds,paths,agent_id,outputs,resume_guidance=guidance)
 
 def agent_tools(read_only=False):
     registry=capability_registry()
@@ -3854,7 +3959,7 @@ def agent_messages(r,goal,history,read_only=False):
             'Read project instructions, investigate root causes, use SHA256 guarded writes, and test. '
             'Do not request credentials, host access, deployment, or unrelated data. '
             'Use file.read(path, optional offset) for source; patch(path, expected_sha256, old, new) replaces one unique exact string; file.write only for new files. Use exact names and arguments. Do not declare success on failed tests. '
-            'The caller acceptance runs independently. Never claim a file was created or modified unless a tool returned its SHA256. For a new file, use {"action":"tool","name":"file.write","arguments":{"path":"test.py","text":"actual code","expected_sha256":"NEW"},"summary":""}. For an existing file use patch. Required outputs must exist before finish. After a failed acceptance, fix the cause before retrying. '
+            'Avoid rereading inspected pages without a specific need; use next_offset or implement/test a bounded part. The caller acceptance runs independently. Never claim a file was created or modified unless a tool returned its SHA256. For a new file, use {"action":"tool","name":"file.write","arguments":{"path":"test.py","text":"actual code","expected_sha256":"NEW"},"summary":""}. For an existing file use patch. Required outputs must exist before finish. After a failed acceptance, fix the cause before retrying. '
             +('Read-only subagent: analyze, do not change or execute code. ' if read_only else '')
             +'Allowed tools and arguments: '+json.dumps(agent_prompt_tools(read_only),ensure_ascii=False,separators=(',',':')))
     # Preserve task and recent observations; earlier tool evidence remains in durable record.
@@ -3868,14 +3973,28 @@ def agent_messages(r,goal,history,read_only=False):
     older=[x for x in history[:-6] if re.search(r'error|fail|exception|denied',x.get('result',''),re.I)]
     if older:payload['earlier_failures']=[{'decision':x['decision'][:200],'result':x['result'][-350:]} for x in older[-2:]]
     if r.get('parent_agent'):payload['prior_attempt_id']=r['parent_agent']
-    # Conservative byte cap (not a tokenizer); use provider telemetry for actual token counts.
-    cap=max(4000,min(24000,(r.get('num_ctx',8192)-4096)*2))
+    if not read_only:
+        payload['progress']=agent_progress(r)
+        payload['inspected_pages']=r.get('read_index',[])[-12:]
+        if r.get('resume_guidance'):payload['supervisor_guidance']=r['resume_guidance']
+        if r.get('prior_checkpoint'):payload['prior_checkpoint']=r['prior_checkpoint']
+        if r.get('write_paths') and r.get('steps_used',0)-r.get('last_write_step',0)>=30:
+            payload['progress_hint']='No recent source progress. Implement/test a bounded part or identify a concrete blocker.'
+    # Keep the configured context fixed; adapt observation bytes to measured
+    # input pressure rather than blindly increasing the GPU KV cache.
+    ctx=r.get('num_ctx',8192)
+    cap=max(4000,min(32000,(ctx-4096)*2))
+    if r.get('metrics',{}).get('last_input_tokens',0)>ctx*0.65:
+        cap=max(3000,cap*3//4)
     payload['recent']=[{'decision':x['decision'][:600],'result':compact_agent_observation(x['result'],min(6000,cap//2))} for x in payload['recent']]
     while len(json.dumps(payload,ensure_ascii=False).encode())>cap and len(payload['recent'])>1:payload['recent'].pop(0)
     if len(json.dumps(payload,ensure_ascii=False).encode())>cap:payload.pop('earlier_failures',None)
     if len(json.dumps(payload,ensure_ascii=False).encode())>cap:payload.pop('delegated_evidence',None)
+    if len(json.dumps(payload,ensure_ascii=False).encode())>cap:payload.pop('prior_checkpoint',None)
+    if len(json.dumps(payload,ensure_ascii=False).encode())>cap and len(payload.get('inspected_pages',[]))>4:payload['inspected_pages']=payload['inspected_pages'][-4:]
     if len(json.dumps(payload,ensure_ascii=False).encode())>cap and payload['recent']:
         payload['recent'][-1]['result']=compact_agent_observation(payload['recent'][-1]['result'],1000)
+    # Goal, acceptance, permissions and explicit guidance are never silently truncated.
     return [{'role':'system','content':system},{'role':'user','content':json.dumps(payload,ensure_ascii=False)}]
 
 def agent_delegate(r,goal,cfg):
@@ -3883,6 +4002,8 @@ def agent_delegate(r,goal,cfg):
     for _ in range(5):
         if agent_status(r['id']).get('cancel_requested'):return {'status':'cancelled'}
         if time.time()>r['deadline'] or (STATE/'deployment-drain.json').exists():return {'status':'budget_exhausted'}
+        if not agent_begin_step(r):return {'status':'budget_exhausted'}
+        agent_persist(r)
         try:decision=agent_model(cfg,agent_messages(r,goal,history,True),r.setdefault('metrics',{}))
         except AgentProtocolError as exc:
             history.append({'decision':'controller:protocol_error','result':str(exc)[:500]});continue
@@ -3933,11 +4054,16 @@ def agent_worker(agent_id):
     try:
         cfg=agent_policy(r['project'])
         cfg.update(r.get('model_pin',{}))
-        for _ in range(r['max_steps']):
+        cfg['num_ctx']=r.get('num_ctx',cfg.get('num_ctx',8192))
+        while r.get('steps_used',0)<r['max_steps']:
             agent_persist(r)
             if r['cancel_requested']:r['status']='cancelled';break
             if time.time()>r['deadline']:r['status']='blocked';r['summary']='Wall time budget exhausted';break
             if (STATE/'deployment-drain.json').exists():r['status']='interrupted';r['summary']='Deployment draining';break
+            if agent_stalled(r):
+                r.update(status='blocked',summary='No source progress for 120 model steps; supervisor review required');break
+            if not agent_begin_step(r):break
+            agent_persist(r)
             messages=agent_messages(r,r['goal'],r['history'])
             try:decision=agent_model(cfg,messages,r.setdefault('metrics',{}))
             except AgentProtocolError as exc:
@@ -3955,6 +4081,7 @@ def agent_worker(agent_id):
                 if agent_status(agent_id).get('cancel_requested'):
                     r['status']='cancelled';break
             if (STATE/'deployment-drain.json').exists():r['status']='interrupted';r['summary']='Deployment draining';break
+            if time.time()>r['deadline']:r.update(status='blocked',summary='Wall time budget exhausted');break
             action=decision.get('action')
             if action=='blocked':
                 r.update(status='blocked',summary=str(decision.get('summary',''))[:4000]);break
@@ -3995,6 +4122,13 @@ def agent_worker(agent_id):
             else:
                 try:
                     if action!='tool':raise ValueError('Invalid action')
+                    guard=agent_operation_guard(r,decision)
+                    if guard=='block':
+                        agent_failure_event(r,'repeated_operation','Repeated operation without new source progress; supervisor review required')
+                        r.update(status='blocked',summary='Repeated operation without progress; supervisor review required');break
+                    if guard=='redirect':
+                        agent_failure_event(r,'repeated_operation','Already attempted this exact tool and arguments twice. Use prior evidence, a different read offset, or implement a scoped change.')
+                        agent_persist(r);continue
                     # Delegation may call the model, so do not hold global job lock.
                     if decision['name'] in ('delegate','delegate.batch','context.search'):
                         result=agent_dispatch(r,decision['name'],decision.get('arguments',{}),cfg)
@@ -4015,11 +4149,10 @@ def agent_worker(agent_id):
                         cancel_job(jid);break
                     time.sleep(.5)
                 result={'job':get_job_status(jid),'logs':agent_observation('job.logs',get_job_logs(jid,limit=16000))}
+            if action=='tool' and decision.get('name')=='file.read':agent_record_page(r,result)
             r['history'].append({'decision':str(decision)[:2000],'result':str(result)[:16000]})
-            if len(r['history'])>=3 and len({(x['decision'],x['result']) for x in r['history'][-3:]})==1:
-                r.update(status='blocked',summary='Repeated identical operation; supervisor review required');break
             agent_persist(r)
-        else:r.update(status='blocked',summary='Model step budget exhausted')
+        else:r.update(status='blocked',summary='Cumulative model step budget exhausted')
     except Exception as exc:
         r.update(status='interrupted',summary='Agent execution stopped: '+type(exc).__name__)
         r['last_failure']={'kind':'runtime_error','detail':type(exc).__name__}
@@ -4030,22 +4163,21 @@ def agent_worker(agent_id):
                 if get_job_status(jid)['status'] in ('queued','running'):cancel_job(jid)
             r['finished_at']=time.time();agent_persist(r);AGENT_THREADS.pop(agent_id,None)
 
-def agent_start(project: str,goal: str,acceptance: list[list[str]],max_steps: int=24,timeout_seconds: int=900,write_paths: list[str]=None,parent_agent: str='',required_outputs: list[str]=None):
-    """Start a bounded independent model loop with caller-owned acceptance commands."""
+def agent_start(project: str,goal: str,acceptance: list[list[str]],max_steps: int=AGENT_DEFAULT_STEPS,timeout_seconds: int=AGENT_DEFAULT_SECONDS,write_paths: list[str]=None,parent_agent: str='',required_outputs: list[str]=None):
+    """Start a cumulative-budget model loop with durable checkpoints and caller-owned acceptance."""
     return _agent_start(project,goal,acceptance,max_steps,timeout_seconds,write_paths,parent_agent,required_outputs)
 
 
-def _agent_start(project,goal,acceptance,max_steps,timeout_seconds,write_paths,parent_agent='',required_outputs=None,execution=None):
+def _agent_start(project,goal,acceptance,max_steps,timeout_seconds,write_paths,parent_agent='',required_outputs=None,execution=None,resume_guidance=''):
     cfg=agent_policy(project)
     write_paths=[] if write_paths is None else write_paths
-    if type(write_paths) is not list or len(write_paths)>40 or any(type(x) is not str for x in write_paths) or len(set(write_paths))!=len(write_paths):raise ValueError('Invalid write scope')
-    for path in write_paths:
-        if type(path) is not str or Path(path).as_posix()!=path:raise ValueError('Use canonical relative write paths')
-        path_for(project,path,missing=True)
+    agent_exact_write_paths(project,write_paths)
     required_outputs=agent_output_requirements(project,write_paths,required_outputs)
-    if parent_agent and agent_status(parent_agent)['project']!=project:raise ValueError('Parent project mismatch')
+    previous=agent_status(parent_agent) if parent_agent else None
+    if previous and previous['project']!=project:raise ValueError('Parent project mismatch')
+    if not isinstance(resume_guidance,str) or len(resume_guidance)>4000 or (resume_guidance and not previous):raise ValueError('Invalid resume guidance')
     if not isinstance(goal,str) or not goal.strip() or len(goal.encode())>8000:raise ValueError('Invalid goal')
-    if type(max_steps) is not int or not 1<=max_steps<=60 or type(timeout_seconds) is not int or not 60<=timeout_seconds<=3600:raise ValueError('Invalid agent budget')
+    agent_budget(max_steps,timeout_seconds)
     if not isinstance(acceptance,list) or not 1<=len(acceptance)<=10 or len(json.dumps(acceptance).encode())>4000:raise ValueError('Bounded caller acceptance commands required')
     for argv in acceptance:validate_job_request(project,argv,300,1,'.')
     with LOCK,deployment_admission():
@@ -4067,6 +4199,12 @@ def _agent_start(project,goal,acceptance,max_steps,timeout_seconds,write_paths,p
             if agent_path(r['id']).exists():raise ValueError('Agent reservation already used')
         elif any(workflow_get(w).get('execution_task_id') and workflow_get(w)['project']==project for w in WORKFLOW_THREADS):
             raise ValueError('Project already has an executable worker')
+        r.update(steps_used=0,checkpoints=[],history_compacted=0,last_write_step=0,read_index=[])
+        if previous:
+            r['prior_checkpoint']={'agent_id':parent_agent,'progress':agent_progress(previous),
+                'summary':(previous.get('summary') or '')[:500],
+                'changes':previous.get('changes',{}),'last_failure':previous.get('last_failure')}
+            r['resume_guidance']=resume_guidance
         agent_save(r)
         t=threading.Thread(target=agent_worker,args=(r['id'],),daemon=True,name='agent-'+r['id'][:8])
         AGENT_THREADS[r['id']]=t;t.start()
