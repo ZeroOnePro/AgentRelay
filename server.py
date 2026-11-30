@@ -40,6 +40,8 @@ JOBS = {}
 LOCK = threading.RLock()
 CANCEL = {}
 ACTIVE_WEIGHT = 0
+DEPENDENCY_PREPARING=False
+NPM_BUNDLE_REVISION=2
 TERMINALS = {}
 SCHEDULE = threading.Condition(LOCK)
 TERMINAL = {'succeeded', 'failed', 'cancelled', 'timeout', 'log_limit', 'interrupted'}
@@ -208,12 +210,12 @@ def deployment_activity():
     """Lock-consistent count of actual background work that must finish before deploy."""
     with LOCK:
         return {'active_jobs':sum(j['status'] in ('queued','running') for j in JOBS.values())+int(IOS_INSTALL_ACTIVE),
-                'active_agents':len(AGENT_THREADS),'active_workflows':len(WORKFLOW_THREADS),'model_maintenance':MODEL_UPDATING}
+                'active_agents':len(AGENT_THREADS),'active_workflows':len(WORKFLOW_THREADS),'model_maintenance':MODEL_UPDATING or DEPENDENCY_PREPARING}
 
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.18', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.19', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'dependency_automatic_preparation': {'npm_bundle_revision':NPM_BUNDLE_REVISION,'approved_manifest_repair':True,'new_manifests':'local project-directory opt-in','managers':['npm','pip']}, 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -1064,8 +1066,81 @@ def get_dependency_bundle_status(request_id: str):
     return record
 
 
+def dependency_auto_authorized(record):
+    """Only local config or a prior explicit approval of identical manifest bytes grants fetch."""
+    # Read the private local opt-in file on each request; no MCP setter.
+    scope={}
+    policy=STATE/'dependency-auto-policy.json'
+    if policy.exists():
+        try:
+            st=policy.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_mode&0o077 or st.st_uid!=os.getuid() or st.st_size>32768:
+                raise ValueError('Unsafe dependency auto policy')
+            cfg=json.loads(policy.read_text())
+            scope=cfg.get(record['project'],{})
+        except (OSError,ValueError,AttributeError):return False
+    if record['project'] in PROJECT_CONFIG and isinstance(scope,dict) and isinstance(scope.get(record['manager']),list) and record['directory'] in scope[record['manager']]:
+        return True
+    prior_id=record.get('repair_of')
+    if record['manager']!='npm' or not prior_id or prior_id==record['id']:return False
+    try:
+        prior=get_dependency_bundle_status(prior_id)
+        return (prior['status']=='ready' and prior.get('bundle_revision',1)<NPM_BUNDLE_REVISION
+                and all(prior.get(k)==record.get(k) for k in ('project','manager','directory','manifest_hashes')))
+    except (OSError,ValueError,KeyError):return False
+
+
+def dependency_prepare_once():
+    global DEPENDENCY_PREPARING
+    base=STATE/'dependency-requests'
+    if not base.is_dir() or base.is_symlink():return
+    with LOCK:
+        if DEPENDENCY_PREPARING or (STATE/'deployment-drain.json').exists():return
+        selected=None
+        for folder in sorted(base.iterdir())[:256]:
+            try:
+                record=get_dependency_bundle_status(folder.name)
+                if record['status']=='awaiting_approval' and dependency_auto_authorized(record):
+                    selected=record;break
+            except (OSError,ValueError,KeyError):continue
+        if not selected:return
+        DEPENDENCY_PREPARING=True
+    try:
+        import sys
+        env={**ENV,'HOME':str(Path.home()),'DEV_HARNESS_CONFIG':str(CONFIG_PATH),
+             'DEV_HARNESS_STATE':str(STATE),'DEV_HARNESS_WORKSPACE':str(ROOT),'DEV_HARNESS_PROJECTS':','.join(PROJECTS)}
+        # Fixed trusted installation script; no project source or arbitrary argv executed.
+        try:
+            result=subprocess.run([sys.executable,str(Path(__file__).with_name('local-preflight.py')),
+                                   '--auto-prepare-dependency-request',selected['id']],
+                                  env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=3600)
+            failed=result.returncode!=0
+        except subprocess.TimeoutExpired:failed=True
+        if failed:
+            with LOCK:
+                record=get_dependency_bundle_status(selected['id'])
+                folder=dependency_folder(record['id'])
+                # Respect the operator lock if manual preparation won the race.
+                with (folder/'operator.lock').open('a') as lock:
+                    try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    except BlockingIOError:return
+                    record=get_dependency_bundle_status(selected['id'])
+                    if record['status'] in ('awaiting_approval','preparing'):
+                        record.update(status='failed',reason='AutomaticPreparationFailed',finished_at=time.time())
+                        write_build_record(folder,record)
+    finally:
+        with LOCK:DEPENDENCY_PREPARING=False
+
+
+def dependency_prepare_worker():
+    while True:
+        try:dependency_prepare_once()
+        except Exception as exc:print('Dependency preparation: '+type(exc).__name__,flush=True)
+        time.sleep(15)
+
+
 def request_dependency_bundle(project: str, manager: str, directory: str = '.'):
-    """Queue a reviewable manifest-bound dependency request. Only the local operator can fetch."""
+    """Queue exact manifest-bound dependencies; auto prepare only locally opted-in scopes or approved repairs."""
     if manager not in ('pip','npm'):raise ValueError('Supported dependency managers: pip, npm')
     directory=Path(directory).as_posix()
     root=path_for(project,directory)
@@ -1081,15 +1156,21 @@ def request_dependency_bundle(project: str, manager: str, directory: str = '.'):
         if base.is_symlink():raise ValueError('Invalid dependency request directory')
         entries=list(base.iterdir())
         if len(entries)>=256:raise ValueError('Dependency request limit reached; local retention review required')
+        repair_of=None
         for folder in entries:
             if not valid_job_id(folder.name):continue
             try: existing=get_dependency_bundle_status(folder.name)
             except (OSError,ValueError,KeyError):continue
-            if existing.get('project')==project and existing.get('manager')==manager and existing.get('manifest_hashes')==files and existing.get('status') in ('awaiting_approval','ready'):
-                return existing
+            if not all(existing.get(k)==v for k,v in [('project',project),('manager',manager),('directory',directory),('manifest_hashes',files)]):continue
+            if manager=='npm' and existing['status']=='ready' and existing.get('bundle_revision',1)<NPM_BUNDLE_REVISION:
+                repair_of=existing['id'];continue
+            if existing['status'] in ('awaiting_approval','preparing','ready'):return existing
+            if existing['status']=='failed' and dependency_auto_authorized(existing):return existing
         rid=uuid.uuid4().hex;folder=base/rid;folder.mkdir(mode=0o700)
         record={'id':rid,'project':project,'manager':manager,'directory':directory,'manifest_hashes':files,
                 'status':'awaiting_approval','created_at':time.time()}
+        if manager=='npm':record['bundle_revision']=NPM_BUNDLE_REVISION
+        if repair_of:record['repair_of']=repair_of
         write_build_record(folder,record)
     audit('dependency_requested',id=rid,project=project,manager=manager)
     return record
@@ -1158,7 +1239,7 @@ with tempfile.TemporaryDirectory(prefix='offline-deps-') as d:
   env.update(NPM_CONFIG_USERCONFIG=str(user_config),NPM_CONFIG_GLOBALCONFIG=str(global_config),
              NPM_CONFIG_CACHE=str(root/'cache'),NPM_CONFIG_OFFLINE='true',NPM_CONFIG_IGNORE_SCRIPTS='true',
              NPM_CONFIG_AUDIT='false',NPM_CONFIG_FUND='false')
-  subprocess.run(['npm','ci','--offline','--ignore-scripts','--no-audit','--no-fund','--cache',str(root/'cache'),
+  subprocess.run(['npm','ci','--offline','--include=optional','--ignore-scripts','--no-audit','--no-fund','--cache',str(root/'cache'),
                   '--userconfig='+str(user_config),'--globalconfig='+str(global_config)],env=env,check=True)
  for i,cmd in enumerate(a['commands']):
   print('STEP',i+1,cmd[0],flush=True)
@@ -6276,6 +6357,7 @@ if __name__ == '__main__':
     fifa_lan_recover()
     threading.Thread(target=execution_worker,daemon=True,name='task-orchestrator').start()
     threading.Thread(target=host_ops_worker,daemon=True,name='host-operation-worker').start()
+    threading.Thread(target=dependency_prepare_worker,daemon=True,name='dependency-preparation-worker').start()
     if model_update_policy() is not None:
         threading.Thread(target=model_update_worker,daemon=True,name='model-updater').start()
     from mcp.server.fastmcp import FastMCP

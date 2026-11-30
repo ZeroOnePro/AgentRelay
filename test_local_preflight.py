@@ -55,6 +55,26 @@ class PreflightTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate({},broken)
 
+    def test_npm_native_entries_and_cache_integrity(self):
+        import base64
+        raw=b'fixture native tarball'
+        digest=hashlib.sha512(raw).digest()
+        pin='sha512-'+base64.b64encode(digest).decode()
+        packages={'':{},'node_modules/pkg-linux-x64-gnu':{'os':['linux'],'cpu':['x64'],'integrity':pin},
+                  'node_modules/pkg-linux-x64-musl':{'os':['linux'],'cpu':['x64'],'integrity':pin},
+                  'node_modules/pkg-win32':{'os':['win32'],'cpu':['x64'],'integrity':pin}}
+        native=ops['npm_native_entries']({'packages':packages},arch='x64',libc='glibc')
+        self.assertEqual([name for name,_ in native],['node_modules/pkg-linux-x64-gnu'])
+        with tempfile.TemporaryDirectory() as tmp:
+            cache=Path(tmp);h=digest.hex()
+            target=cache/'_cacache'/'content-v2'/'sha512'/h[:2]/h[2:4]/h[4:]
+            with self.assertRaises(ValueError):ops['verify_npm_cached_integrity'](cache,pin)
+            target.parent.mkdir(parents=True)
+            target.write_bytes(raw)
+            ops['verify_npm_cached_integrity'](cache,pin)
+            target.write_bytes(b'tampered')
+            with self.assertRaises(ValueError):ops['verify_npm_cached_integrity'](cache,pin)
+
     def test_npm_preparation_isolates_user_and_global_config(self):
         import subprocess
         import shutil
