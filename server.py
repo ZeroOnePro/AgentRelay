@@ -217,7 +217,7 @@ def deployment_activity():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.23', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'dependency_automatic_preparation': {'npm_bundle_revision':NPM_BUNDLE_REVISION,'approved_manifest_repair':True,'new_manifests':'local project-directory opt-in','managers':['npm','pip']}, 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.24', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'dependency_automatic_preparation': {'npm_bundle_revision':NPM_BUNDLE_REVISION,'approved_manifest_repair':True,'new_manifests':'local project-directory opt-in','managers':['npm','pip']}, 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -6285,9 +6285,31 @@ def host_ops_approve_local(job_id):
         host_ops_save(directory/'status.json',record)
         return record
 
+# Failure output is more sensitive than successful reviewed output. Only expose
+# fixed, explicitly recognized codes from a single reviewed JSON envelope.
+HOST_OP_SAFE_FAILURE_CODES=frozenset({
+    'RELEASE_OPERATION_FAILED','RELEASE_INPUT_INVALID','RELEASE_DOCKER_BUILD_FAILED',
+    'RELEASE_IMAGE_INSPECT_FAILED','RELEASE_JAR_VERIFY_FAILED','RELEASE_SCAN_FAILED',
+    'RELEASE_SCAN_INVALID','RELEASE_SECURITY_BLOCKED','RELEASE_STORAGE_PRECHECK_FAILED',
+    'RELEASE_BACKUP_FAILED','RELEASE_DEPLOY_FAILED','RELEASE_HEALTHCHECK_FAILED',
+    'RELEASE_ROLLBACK_FAILED',
+})
+
+def host_ops_reviewed_failure_code(output):
+    if len(output)>512:return None
+    try:
+        data=json.loads(output)
+        if (isinstance(data,dict) and set(data)=={'status','production_changed'}
+                and data['production_changed'] is False and isinstance(data['status'],str)
+                and data['status'] in HOST_OP_SAFE_FAILURE_CODES):
+            return data['status']
+    except (UnicodeError,ValueError,TypeError):
+        pass
+    return None
+
 def host_ops_run(directory,record):
     import selectors
-    proc=None;output=bytearray();status='failed';code=None
+    proc=None;output=bytearray();status='failed';code=None;reason='HOST_RECIPE_VALIDATION_FAILED'
     try:
         entry,fingerprint=host_ops_entry(record['project'],record['operation'])
         if fingerprint!=record['fingerprint'] or (entry['approval']=='each' and not record.get('approved_at')):
@@ -6298,8 +6320,10 @@ def host_ops_run(directory,record):
             interop=os.environ.get('WSL_INTEROP','')
             if re.fullmatch(r'/run/WSL/[0-9]+_interop',interop) and Path(interop).is_socket():
                 env['WSL_INTEROP']=interop
+            reason='HOST_PROCESS_START_FAILED'
             proc=subprocess.Popen(entry['argv'],cwd=entry['cwd'],env=env,stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True,shell=False)
+            reason='HOST_RUNNER_FAILED'
             deadline=time.monotonic()+entry['timeout']
             with selectors.DefaultSelector() as selector:
                 selector.register(proc.stdout,selectors.EVENT_READ)
@@ -6322,7 +6346,15 @@ def host_ops_run(directory,record):
                 try:os.killpg(proc.pid,signal.SIGKILL)
                 except ProcessLookupError:pass
             code=proc.wait(timeout=5)
-            if entry['output']=='reviewed-text' and status=='succeeded':
+            if status=='failed':
+                reason='HOST_PROCESS_EXIT_NONZERO'
+                if entry['output']=='reviewed-text':
+                    safe_code=host_ops_reviewed_failure_code(output)
+                    if safe_code:
+                        reason=safe_code
+                    host_ops_write(directory/'output.txt',json.dumps({'diagnostic_code':reason}).encode())
+            elif entry['output']=='reviewed-text' and status=='succeeded':
+                reason='HOST_REVIEWED_OUTPUT_INVALID'
                 try:
                     text=output.decode('utf-8')
                     if '\0' in text:raise ValueError()
@@ -6340,6 +6372,8 @@ def host_ops_run(directory,record):
         output[:]=bytes(len(output))
         with host_ops_locked():
             record.update(status=status,exit_code=code,finished_at=time.time())
+            if status=='failed':record['diagnostic_code']=reason
+            elif status!='succeeded':record['diagnostic_code']='HOST_'+status.upper()
             host_ops_save(directory/'status.json',record)
 
 def host_ops_worker():
