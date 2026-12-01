@@ -552,7 +552,7 @@ class HostOperationTests(unittest.TestCase):
         self.assertEqual(0,s.host_operation_status('demo',job['id'])['exit_code'])
 
     def test_failed_recipe_exposes_only_fixed_diagnostic(self):
-        import hashlib
+        import hashlib, json
         for payload,expected,mode in [
                 ('{"status":"RELEASE_DOCKER_BUILD_FAILED","production_changed":false}','RELEASE_DOCKER_BUILD_FAILED','reviewed-text'),
                 ('{"status":"RELEASE_OPERATION_FAILED","production_changed":false,"secret":"SYNTHETIC_SECRET"}','HOST_PROCESS_EXIT_NONZERO','reviewed-text'),
