@@ -394,3 +394,24 @@ Dependency preparation runs from the deployed server.py runtime, not a separate 
 
 ### Dependency retry (v0.11.22)
 Identical failed or interrupted requests create a new request ID with retry lineage; active and ready requests remain deduplicated. Three failures per exact manifest and current bundle revision require local review. Automatic preparation still requires a configured local scope or an older ready npm bundle with identical manifest hashes. No failed record is deleted.
+
+### Reconnectable host-operation execution
+
+All projects can use the same capability contract; no project names or shell
+commands are embedded in the broker. Before mutating a service, call
+`host.operation.readiness(project, operations)` for the entire operation
+checklist. A ready entry has a recipe fingerprint and an existing local
+`once` approval. A missing or changed entry is not permission to execute.
+
+Submit using `host.operation.submit(project, operation, request_key, expected_fingerprint)`.
+A non-secret stable request key identifies one logical attempt and reconnects
+to the same receipt even if a tool response was lost. It does not retry a
+failed or interrupted mutation. Use `host.operation.history(project, operation, limit)`
+and the existing status/log capabilities to retrieve evidence; use a new key
+only for an explicitly intended, safe retry. Existing callers without a key
+retain their previous submission behavior.
+
+These changes do not grant new host permissions or allow running mutable
+project code on the host. A local operator's existing authorization policy
+still determines which actions can run without further input. An exit code
+alone is not proof of deployment or successful data collection.
