@@ -551,6 +551,27 @@ class HostOperationTests(unittest.TestCase):
         self.assertEqual('SYNTHETIC_RESULT\n',s.host_operation_logs('demo',job['id'])['text'])
         self.assertEqual(0,s.host_operation_status('demo',job['id'])['exit_code'])
 
+    def test_failed_recipe_exposes_only_fixed_diagnostic(self):
+        import hashlib, json
+        for payload,expected,mode in [
+                ('{"status":"RELEASE_DOCKER_BUILD_FAILED","production_changed":false}','RELEASE_DOCKER_BUILD_FAILED','reviewed-text'),
+                ('{"status":"RELEASE_OPERATION_FAILED","production_changed":false,"secret":"SYNTHETIC_SECRET"}','HOST_PROCESS_EXIT_NONZERO','reviewed-text'),
+                ('SYNTHETIC_SECRET','HOST_PROCESS_EXIT_NONZERO','reviewed-text'),
+                ('{"status":"RELEASE_DOCKER_BUILD_FAILED","production_changed":false}','HOST_PROCESS_EXIT_NONZERO','status')]:
+            self.executable.write_text("#!/bin/sh\nprintf '%s\\n' '"+payload+"'\nprintf 'SYNTHETIC_STDERR' >&2\nexit 7\n")
+            self.install(output=mode,pins={str(self.executable):hashlib.sha256(self.executable.read_bytes()).hexdigest()})
+            job=s.host_operation_submit('demo','diagnostic')
+            result=self.execute(job)
+            self.assertEqual('failed',result['status'])
+            self.assertEqual(7,result['exit_code'])
+            self.assertEqual(expected,result['diagnostic_code'])
+            log=s.host_operation_logs('demo',job['id'])['text']
+            self.assertNotIn('SYNTHETIC_SECRET',log)
+            self.assertNotIn('SYNTHETIC_STDERR',log)
+            if mode=='reviewed-text':
+                self.assertEqual({'diagnostic_code':expected},json.loads(log))
+            else:self.assertEqual('',log)
+
     def test_local_approval_and_status_only(self):
         self.install(approval='each',output='status')
         job=s.host_operation_submit('demo','diagnostic')

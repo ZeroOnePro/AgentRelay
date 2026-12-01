@@ -36,7 +36,7 @@ async def integration(port,root):
                             return result
                     raise TimeoutError(job)
                 info=await call('server_info')
-                assert info['version']=='0.11.23' and info['executable_tasks'] and info['host_operation_broker'],info
+                assert info['version']=='0.11.24' and info['executable_tasks'] and info['host_operation_broker'],info
                 assert info['agent_limits']=={'max_steps':1000,'max_seconds':86400,'slice_steps':60,'default_steps':240,'default_seconds':7200,'stall_steps':120},info
                 assert len((await session.list_tools()).tools)==44
                 catalog=await call('capability_catalog')
@@ -73,6 +73,27 @@ async def integration(port,root):
                 assert host['status']=='succeeded' and host['exit_code']==0,host
                 assert (await invoke('host.operation.logs',project=name,job_id=host['id']))['text']=='HOST_OPERATION_SMOKE\n'
                 print('PASS locally approved host recipe -> actual subprocess -> durable MCP result',flush=True)
+                # A separate locally pinned fixture fails with only a fixed safe diagnostic.
+                fail_script=root.parent/'fail-reviewed.sh'
+                fail_script.write_text("#!/bin/sh\nprintf '%s\\n' '{\"status\":\"RELEASE_DOCKER_BUILD_FAILED\",\"production_changed\":false}'\nprintf 'SYNTHETIC_PRIVATE_STDERR' >&2\nexit 7\n")
+                fail_script.chmod(0o700)
+                policy['operations']['smoke-fail']={'project':name,'argv':[str(fail_script)],
+                    'cwd':str(root.parent),'pins':{str(fail_script):hashlib.sha256(fail_script.read_bytes()).hexdigest()},
+                    'timeout':10,'approval':'once','output':'reviewed-text'}
+                next_policy=state/'policy.next'
+                fd=os.open(next_policy,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+                with os.fdopen(fd,'w') as out:json.dump(policy,out)
+                os.replace(next_policy,state/'policy.json')
+                failed=await invoke('host.operation.submit',project=name,operation='smoke-fail')
+                for _ in range(40):
+                    failed=await invoke('host.operation.status',project=name,job_id=failed['id'])
+                    if failed['status'] not in {'queued','running'}:break
+                    await asyncio.sleep(.25)
+                assert failed['status']=='failed' and failed['exit_code']==7 and failed['diagnostic_code']=='RELEASE_DOCKER_BUILD_FAILED',failed
+                failure_log=(await invoke('host.operation.logs',project=name,job_id=failed['id']))['text']
+                assert json.loads(failure_log)=={'diagnostic_code':'RELEASE_DOCKER_BUILD_FAILED'},failure_log
+                print('PASS bounded host failure diagnostic through MCP; stderr not disclosed',flush=True)
+
                 task=await call('create_task',project=name,goal='Implement a new feature',steps=['Python tests','JS tests','Web integration'])
                 files={'app.py':'def add(a,b):\n    return a+b\n',
                        'test_app.py':'import unittest\nfrom app import add\nclass TestAdd(unittest.TestCase):\n    def test_add(self): self.assertEqual(add(2,3),5)\n',
