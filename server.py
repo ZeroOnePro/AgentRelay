@@ -6216,13 +6216,16 @@ def host_operation_list(project: str):
                 result.append({'operation':operation,'status':'local_review_required'})
     return {'project':project,'operations':result}
 
-def host_operation_submit(project: str, operation: str):
-    """Queue a locally registered host operation, with no caller-supplied command or arguments."""
+def host_operation_submit(project: str, operation: str, request_key: str='', expected_fingerprint: str=''):
+    """Queue an approved recipe; an optional stable request key reconnects to the same exact job without replay."""
     project_root(project)
-    entry,fingerprint=host_ops_entry(project,operation)
+    if type(request_key) is not str or (request_key and not re.fullmatch(r'[A-Za-z0-9_.:-]{1,100}',request_key)):
+        raise ValueError('Invalid host request key')
+    if type(expected_fingerprint) is not str or (expected_fingerprint and not re.fullmatch(r'[a-f0-9]{64}',expected_fingerprint)):
+        raise ValueError('Invalid expected host recipe fingerprint')
     with host_ops_locked():
         root=host_ops_root()
-        pending=0
+        pending=0;matches=[];active=[]
         for child in root.iterdir():
             if re.fullmatch(r'[a-f0-9]{32}',child.name):
                 try:
@@ -6230,14 +6233,69 @@ def host_operation_submit(project: str, operation: str):
                     if old['status'] not in HOST_OP_TERMINAL:
                         pending+=1
                         if old['project']==project and old['operation']==operation:
-                            raise RuntimeError('Operation already pending')
+                            active.append(old)
+                    if request_key and old['project']==project and old.get('request_key')==request_key:
+                        matches.append(old)
                 except (OSError,ValueError,KeyError):continue
+        # Reading an existing receipt does not execute code and remains possible
+        # even when the recipe is revoked. A key can never be reused for another operation.
+        if matches:
+            if len(matches)!=1:raise ValueError('Ambiguous host request receipt')
+            old=matches[0]
+            if old['operation']!=operation or (expected_fingerprint and old['fingerprint']!=expected_fingerprint):
+                raise ValueError('Host request key already bound to another recipe')
+            return old
+        entry,fingerprint=host_ops_entry(project,operation)
+        if expected_fingerprint and fingerprint!=expected_fingerprint:
+            raise ValueError('Host recipe changed; local review required')
+        if active:raise RuntimeError('Operation already pending')
         if pending>=16:raise RuntimeError('Host operation queue full')
         job_id=uuid.uuid4().hex;directory=root/job_id;directory.mkdir(mode=0o700)
         record={'id':job_id,'project':project,'operation':operation,'fingerprint':fingerprint,'created_at':time.time(),
                 'status':'queued' if entry['approval']=='once' else 'awaiting_local_approval'}
+        if request_key:record['request_key']=request_key
         host_ops_save(directory/'status.json',record)
         return record
+
+
+def host_operation_history(project: str, operation: str='', limit: int=20):
+    """Recover recent approved host job IDs and fixed diagnostics after a reconnect; never replay commands."""
+    project_root(project)
+    if type(limit) is not int or not 1<=limit<=100:raise ValueError('Host history limit 1–100')
+    if operation and not re.fullmatch(r'[a-z][a-z0-9._-]{0,63}',operation):
+        raise ValueError('Invalid operation ID')
+    with host_ops_locked():
+        records=[]
+        for child in host_ops_root().iterdir():
+            if not re.fullmatch(r'[a-f0-9]{32}',child.name):continue
+            try:_,record=host_ops_record(child.name)
+            except (OSError,ValueError,KeyError):continue
+            if record.get('project')==project and (not operation or record.get('operation')==operation):
+                # Only broker-generated metadata. Never inspect output or policy bytes here.
+                records.append({k:record[k] for k in ('id','project','operation','fingerprint','request_key','status','created_at','started_at','finished_at','exit_code','diagnostic_code') if k in record})
+        records.sort(key=lambda x:(x.get('created_at',0),x['id']),reverse=True)
+        return {'project':project,'jobs':records[:limit],'truncated':len(records)>limit}
+
+
+def host_operation_readiness(project: str, operations: list[str]):
+    """Check a project's entire host-operation checklist before starting work; no commands, grants or approval changes."""
+    project_root(project)
+    if type(operations) is not list or not 1<=len(operations)<=24 or any(type(x) is not str or not re.fullmatch(r'[a-z][a-z0-9._-]{0,63}',x) for x in operations) or len(set(operations))!=len(operations):
+        raise ValueError('Host readiness requires 1–24 distinct operation IDs')
+    result=[]
+    policy=host_ops_policy()
+    for operation in operations:
+        item={'operation':operation,'status':'not_enabled'}
+        if isinstance(policy.get(operation),dict) and policy[operation].get('project')==project:
+            try:
+                entry,fingerprint=host_ops_entry(project,operation)
+                item.update(status='ready' if entry['approval']=='once' else 'local_approval_required',fingerprint=fingerprint,
+                            approval=entry['approval'],timeout=entry['timeout'],output=entry['output'])
+            except (OSError,ValueError,TypeError,KeyError):
+                item['status']='local_review_required'
+        result.append(item)
+    return {'project':project,'ready':all(x['status']=='ready' for x in result),'operations':result}
+
 
 def host_operation_status(project: str, job_id: str):
     """Read one durable host operation status for the specified project."""
@@ -6743,7 +6801,7 @@ def capability_registry():
         'artifact.inspect':inspect_artifact,'artifact.export':export_artifact,
         'broker.status':broker_status,'broker.request_status':broker_status_request,'host.list':host_list,'host.inspect':host_inspect,'host.read':host_read,'host.create':host_create,'host.import':host_import,'host.export':host_export,'job.run_with_host_inputs':run_with_host_inputs,'host.request':host_request,'host.replace_request':host_replace_request,'git.conflicts':git_conflicts,'git.resolve_request':git_resolve_request,'git.remote.refs':git_remote_refs,'git.remote.fetch':git_remote_fetch,'git.remote.drift':git_remote_drift,'git.remote.request':git_remote_request,
         'docker.request':request_docker_build,'docker.status':get_docker_build_status,
-        'host.operation.list':host_operation_list,'host.operation.submit':host_operation_submit,'host.operation.status':host_operation_status,'host.operation.cancel':host_operation_cancel,'host.operation.logs':host_operation_logs,
+        'host.operation.list':host_operation_list,'host.operation.readiness':host_operation_readiness,'host.operation.history':host_operation_history,'host.operation.submit':host_operation_submit,'host.operation.status':host_operation_status,'host.operation.cancel':host_operation_cancel,'host.operation.logs':host_operation_logs,
         'device.ios.status':ios_status,'device.ios.lan.status':ios_lan_status,'device.ios.syslog':ios_syslog,'device.ios.crashes':ios_crashes,'device.ios.documents':ios_documents,'device.ios.sideloadly.prepare':ios_sideloadly_prepare,'device.ios.sideloadly.installed':ios_sideloadly_installed,'device.ios.install.start':ios_install_start,'device.ios.install.status':ios_install_status,'device.ios.install.readiness':ios_install_readiness,'device.ios.anisette.health':fifa_anisette_health,'device.ios.install.lan_readiness':fifa_lan_readiness,'device.ios.install.lan_start':fifa_lan_install_start,'device.ios.install.refresh':ios_install_refresh,'gradle.cache.status':gradle_cache_status,'gradle.cache.request':gradle_cache_request,
         'terminal.run':run_terminal,'terminal.write':terminal_write,'terminal.resize':terminal_resize
     }
