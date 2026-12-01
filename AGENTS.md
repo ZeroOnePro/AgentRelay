@@ -39,3 +39,12 @@ Prefer capability_catalog/invoke_capability for new capabilities; do not add pro
 ## Trusted-main deployment policy (v0.11.2)
 
 A locally opted-in independent supervisor may discover and queue exact descendant releases from the fixed approved GitHub main without per-release operator commands. Do not enable or alter that policy from MCP or project execution. Verify actual automatic discovery, deployment and live server version; never claim activation merely because source or remote main is updated. Changes to pinned deployment authority still require local review.
+
+
+## No terminal handoffs for approved project operations
+
+- Before a build, installation, collection, migration or release, identify the complete set of required host operation IDs. Call `host.operation.readiness` for the whole checklist before changing production state. Do not confuse a diagnostic-only registration with authority to run, recover or deploy a service.
+- For an enabled operation with `approval=once`, invoke it directly through `host.operation.submit`. Give each logical attempt a stable non-secret `request_key` and the reviewed fingerprint from readiness. Reconnect using that same key and `host.operation.history`; never ask the user to paste output or rerun a command just because a conversation or MCP session ended.
+- Inspect terminal status, reviewed logs, and application acceptance evidence. If an authorized operation fails, diagnose it, repair independent sandbox code, run focused and regression checks, then submit a new logical attempt only when the original outcome is known and the current recipe is still authorized. Never replay an uncertain production mutation.
+- Use existing automatically authorized dependency preparation and trusted-main deployment where configured. Do not repeatedly ask the operator to execute commands which an existing capability already performs. Never delegate to another model just to avoid inspecting an available result.
+- A missing operation, changed executable pin, explicit per-operation approval, administrator boundary, or disconnected host is a real blocker. Do not create a generic elevated shell, self-register executable policies, or use another execution channel to bypass it. Complete independent work and report the precise missing capability once, without repeated terminal handoffs or unverified success claims.
