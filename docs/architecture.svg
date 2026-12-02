@@ -1,52 +1,52 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1140" height="1090" viewBox="0 0 1140 1090" role="img" aria-labelledby="title desc">
 <title id="title">WSL Dev Harness architecture</title>
-<desc id="desc">Supervisor, MCP tunnel, bounded agent loop, local model evaluation, project tools and acceptance feedback.</desc>
+<desc id="desc">GPT supervisor, native Codex, restricted local inference, independent acceptance, hash-bound review and cleanup.</desc>
 <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="#64748b"/></marker></defs>
 <style>.node{font:600 15px system-ui,sans-serif;fill:#172b4d}.edge{font:12px system-ui,sans-serif;fill:#334155;paint-order:stroke;stroke:#f8fafc;stroke-width:5px;stroke-linejoin:round}.path{fill:none;stroke:#64748b;stroke-width:1.7;marker-end:url(#arrow)}</style>
 <rect width="1140" height="1090" rx="14" fill="#f8fafc"/>
 <path class="path" d="M560 79 V121"/>
 <path class="path" d="M485 169 V256"/>
-<text x="475" y="203" class="edge" text-anchor="middle"><tspan x="475" dy="0">Goal, write scope,</tspan><tspan x="475" dy="16">acceptance tests</tspan></text>
+<text x="475" y="211" class="edge" text-anchor="middle"><tspan x="475" dy="0">Exact work order</tspan></text>
 <path class="path" d="M560 304 V376"/>
 <path class="path" d="M560 424 V506"/>
 <path class="path" d="M430 530 H350 V665 H285"/>
-<text x="350" y="587" class="edge" text-anchor="middle"><tspan x="350" dy="0">Compact context and JSON</tspan><tspan x="350" dy="16">actions</tspan></text>
+<text x="350" y="587" class="edge" text-anchor="middle"><tspan x="350" dy="0">Restricted inference</tspan><tspan x="350" dy="16">relay</tspan></text>
 <path class="path" d="M285 649 H320 V550 H430"/>
 <path class="path" d="M155 169 V256"/>
 <path class="path" d="M155 304 V376"/>
 <path class="path" d="M155 424 V506"/>
 <path class="path" d="M155 554 V641"/>
-<text x="155" y="598" class="edge" text-anchor="middle"><tspan x="155" dy="0">Verified model pin</tspan></text>
+<text x="155" y="598" class="edge" text-anchor="middle"><tspan x="155" dy="0">Exact active digest</tspan></text>
 <path class="path" d="M690 530 H965 V641"/>
 <path class="path" d="M965 689 V766"/>
 <path class="path" d="M1095 665 H1120 V915 H1095"/>
 <path class="path" d="M965 939 V1016"/>
-<path class="path" d="M835 1040 H750 V550 H690"/>
+<path class="path" d="M835 1040 H720 V790 H690"/>
 <path class="path" d="M560 554 V754"/>
 <path class="path" d="M430 790 H400 V570 H530 V554"/>
-<text x="400" y="725" class="edge" text-anchor="middle"><tspan x="400" dy="0">Repairable failure</tspan></text>
+<text x="400" y="725" class="edge" text-anchor="middle"><tspan x="400" dy="0">GPT correction</tspan></text>
 <path class="path" d="M560 826 V891"/>
-<text x="560" y="860" class="edge" text-anchor="middle"><tspan x="560" dy="0">Pass or escalation</tspan></text>
+<text x="560" y="860" class="edge" text-anchor="middle"><tspan x="560" dy="0">Approve exact hash</tspan></text>
 <path class="path" d="M430 915 H310 V280 H430"/>
 <path class="path" d="M650 169 V256"/>
-<text x="655" y="203" class="edge" text-anchor="middle"><tspan x="655" dy="0">Reviewed correction or</tspan><tspan x="655" dy="16">final review</tspan></text>
+<text x="655" y="211" class="edge" text-anchor="middle"><tspan x="655" dy="0">Reviewed approval</tspan></text>
 <path class="path" d="M965 304 V400 H690"/>
-<text x="835" y="357" class="edge" text-anchor="middle"><tspan x="835" dy="0">Exact release and</tspan><tspan x="835" dy="16">dependency approval</tspan></text>
+<text x="835" y="365" class="edge" text-anchor="middle"><tspan x="835" dy="0">Pinned host authority</tspan></text>
 <g id="node-U"><rect x="430" y="31" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="560" y="60" class="node" text-anchor="middle"><tspan x="560" dy="0">User</tspan></text></g>
-<g id="node-G"><rect x="430" y="121" width="260" height="48" rx="9" fill="#dbeafe" stroke="#94a3b8" stroke-width="1.4"/><text x="560" y="150" class="node" text-anchor="middle"><tspan x="560" dy="0">ChatGPT Supervisor</tspan></text></g>
+<g id="node-G"><rect x="430" y="121" width="260" height="48" rx="9" fill="#dbeafe" stroke="#94a3b8" stroke-width="1.4"/><text x="560" y="150" class="node" text-anchor="middle"><tspan x="560" dy="0">GPT supervisor</tspan></text></g>
 <g id="node-M"><rect x="430" y="256" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="560" y="285" class="node" text-anchor="middle"><tspan x="560" dy="0">Secure MCP Tunnel</tspan></text></g>
-<g id="node-S"><rect x="430" y="376" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="560" y="397" class="node" text-anchor="middle"><tspan x="560" dy="0">WSL MCP Server / Stable</tspan><tspan x="560" dy="16">Capability API</tspan></text></g>
-<g id="node-A"><rect x="430" y="506" width="260" height="48" rx="9" fill="#dbeafe" stroke="#94a3b8" stroke-width="1.4"/><text x="560" y="535" class="node" text-anchor="middle"><tspan x="560" dy="0">Bounded Agent Loop</tspan></text></g>
-<g id="node-L"><rect x="25" y="641" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="155" y="670" class="node" text-anchor="middle"><tspan x="155" dy="0">Ollama / Qwen3.6 35B A3B</tspan></text></g>
+<g id="node-S"><rect x="430" y="376" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="560" y="405" class="node" text-anchor="middle"><tspan x="560" dy="0">WSL MCP / Stable API</tspan></text></g>
+<g id="node-A"><rect x="430" y="506" width="260" height="48" rx="9" fill="#dbeafe" stroke="#94a3b8" stroke-width="1.4"/><text x="560" y="535" class="node" text-anchor="middle"><tspan x="560" dy="0">Native Codex + controller</tspan></text></g>
+<g id="node-L"><rect x="25" y="641" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="155" y="670" class="node" text-anchor="middle"><tspan x="155" dy="0">Ollama local model 32K</tspan></text></g>
 <g id="node-D"><rect x="25" y="121" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="155" y="150" class="node" text-anchor="middle"><tspan x="155" dy="0">Official Ollama catalog</tspan></text></g>
 <g id="node-C"><rect x="25" y="256" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="155" y="285" class="node" text-anchor="middle"><tspan x="155" dy="0">Idle-only candidate evaluation</tspan></text></g>
-<g id="node-B"><rect x="25" y="376" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="155" y="405" class="node" text-anchor="middle"><tspan x="155" dy="0">Isolated coding benchmark</tspan></text></g>
-<g id="node-K"><rect x="25" y="506" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="155" y="535" class="node" text-anchor="middle"><tspan x="155" dy="0">Versioned model registry</tspan></text></g>
-<g id="node-R"><rect x="835" y="641" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="965" y="670" class="node" text-anchor="middle"><tspan x="965" dy="0">Project-scoped tools</tspan></text></g>
-<g id="node-F"><rect x="835" y="766" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="965" y="795" class="node" text-anchor="middle"><tspan x="965" dy="0">SHA256 guarded patch</tspan></text></g>
-<g id="node-J"><rect x="835" y="891" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="965" y="920" class="node" text-anchor="middle"><tspan x="965" dy="0">Offline sandbox jobs</tspan></text></g>
-<g id="node-T"><rect x="835" y="1016" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="965" y="1045" class="node" text-anchor="middle"><tspan x="965" dy="0">Build / tests / logs</tspan></text></g>
-<g id="node-E"><polygon points="560,754 690,790 560,826 430,790" fill="#fef3c7" stroke="#94a3b8" stroke-width="1.4"/><text x="560" y="795" class="node" text-anchor="middle"><tspan x="560" dy="0">Acceptance and retry limits</tspan></text></g>
-<g id="node-P"><rect x="430" y="891" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="560" y="920" class="node" text-anchor="middle"><tspan x="560" dy="0">Compact evidence report</tspan></text></g>
+<g id="node-B"><rect x="25" y="376" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="155" y="397" class="node" text-anchor="middle"><tspan x="155" dy="0">Native coding / resume</tspan><tspan x="155" dy="16">benchmark</tspan></text></g>
+<g id="node-K"><rect x="25" y="506" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="155" y="535" class="node" text-anchor="middle"><tspan x="155" dy="0">Model registry / rollback</tspan></text></g>
+<g id="node-R"><rect x="835" y="641" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="965" y="670" class="node" text-anchor="middle"><tspan x="965" dy="0">Disposable candidate workspace</tspan></text></g>
+<g id="node-F"><rect x="835" y="766" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="965" y="795" class="node" text-anchor="middle"><tspan x="965" dy="0">Scope and hash validation</tspan></text></g>
+<g id="node-J"><rect x="835" y="891" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="965" y="920" class="node" text-anchor="middle"><tspan x="965" dy="0">Independent acceptance jobs</tspan></text></g>
+<g id="node-T"><rect x="835" y="1016" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="965" y="1045" class="node" text-anchor="middle"><tspan x="965" dy="0">Bound test evidence</tspan></text></g>
+<g id="node-E"><polygon points="560,754 690,790 560,826 430,790" fill="#fef3c7" stroke="#94a3b8" stroke-width="1.4"/><text x="560" y="795" class="node" text-anchor="middle"><tspan x="560" dy="0">External GPT review</tspan></text></g>
+<g id="node-P"><rect x="430" y="891" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="560" y="920" class="node" text-anchor="middle"><tspan x="560" dy="0">Guarded apply / cleanup</tspan></text></g>
 <g id="node-O"><rect x="835" y="256" width="260" height="48" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/><text x="965" y="285" class="node" text-anchor="middle"><tspan x="965" dy="0">Local operator</tspan></text></g>
 </svg>

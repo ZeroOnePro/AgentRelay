@@ -1,5 +1,15 @@
 # Existing-project experiments
 
+## Current production evidence — 2026-12-03 (v0.11.28)
+
+- Real native Codex + Qwen 32K source edit and same-session resume passed; incorrect candidate approval was rejected. Seeded acceptance failure was repaired in the original native session.
+- Durable task c4868f07d8957245b5759acd34bac28f passed both independent acceptance jobs (87e30e0cc778428e8905d1c7123c78d2 and 16d075ae26a04adcac07ea0308a91b0b) and exact GPT approval. Temporary file removed; original baseline restored.
+- Native-only production release 82075d97510859527ff68d139054199938fe0767b925074950580090da3642eb succeeded: 220 regression tests, 105 installed tests. Post-deployment agent 51954cb4fbf3423bbbded9773879283d completed read-only native acceptance f9eaf51aeaa24ad6ab19c9696348c6f5, GPT approval and task-owned cleanup.
+- Four existing projects returned readiness; actual end-to-end code edits used disposable fixtures in AI-Agent-Study, not all project feature builds.
+- Model registry initialized to exact 32K Qwen digest. New candidate promotion/retirement and forced context compaction stress are not yet real-host verified.
+
+Use the current structured GPT work-order procedure in [README](../README.md) and [migration](CODEX_MIGRATION.md) for new experiments. The following are historical trials of prior versions, including the removed custom engine.
+
 These are examples, not core configuration. Run from a new ChatGPT conversation with the WSL Dev Harness plugin attached after approved deployment. Start by confirming the actual server_info version and both capability_catalog and invoke_capability are callable. Use the same tools for any other project.
 
 ## General experiment prompt (copy into chat)

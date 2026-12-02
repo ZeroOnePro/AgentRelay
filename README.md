@@ -1,241 +1,96 @@
 # WSL Dev Harness
 
-**GPT Supervisor + Local Coding Worker + Isolated Development Runtime**
+**GPT Supervisor + Upstream Codex OSS + Local Ollama Inference**
 
-ChatGPT에서 개발 목표와 수용 조건을 전달하면 WSL의 로컬 코딩 모델이 소스 분석, 제한된 수정, 빌드, 테스트 및 실패 분석을 반복한다. GPT는 설계와 어려운 문제에 대한 판단, 최종 리뷰를 담당한다. MCP는 개발 환경에 연결되는 안정적인 인터페이스이며, 자체 모델 추론은 선택 사항이다.
+현재 운영 릴리스: **v0.11.28** (2026-12-03). 기존 자체 모델 실행 루프는 제거했다. GPT가 요구사항·설계·정확한 작업 지시·독립 테스트·후보 검토를 담당하고, 로컬 Codex가 격리된 작업 공간에서 구현한다. 모델 추론은 WSL loopback Ollama만 사용하며 클라우드 추론 fallback은 없다.
 
-> v0.11.11 소스 기준. 실제 배포 버전은 server_info로 확인한다. Codex와의 동등 성능, 로컬 모델 실기기 벤치마크 및 브라우저 상호작용 E2E는 아직 별도 검증 대상이다.
+[Architecture](docs/ARCHITECTURE.md) · [Setup](docs/SETUP.md) · [Security](docs/SECURITY.md) · [Codex migration and validation](docs/CODEX_MIGRATION.md) · [Experiments](docs/EXPERIMENTS.md) · [AGENTS.md](AGENTS.md)
 
 ## 1. 시스템 구조
 
 ![WSL Dev Harness 시스템 아키텍처](docs/architecture.svg)
 
-[Mermaid 원본](docs/architecture.mmd) · 원본 변경 후 `node docs/render-architecture.mjs`로 SVG를 갱신할 수 있다. `node docs/render-architecture.mjs --check`로 일치 여부를 검증한다.
+[Mermaid 원본](docs/architecture.mmd) · `node docs/render-architecture.mjs --check`로 생성 SVG의 일치 여부를 확인한다.
 
 | 계층 | 책임 |
 | --- | --- |
-| Supervisor (ChatGPT) | 요구사항, 설계, 근본 원인 가설, 허용 수정 경로, 독립 수용 테스트, 최종 리뷰 |
-| Local Worker | Ollama의 검증된 활성 모델 또는 명시적으로 설정한 OpenAI API, 한 번에 하나의 모델 실행 |
-| Agent Loop | 도구 결정, 소스 부분 읽기, 수정, 실행 결과 관찰, 실패 후 재시도, 영속화, 중단 |
-| Runtime | Bubblewrap 격리, 프로젝트 스냅샷, 언어 감지, 병렬 작업, 의존성 준비 요청 |
-| Stable MCP | 기존 도구를 유지하고 capability_catalog / invoke_capability로 신규 기능 제공 |
-| Operator | 모델 설치, 프로젝트 허용, 네트워크 의존성 및 Docker 승인, 정확한 릴리스 배포 |
+| GPT Supervisor | 설계·근본 원인 분석·정확한 작업 범위·독립 acceptance·후보 해시 승인 |
+| Native Codex OSS | upstream CLI 0.173.0, 소스/셸 도구, 세션과 컨텍스트 관리, 수정 지시 재개 |
+| Local inference | Ollama의 정확한 digest로 고정된 32K 모델, 제한된 inference relay |
+| Harness controller | 격리 스냅샷, 독립 후보 테스트, stale review 차단, 승인 후 반영 및 정리 |
+| Stable MCP | 기존 44개 도구, contract_version 1, capability_catalog / invoke_capability |
+| Operator | 최초 설치·허용 프로젝트·정확한 launcher 및 배포 권한; 이후 허용된 반복 작업은 위임 |
 
-## 2. 요구 환경
+## 2. 환경 및 설치
 
-- WSL 2 Ubuntu 또는 Linux, Python 3.11+, Git, bubblewrap.
-- Ollama는 WSL 내부에서 loopback으로 실행하는 구성을 기본으로 한다. Ollama를 Windows에서 실행하는 구성은 본 릴리스의 고정 loopback 연결에서 별도로 검증하지 않았다.
-- 권장 후보: Qwen3.6-35B-A3B coding, Q4_K_M. 공식 Ollama 패키지는 약 23GB이므로 16GB VRAM에서는 CPU/RAM 오프로딩이 필요하다. 32GB 시스템 RAM에서도 WSL 메모리 한도와 동시 빌드 부하에 따라 메모리 부족이 발생할 수 있다.
-- 초기 context 8192, inference 동시 실행 1개, 빌드 동시 실행은 별도의 worker admission 정책으로 제한한다. 16K 이상은 실측 후 적용한다.
-- 모델 후보 및 실행 속도는 [Ollama 모델 목록](https://ollama.com/library/qwen3.6/tags) 참고. 로컬 모델은 추가 모델 API 요금이 없지만 전력과 메모리 비용이 있다.
-
-## 3. 최초 설치
+WSL 2 Ubuntu/Linux, Python 3.11+, Git, bubblewrap, socat, curl, 검증된 native Codex ELF와 loopback Ollama가 필요하다. [config.example.json](config.example.json)은 기본적으로 모델 및 자동 배포에 필요한 로컬 승인을 비활성화한다. 기존 운영 config·tunnel 자격 증명은 보존한다.
 
 ```bash
 sudo apt update
-sudo apt install -y python3-venv git bubblewrap
-git clone https://github.com/ZeroOnePro/WSL-Dev-Harness.git ~/workspace/WSL-Dev-Harness
-cd ~/workspace/WSL-Dev-Harness
+sudo apt install -y python3-venv git bubblewrap socat curl
+git clone https://github.com/ZeroOnePro/WSL-Dev-Harness.git
+cd WSL-Dev-Harness
 bash install.sh
 python3 configure.py --workspace ~/workspace --project MyProject --worker-limit 6
 ```
 
-기존 구성에서는 configure.py --replace를 사용하지 말고 현재 config.json을 보존한다. 기존 프로젝트는 운영자가 등록하고, 새로운 빈 프로젝트는 workspace.create로 생성할 수 있다.
+신규 설치 절차이며 이미 운영 중인 서버에서 반복할 필요는 없다. 최신 소스는 깨끗한 검토용 checkout에서 확인한다. Secure MCP Tunnel 연결과 local runtime 초기 설정은 [Setup](docs/SETUP.md), 정확한 native 바이너리와 launcher pin 및 32K 모델 구성은 [Codex migration](docs/CODEX_MIGRATION.md)을 따른다. OpenAI inference API key는 필요 없다. 기존 로컬 operator 권한을 우회하지 않는다.
 
-공식 OpenAI Secure MCP Tunnel 설치와 인증은 [Setup](docs/SETUP.md)을 따른다. Tunnel 인증 키와 모델 추론 API 키는 서로 다른 자격 증명이다. 로컬 모델 모드에는 모델 API 키가 필요 없다.
+## 3. 개발 실행
 
-```bash
-~/.local/share/wsl-dev-harness/start-server.sh
-# 별도 터미널
-~/.local/share/wsl-dev-harness/start-tunnel.sh
-```
+`server_info`, `capability_catalog`, `codex.readiness`로 실제 버전과 프로젝트 설정을 조회한 뒤, `codex.baseline`으로 정확한 Git revision과 source_sha256을 얻는다.
 
-ChatGPT에서 MCP 플러그인을 연결하고 server_info, list_projects, capability_catalog를 호출해 확인한다.
+작업 지시에는 goal, revision, source_sha256, write_paths(각 경로의 SHA256 또는 NEW), steps, interfaces, prohibited, edge_cases, acceptance(각 argv 및 expected), required_outputs, escalation, evidence를 모두 포함한다. acceptance는 GPT가 독립적으로 정의하며 worker가 변경하지 않는다. 실행 중 live source는 수정하지 않는다.
 
-## 4. 로컬 모델 설치 및 활성화
-
-WSL에서 [Ollama Linux 설치 안내](https://docs.ollama.com/linux)에 따라 설치한다. 공식 배포 명령을 실행하기 전에 출처와 스크립트를 검토한다.
-
-```bash
-nvidia-smi
-ollama --version
-ollama pull qwen3.6:35b-a3b-coding-mtp-q4_K_M
-ollama list
-```
-
-모델 다운로드는 운영자가 로컬에서 수행한다. Ollama는 127.0.0.1:11434에만 바인딩하고 클라우드 기능을 비활성화한다. systemd로 Ollama가 실행 중이면 해당 서비스의 환경을 설정한다.
-
-```bash
-sudo systemctl edit ollama
-```
-
-```ini
-[Service]
-Environment="OLLAMA_HOST=127.0.0.1:11434"
-Environment="OLLAMA_NO_CLOUD=1"
-Environment="OLLAMA_NUM_PARALLEL=1"
-```
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl restart ollama
-curl -fsS http://127.0.0.1:11434/api/tags
-ollama ps
-```
-
-systemd가 없다면 기존 Ollama 인스턴스를 종료한 후 같은 환경 변수를 지정해 ollama serve를 실행한다. 외부 네트워크에 Ollama 포트를 공개하지 않는다.
-
-### 프로젝트별 설정
-
-~/.config/wsl-dev-harness/config.json의 기존 키는 그대로 유지하고 아래 model_agent 객체만 추가한다. projects에는 실제 등록된 프로젝트 중 소스 분석/전송 및 자동 수정을 승인한 프로젝트만 나열한다.
-
-```json
-{
-  "model_agent": {
-    "enabled": true,
-    "provider": "ollama",
-    "model": "qwen3.6:35b-a3b-coding-mtp-q4_K_M",
-    "num_ctx": 8192,
-    "num_gpu": -1,
-    "num_thread": 4,
-    "projects": ["MyProject"],
-    "allow_source_writes": true,
-    "auto_update": {
-      "enabled": true,
-      "auto_promote": true,
-      "interval_hours": 24,
-      "max_model_gb": 24,
-      "reserve_disk_gb": 25,
-      "max_downloads_per_week": 2,
-      "store_path": "/usr/share/ollama"
-    }
-  }
-}
-```
-
-위 JSON은 전체 설정 교체용 파일이 아니라 추가할 필드의 예시다. [config.example.json](config.example.json)의 초기값은 모델 및 소스 수정이 비활성화되어 있다. provider를 openai로 바꿀 수 있으나 그 경우 OPENAI_API_KEY를 로컬 서비스 환경에 별도로 설정해야 하며 소스 일부가 API로 전송되고 API 과금이 발생한다. 자동 클라우드 fallback은 없다.
-
-Ollama의 `num_gpu: -1`은 가용 VRAM 기준 자동 레이어 배치이며, CPU/GPU 연산 사용률의 고정 비율이 아니다. `num_thread: 4`는 CPU 추론 스레드 수로서 기존 설정에 키가 없는 경우에도 최대 4를 기본값으로 사용한다. `model.runtime`에서 요청 옵션과 로드된 모델의 메모리 상주 비율을 확인한다. 추론 성능과 실제 CPU 사용률은 별도 실측이 필요하다. Flash Attention 및 KV cache 양자화는 Ollama 서비스의 별도 운영 설정이며 자동 변경하지 않는다.
-
-자동 모델 관리는 명시적으로 활성화한 경우에만 실행된다. `store_path`는 실제 Ollama 모델 저장소가 위치한 파일시스템의 접근 가능한 디렉터리로 맞춘다. 설정 변경 후 승인된 배포/서비스 재시작으로 반영한다. server_info의 independent_model_agent는 설정 가능 여부이며 실제 모델 연결 성공 증거가 아니다. 아래 실제 Agent 작업을 실행해야 한다.
-
-## 5. 개발 실행
-
-ChatGPT의 Supervisor가 작업을 분해하고 독립적인 수용 테스트 및 필요한 수정 파일 경로를 지정한다. 기존 44개 MCP 도구 이름과 contract_version 1을 유지하며 신규 기능은 invoke_capability에 추가된다.
-
-```json
-{
-  "name": "agent.start",
-  "arguments": {
-    "project": "MyProject",
-    "goal": "Fix the off-by-one error in app.py. Preserve existing behavior.",
-    "write_paths": ["app.py"],
-    "acceptance": [["python3", "-m", "unittest", "-v"]],
-    "max_steps": 24,
-    "timeout_seconds": 900
-  }
-}
-```
-
-write_paths는 Supervisor가 승인한 정확한 상대 파일 경로다. 생략하면 읽기/실행만 가능하다. 기존 파일은 SHA256과 유일한 기존 텍스트가 일치하는 patch로만 수정하고, 새 파일만 file.write/NEW를 사용한다. 모델은 운영 소스를 직접 수정하므로 변경은 자동 격리 브랜치가 아니다. 기존 작업과 충돌하지 않도록 사전 diff를 검토하고 테스트 자체를 수정 허용 경로에 넣지 않는다. 원치 않는 변경을 방지하려면 전용 작업 브랜치를 사용한다.
-
-| Capability | 용도 |
+| Capability | 사용법 |
 | --- | --- |
-| agent.start | 개발 명세 및 수용 테스트로 모델 루프 시작 |
-| agent.report | 상태, 변경 전후 SHA256, Job ID, 토큰 사용량, 최근 증거만 조회 |
-| agent.status | 필요할 때만 상세 기록 조회 |
-| agent.cancel | 실행 중단 및 소유한 sandbox job 취소 |
-| agent.resume | 실패/중단 이후 Supervisor의 수정 지시를 전달해 새 작업 시작 |
-| model.status | 모델 자동 탐색·벤치마크·활성/이전 모델·교체 상태 조회 |
-| model.evaluate | 공식 로컬 모델 태그 하나를 즉시 비교 평가 (6시간당 1회, 기존 자동 승격 기준 적용) |
-| model.rollback | 활성 작업이 없을 때 이전에 검증된 모델로 복귀 |
-| runtime.prepare | 기술 스택 탐지 및 정확한 의존성/Docker 승인 요청 |
+| codex.start | project, order, timeout_seconds |
+| agent.start / supervisor.submit | 정확한 codex_order를 전달하는 호환 진입점 |
+| task.execute | runner=agent와 codex_order를 지정하여 영속 실행; idempotency_key 사용 |
+| agent.status / agent.report | 후보·세션·상태·증거 조회 |
+| codex.candidate_file | 실제 변경 파일의 텍스트와 해시 조회 |
+| agent.resume | 동일 native session에 GPT 수정 지시 전달; 기존 후보 승인 무효화 |
+| codex.approve | agent_id, reviewed_sha256, review_notes로 정확한 후보 승인 |
+| agent.cancel / codex.cleanup | 실제 실행 취소, task-owned 작업 공간 정리 |
 | workflow.start | 모델이 필요 없는 결정론적 명령 DAG |
+| model.status / model.runtime | 활성 모델·교체 및 리소스 상태 |
+| deployment.auto_status / deployment.activity | 배포 상태와 실제 admission 차단 확인 |
 
-성공은 로컬 모델이 finish를 반환하는 것만으로 성립하지 않는다. Supervisor가 지정한 acceptance 명령이 성공해야 succeeded로 표시된다. 실패한 수용 테스트는 최대 3회까지 관찰하고, 반복 동일 작업·예산 소진·명시적 차단이면 blocked 상태로 종료한다. ChatGPT는 agent.report를 확인해 필요한 소스와 diff만 조회하고 새 지시를 agent.resume으로 전달한다. GPT를 서버가 자동 호출하는 기능이나 채팅을 자동 재개하는 기능은 없다. 최종 리뷰 및 커밋은 별도 작업이다.
+`review_pending` / `REVIEW_PENDING`은 독립 테스트를 통과했지만 GPT 승인이 필요한 정상 상태다. `CORRECTION_PENDING`에서는 동일 native 세션에 구체적 수정 지시를 전달한다. GPT가 실제 파일과 로그를 검토하고 정확한 후보를 승인해야 소스에 반영된다. 승인 후 작업 공간은 자동 정리되며 실패·취소 시 진단·재개 증거를 보존한다. 예전 자체 엔진의 실패 기록은 조회 및 검증 가능하지만 그대로 재실행할 수 없다. ChatGPT 세션을 서버가 직접 호출하지는 않는다.
 
-## 6. 토큰 최적화
+## 4. 모델 자동 관리
 
-- Ollama JSON Schema로 action/name/arguments/summary 응답 구조를 제한하고, 서버에서 정확한 도구명 및 인수 형식을 검증한다. 내부 소스 조회 도구는 file.read, 부분 수정은 patch이다.
-- 반복되는 JSON Schema wrapper 대신 압축된 도구 시그니처를 프롬프트에 포함한다. 도구 목록의 직렬화 크기는 회귀 테스트로 검사한다.
-- 전체 로그 대신 오류/실패/예외 중심의 요약과 원본 Job ID 보존.
-- 제한된 최근 관찰, 변경 해시, 작업 목표 및 수용 조건으로 모델 컨텍스트 구성.
-- 모델별 실제 input/output token 수, 요청 바이트, 모델 호출 시간 및 Ollama load/prefill/decode 시간을 기록; 컨텍스트 제한은 보수적인 바이트 추정이며 정밀 토크나이저가 아니다.
-- Supervisor는 agent.report를 기본 사용하고 필요 시 원본 소스, 로그, diff를 조회한다.
-- 독립적인 읽기 전용 subagent는 별도 컨텍스트에서 최대 2회 위임한다. 모델 실행은 직렬화한다.
-- 프롬프트 캐시의 실제 hit ratio, 임베딩 기반 semantic search, 작업 유형별 모델 라우팅은 현재 구현되지 않았다.
+현재 기준 모델은 Qwen3.6 35B-A3B coding의 32K alias다. Native Codex의 context window 32768, auto-compaction 24576 설정을 사용한다. 실제 설치 모델은 `model.status`의 active pin을 기준으로 한다.
 
-## 7. 범용 런타임과 보안
+로컬 opt-in으로 enabled, auto_promote, native_rotation, retire_previous를 활성화하면 기본 24시간마다 공식 Ollama catalog에서 후보를 찾고, 최대 24GB, 디스크 여유 25GB, 주간 다운로드 최대 2회와 자원 제한을 적용한다. 12개 독립 코딩 문제 및 동일 세션 재개 시험을 통과해야 하며 기존 성공 사례의 회귀는 허용하지 않는다. 최소 11/12 통과, 동률이면 처리시간 20% 이상 단축, 정확도가 개선되면 최대 50%의 시간 증가까지 허용한다.
 
-- project_profile은 Python, JS, Rust, Go, JVM, CMake/Make 등 manifest를 탐지한다. 실행은 offline snapshot에서 한다.
-- dependency.request는 exact lockfile hash를 바인딩하며 pip/npm 패키지 준비에는 운영자의 네트워크 승인이 필요하다. 승인된 번들은 dependency.run으로 offline 설치한다.
-- Docker 빌드는 exact Dockerfile/context를 검토하고 로컬에서 별도로 승인한다. Docker socket은 sandbox에 노출하지 않는다.
-- web.check는 격리된 loopback HTTP 및 선택적 Chromium DOM 검증이다. Playwright 등 실제 사용자 상호작용 E2E는 적절한 runtime/browser 의존성 준비와 명시적 테스트 명령이 필요하다.
-- Agent는 프로젝트 범위, 정확한 쓰기 경로, 자기 Job ID, 제한된 capability로 제약된다. 배포, 임의 호스트 실행, 타 프로젝트, 자기 Harness 소스 수정은 Agent에서 허용하지 않는다.
-- 파일명 기반 비밀 필터는 완전하지 않다. 비밀이 포함된 프로젝트는 허용하지 말고, 모델 설정 및 자격증명은 소스 저장소에 저장하지 않는다.
-- 취소/시간 예산은 모델 HTTP 호출이 반환된 후 관찰될 수 있다. 서버 재시작 시 미완료 작업은 interrupted로 기록하고 임의 재실행하지 않는다.
-- [Architecture](docs/ARCHITECTURE.md) · [Security](docs/SECURITY.md) · [AGENTS.md](AGENTS.md)
+승격은 레지스트리의 정확한 digest 변경이며 서비스 재시작이나 작업 중 모델 교체가 아니다. 연속 추론 실패 3회 시 이전 모델로 롤백할 수 있다. 7일 안정화, 신규 모델 GPT 승인 3건, 실행/재개/상주 참조 없음 조건을 충족한 경우에만 소유권이 확인된 이전 태그를 제거한다. 우수한 후보가 없으면 유지한다. 실제 새 모델의 승격과 삭제는 아직 실환경에서 발생하지 않았다.
 
-## 8. 테스트, 배포, 원격 검증
+## 5. 범용 실행 및 배포
 
-소스 검증:
+일반 빌드·테스트는 offline snapshot과 명시적인 argv/pipeline을 사용한다. pip/npm/Gradle/브라우저 런타임은 승인된 프로젝트별 준비 정책과 정확한 해시를 사용한다. Windows/iOS/Git/Docker host broker는 GPT가 승인된 범위에서 별도로 호출한다. 로컬 Codex worker에는 host shell, live checkout, credentials, broker 권한, 임의 네트워크를 노출하지 않는다.
 
-```bash
-cd ~/workspace/WSL-Dev-Harness
-~/.local/share/wsl-dev-harness/.venv/bin/python -m unittest -v
-python3 deployment-supervisor.py --plan
-```
+Trusted-main 자동 배포는 로컬에서 한 번 검토 및 활성화하며, 이후 고정된 main의 정확한 descendant release를 확인하고 idle drain 후 배포한다. 검증 실패 시 이전 릴리스와 감사 증거를 보존한다. pinned 배포 권한 자체를 변경할 때는 별도 로컬 검토가 필요하다. `deployment.auto_status`의 deployment.status 및 `server_info`로 실제 성공을 판단한다.
 
-릴리스 파일 목록 및 해시를 직접 검토한다. 설치된 supervisor는 독립적인 로컬 운영자가 승인한 정확한 릴리스만 배포한다. 변경하지 않은 기존 사용자의 작업 파일도 diff를 확인한다.
+## 6. 검증 및 한계
 
-```bash
-# REVIEWED_SHA256을 검토한 실제 release id로 교체
-python3 deployment-supervisor.py --approve-and-enqueue REVIEWED_SHA256
-```
+| 항목 | v0.11.28 확인 결과 |
+| --- | --- |
+| repository 회귀 테스트 | 220/220 |
+| 설치 runtime 테스트 | 105/105 |
+| 운영 배포 | succeeded, exit 0 |
+| Native CLI 실제 코드 수정/세션 재개 | 통과 |
+| 독립 테스트·GPT 후보 승인·stale 승인 거부 | 통과 |
+| durable task.execute 및 2개 acceptance | 통과 (v0.11.27) |
+| 취소·정리·원본 해시 복구 | 통과 |
+| Native-only agent.start 배포 후 읽기 전용 검증 | 통과 |
+| 신규 모델 실제 승격/삭제, 강제 context compaction stress | 미검증 |
 
-Supervisor가 설치되지 않았다면 [Setup](docs/SETUP.md)의 설치 절차를 따른다. 기존 설치에서 배포 실패 시 이전 릴리스 복구/프로브를 수행한다. ChatGPT에서 deployment.status를 조회하고 server_info가 0.11.0인지 확인한다. 기존 capability_catalog / invoke_capability의 MCP 도구 스키마가 유지되므로 신규 capability 이름은 catalog에서 재발견한다.
+Codex 데스크톱/클라우드/IDE/SDK 전체 동등성을 주장하지 않는다. 이전 실행 엔진의 소스는 운영 경로에서 제거했으며 과거 릴리스는 롤백 증거로 보존한다. 상세 검증은 [Codex migration](docs/CODEX_MIGRATION.md) 및 [Experiments](docs/EXPERIMENTS.md) 참조.
 
-```bash
-~/.local/share/wsl-dev-harness/.venv/bin/python smoke-mcp.py
-~/.local/share/wsl-dev-harness/.venv/bin/python smoke-universal.py
-```
+## 이전 릴리스 이력 (참고용)
 
-검증 단계는 구분한다: 소스 단위/회귀 테스트 → 로컬 MCP protocol → 실제 배포 → ChatGPT 원격 호출 → 실제 Qwen 모델이 작은 프로젝트에서 수정/테스트/리뷰를 완료하는 실험. mock 모델 테스트 성공은 실제 모델 성능을 증명하지 않는다.
-
-## 9. 자동 모델 탐색 및 안전한 교체 (v0.9.0)
-
-`auto_update.enabled`와 `auto_update.auto_promote`를 모두 true로 설정하면 운영자가 허용한 정책에 따라 자동 교체한다. 기본 예제 설정은 둘 다 false로 두어 자동 네트워크 다운로드에 명시적인 동의를 요구한다. Qwen은 최초 기준 모델이며, 영구 고정 모델이 아니다.
-
-- 공식 Ollama 라이브러리의 coding/agentic 검색 결과에서 새로운 로컬 모델 태그를 주기적으로 탐색한다. 서드파티 네임스페이스, 원격·클라우드·MLX 전용 태그는 제외한다.
-- 레지스트리 manifest의 크기·SHA256, 실제 설치 digest, 남은 디스크와 가용 RAM/VRAM을 확인한다. 기본 정책은 모델 최대 24GB, 디스크 여유 25GB, 7일간 신규 다운로드 2회, 24시간 간격이다.
-- 기존 모델과 후보를 동일한 컨텍스트 및 12개 코딩 회귀 문제에서 실측한다. 후보가 기존 모델이 성공한 모든 문제를 통과하고 11/12 이상이어야 한다. 추가 문제를 해결하면 최대 50% 느려지는 범위에서 승인하며, 정확도가 같다면 시간 또는 토큰 사용량이 20% 이상 감소하고 나머지 지표가 악화되지 않아야 한다.
-- 모델 결과의 JSON patch 계약과 실제 실행 결과를 모두 검증한다. 생성 코드 실행은 프로젝트·자격증명·네트워크 없는 별도 Bubblewrap 샌드박스로 격리한다.
-- `model.status`는 탐색 후보 수 및 제외 사유(같은 모델, manifest 오류, 자원 부족, 기존 태그 충돌, 다운로드 예산 등)를 보고한다.
-- 기준을 통과한 모델만 영속 레지스트리에서 원자적으로 활성화한다. 새 Agent 시작 시 모델명과 digest를 고정하며 기존 작업을 강제로 교체하지 않는다. 유지보수 중에는 새 Agent 시작을 일시 제한한다.
-- 검증 실패, 리소스 부족, 탐색 실패 또는 신규 후보 없음이면 현재 활성 모델을 유지한다. 승격한 모델에서 연속 3회 추론 오류가 발생하면 이전 digest가 일치하는 모델로 자동 복귀한다. 이전 모델은 자동 삭제하지 않는다.
-- `model.status`와 `model.rollback`은 안정적인 MCP capability 계약을 사용한다. 직접 상태 파일을 수정하지 않는다. 자동 교체를 중지하려면 auto_update.enabled를 false로 설정하고 서비스를 재시작한다. 이후 구성에 명시된 기준 모델을 사용한다.
-
-이 평가는 합성 코딩 테스트 기반의 최소 품질 게이트다. 실제 프로젝트에서의 종합 성능 또는 Codex 동등성을 보장하지 않는다. 공식 검색 페이지와 레지스트리 형식, Ollama API 변경 시 안전하게 기존 모델을 유지한다. 실제 인터넷·GPU·모델 다운로드 및 자동 교체는 배포 후 확인한다.
-
-## 10. 성능 평가와 트러블슈팅
-
-동일한 고정 이슈와 수정 허용 경로·수용 테스트로 모델별 성공률, 회귀, 실행 시간, 로컬 토큰, GPT 개입 횟수 및 리뷰에 필요한 입력량을 기록한다. Qwen3.6 35B가 RAM 부족 또는 과도한 지연을 보이면 context를 줄이고 동시 빌드를 제한한다. 더 작은 모델은 같은 acceptance suite를 통과할 때만 교체한다. 실패한 코드를 자동 반영했다고 성공 처리하지 않는다.
-
-- Ollama 연결 실패: WSL 내부 curl /api/tags와 ollama ps 확인.
-- GPU 오프로딩: nvidia-smi, ollama ps, free -h로 VRAM/RAM 측정.
-- Dependency approval: 해당 요청 ID를 검토 후 python3 local-preflight.py --approve-dependency-request REQUEST_ID 실행.
-- 원격 버전 불일치: 배포 상태/서비스 로그를 확인하고 필요하면 ChatGPT 도구 재발견.
-- 권한/해시 불일치: supervisor write scope 및 현재 소스 SHA256을 다시 확인. 방어 코드를 추가하거나 검증을 생략하지 않는다.
-
-### v0.9.0 실제 통합 실험 (2026-11-28)
-
-RTX 5080 / WSL에서 Qwen3.6 35B를 실제 호출했다. 첫 단일 파일 작업과 두 파일 작업은 각각 잘못된 도구 이름과 JSON action envelope 때문에 중단되었고, Supervisor가 정확한 프로토콜을 지정하여 재개한 뒤 각각 7.27초와 14.97초에 수용 테스트를 통과했다. 두 파일 과제의 해결 코드는 Worker가 직접 작성했다. 실제 모델 탐색은 신규 적격 후보 없음으로 종료하여 Qwen을 유지했다. 전체 실험 ID 및 수치는 [EXPERIMENTS](docs/EXPERIMENTS.md)에 기록했다.
-
-v0.9.1 소스는 이 실측 실패를 근거로 file.read 명칭 정리, 응답 JSON Schema 제약, 압축 도구 시그니처 및 추론 시간 계측을 추가했다. 소스 회귀 테스트와 실제 배포/모델 검증은 구분한다. 성능 진단은 모든 Agent 및 유지보수가 중지된 상태에서 로컬 WSL에서 `python3 model-diagnostics.py --benchmark`로 수행한다. 기본 `python3 model-diagnostics.py`는 로드 없이 설치 및 자원 상태만 조회한다. 자동 다운로드/모델 교체/설정 변경을 수행하지 않는 별도 진단 도구다.
-
-### 즉시 모델 비교 (v0.9.2)
-
-정기 탐색까지 기다리지 않고 `invoke_capability(name="model.evaluate", arguments={"candidate":"qwen3.8:27b-q4_K_M"})`로 후보 하나를 지정할 수 있다. 로컬 자동 모델 관리가 활성화되어 있고 Agent/빌드/배포가 유휴 상태여야 한다. 별도의 6시간 요청 제한, 기존 주간 다운로드 한도, 모델 용량 및 자원 검사, manifest digest 검증과 동일한 벤치마크 승격 조건을 모두 적용한다. 기존 모델을 강제로 변경하는 명령은 아니다. `model.status`로 진행 단계와 최종 판정을 조회한다. 후보 성능이 낮거나 검증 오류가 발생하면 기존 모델을 유지한다.
+아래는 이전 릴리스에서 제공하던 기능과 당시 운영 절차의 기록이다. 자체 Agent의 JSON action/patch/step budget, OpenAI inference provider 및 이전 모델 benchmark에 관한 설명은 현행 사용법이 아니다. 현행 API는 위의 v0.11.28 안내를 따른다.
 
 ## v0.10.0 Supervisor–Worker 운영
 

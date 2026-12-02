@@ -1,4 +1,18 @@
-# Setup and migration
+# Setup and migration — v0.11.28
+
+## Current native-only setup
+
+For a fresh installation, follow [README](../README.md) to install the base harness and locally configure the Secure MCP Tunnel. For native coding, follow [CODEX_MIGRATION.md](CODEX_MIGRATION.md): install and hash-check the reviewed native Codex CLI 0.173.0 ELF, bubblewrap, socat and curl; run Ollama on 127.0.0.1:11434. Create a local 32K model alias using a reviewed Modelfile FROM the installed model and PARAMETER num_ctx 32768. Configure the private launcher JSON and exact launcher digest outside source/workspace/state. Opt in to local projects, guarded source writes, and native model rotation only where intended. Never overwrite the full config or publish keys.
+
+The initial configuration pins the model tag/digest and num_ctx=32768. Native auto_update requires enabled=true, native_rotation=true and an opted-in local backend; set auto_promote and retire_previous according to operator authorization. See config.example.json and migration for policy bounds. To pause maintenance without reverting the active model, first inspect registry and configuration pins; do not blindly change settings if the configured initial tag has already been retired.
+
+A previously configured trusted-main service discovers exact descendant releases automatically. No repeated local commands are needed for routine runtime updates. Verify server_info version and deployment.auto_status deployment outcome, then codex.readiness and a real disposable native work order with independent acceptance, GPT approval and cleanup. The current v0.11.28 production release passed both repository and installed test suites; an existing deployment need not rerun the initial setup scripts.
+
+For current troubleshooting: inspect deployment.activity (active jobs/agents/workflows/maintenance), deployment.auto_status (observed main and release status), codex.readiness (project opt-in and pins), agent.status/task.status (review/correction state), and model.status/model.runtime. Do not force an upgrade, bypass drain, or delete rollback data. The original Codex bootstrap/recovery scripts are historical one-time migration tools with exact commit preconditions, not general setup commands.
+
+## Existing setup instructions and historical release notes
+
+The tunnel, local runtime, broker and dependency setup descriptions below remain useful when their respective features are needed. Version-specific legacy agent, model benchmark and deployment acceptance procedures are historical; use the native-only workflow above for current coding tasks.
 
 Official tunnel documentation: https://developers.openai.com/api/docs/guides/secure-mcp-tunnels
 Official client: https://github.com/openai/tunnel-client/releases

@@ -6,7 +6,7 @@ This candidate uses upstream Codex CLI for the agent loop. GPT authors structure
 
 The existing deployment supervisor pins its own executable, installer and upgrade scripts. This migration changes those files and the release manifest. Do not merge into trusted main until the local deployment authority has been re-reviewed and re-pinned using its supported operator workflow.
 
-Install an operator-reviewed native Linux Codex binary (not the npm shell wrapper), bubblewrap, iproute2 and socat. Copy the reviewed codex_launcher.py to a private local path outside both the project and server state roots, chmod 700, and create its companion codex_launcher.json (chmod 600) with the exact absolute binary path, SHA256, and installed Qwen model:
+Install an operator-reviewed native Linux Codex binary (not the npm shell wrapper), bubblewrap, curl and socat. Copy the reviewed codex_launcher.py to a private local path outside both the project and server state roots, chmod 700, and create its companion codex_launcher.json (chmod 600) with the exact absolute binary path, SHA256, and installed Qwen model:
  
     {"codex":"/absolute/native/codex","codex_sha256":"<verified binary digest>","model":"<installed 32K alias>","context_window":32768,"allow_model_rotation":true}
 
@@ -31,7 +31,7 @@ model aliases. No worker can choose a remote inference provider. The controller
 selects and verifies exact local model digests; the relay authorizes only the
 model selected for that invocation. Old sessions retain their original pin.
 
-Candidates are sourced from the official Ollama catalog/registry; existing
+Candidates are sourced from the official Ollama catalog/registry; the current twelve-case functional suite requires at least eleven passes and no regression, and existing
 download and capacity limits apply. A candidate must run native Codex code
 edits, independent hidden functional tests, and a two-turn session-resume test.
 The baseline is measured on the same hardware in the same maintenance window.
@@ -71,3 +71,5 @@ Reference: upstream [Codex repository](https://github.com/openai/codex) and [Ope
 The production release 82075d97510859527ff68d139054199938fe0767b925074950580090da3642eb succeeded with version 0.11.28, 220 repository regression tests and 105 installed-runtime tests. The main MCP tool contract remains 44 tools. The native CLI is the only coding agent runtime; the independent build/test/workflow/host-broker infrastructure is not an alternate coding engine.
 
 Interactive terminal UI, Codex app-server/SDK streaming interfaces, remote MCP connections from the worker, cloud/IDE features, unrestricted network and privileged operations are not exposed by this integration. They must not be represented as verified feature parity. GPT is invoked by the supervisor conversation or an authorized automation, not an implicit cloud API callback. A historical blocked task is evidence of an unresolved older attempt, not an active native runtime fault; reconcile its current project state before issuing new work.
+
+Post-deployment native-only compatibility check: agent `51954cb4fbf3423bbbded9773879283d` succeeded with independent acceptance `f9eaf51aeaa24ad6ab19c9696348c6f5`, exact GPT approval, no source changes and automatic cleanup. Four registered projects passed readiness; this does not certify each project's own feature acceptance.

@@ -1,4 +1,18 @@
-# Architecture
+# Architecture — v0.11.28
+
+## Current architecture
+
+GPT owns design, exact scope, acceptance and review. The stable 44-tool MCP service persists work orders and delegates execution to upstream Codex CLI 0.173.0. A locally pinned launcher starts the native binary in a private bubblewrap namespace. A restricted relay reaches only local Ollama inference for the selected model; no host credentials, arbitrary network, broker authority or live source mounts are available.
+
+The controller verifies Git revision, snapshot digest and exact write paths. It snapshots source into a task-owned workspace, runs native Codex, checks the candidate diff against scope and required outputs, and starts independent acceptance jobs against the exact candidate. It persists review_pending / REVIEW_PENDING, requires external GPT approval bound to the reviewed digest, verifies live source has not changed, applies guarded writes, and cleans the task-owned workspace. Corrective resume reuses the native session and invalidates old approval and test evidence. CORRECTION_PENDING is not a runtime outage.
+
+Model registry owns exact active and previous digest pins. The native benchmark runs twelve isolated functional coding cases plus two-turn session resume; candidate must pass at least eleven with no regression. Model rotation defers to development work, retains rollback, and removes only managed tags after stabilization and reference checks.
+
+Native-only v0.11.28 removed the duplicate custom worker loop, direct chat decision protocol and legacy benchmark implementation. Historical job, agent, and task evidence remains readable. Deterministic builds, dependency staging, workflows, deployment and locally scoped host/Git/iOS brokers are independent infrastructure, not a second coding agent. See [migration and evidence](CODEX_MIGRATION.md), [security](SECURITY.md), and [architecture diagram](architecture.svg).
+
+## Historical architecture notes
+
+The following describes earlier releases and is retained for troubleshooting and rollback. In particular, v0.8–v0.11.0 model-provider, JSON action, delegation and retry-controller notes refer to the retired engine, not current capabilities.
 
 ChatGPT calls a custom MCP plugin over the OpenAI Secure MCP Tunnel. The local tunnel client forwards to Streamable HTTP on 127.0.0.1:8769/mcp. The Python FastMCP service exposes guarded file operations, read-only Git inspection, and an asynchronous job queue. Jobs copy a project snapshot and run with bubblewrap. Job IDs enable polling, bounded log retrieval and cancellation. Local config selects projects, snapshot exclusions and resource policy; tunnel credentials are separate from the MCP process.
 

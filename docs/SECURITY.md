@@ -1,4 +1,19 @@
-# Security model
+# Security model — v0.11.28
+
+## Current native runtime trust boundaries
+
+- Only a locally reviewed native Codex ELF and isolation launcher with exact SHA256 pins are executed. Workers run in private task-owned workspace/session directories, with no live checkout, host HOME, broker credentials, Docker socket or unrestricted host network.
+- The inference relay permits explicit local Ollama API paths for the selected model. No cloud provider fallback; model installation, deletion and other mutation endpoints are not available through the worker relay.
+- The GPT supervisor defines exact file scope and original acceptance. Independent test snapshots bind results to candidate SHA256 and owner; worker success cannot authorize source application. GPT must inspect the actual candidate and test evidence, approve the exact digest, and source drift causes rejection.
+- The model registry only permits locally opted-in official candidates; exact model and source digests, resource limits, native benchmark and resume gates, idle-only promotion, rollback and reference-checked retirement apply. Previous managed tags may be removed after seven days and three approved native tasks; no unowned model deletion.
+- New host privileges and pinned deployment authority changes require genuine local authorization. Routine work within preapproved scopes is delegated to GPT, never to the worker. Trusted-main grants execution authority to reviewed main writers; sandbox isolation is not a defense against malicious trusted release code.
+- Task finalization preserves recovery evidence and user work; deletion is confined to exact owned resources. Historical agent records remain visible, but the retired execution engine cannot be replayed.
+
+See [current architecture](ARCHITECTURE.md) and [migration](CODEX_MIGRATION.md) for verification and limitations.
+
+## Historical security notes
+
+The versioned notes below describe earlier releases. Older statements about the custom model protocol, cloud provider, and inability to delete any managed model are superseded by the native-only boundaries above.
 
 - The MCP HTTP server binds to 127.0.0.1; the official tunnel provides transport. Local users/processes may still access the endpoint. Only run on a trusted personal machine.
 - Only explicitly named direct subdirectories of the configured workspace are allowed. Known credential paths, symlinks, and hardlinked files are rejected or excluded. This is not a complete secret scanner or a defense against concurrent hostile local filesystem mutation.
