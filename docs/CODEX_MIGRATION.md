@@ -51,3 +51,23 @@ inference failures can trigger rollback while the rollback pin is valid.
 The schedule is opportunistic: model maintenance yields to active development.
 The actual future download, model promotion and retirement paths require
 runtime verification on the host; unit tests alone do not certify them.
+
+
+## Native runtime audit and production evidence — 2026-12-03
+
+Reference: upstream [Codex repository](https://github.com/openai/codex) and [OpenAI's Codex platform integration guidance](https://developers.openai.com/blog/codex-as-a-platform). The supported interface is noninteractive native Codex exec, rather than a separate inference loop or an implementation of the full Codex desktop product.
+
+| Capability | Owner / production evidence |
+| --- | --- |
+| Version and executable integrity | Native codex-cli 0.173.0 reported by local activation. The local launcher checks the configured native ELF SHA256 on every run; no npm wrapper, unpinned executable, or cloud inference fallback. |
+| Agent loop, shell/file tools, task context | Upstream Codex exec with JSONL output; real local source edits independently verified through MCP. |
+| Session continuation and cancellation | Native session ID reused on corrective resume; previous approval rejected; actual process cancellation and ownership-checked cleanup verified. |
+| Compaction | Upstream runtime configured for 32768 context / 24576 auto-compaction limit. A forced threshold-crossing stress test has not been performed. |
+| Approvals and sandbox | Pinned private launcher, restricted Ollama relay and Codex sandbox; external GPT approves exact candidate hash and independently verified tests. Native workers receive no host broker/MCP approval authority. |
+| Durable task orchestration | Production v0.11.27 task c4868f07d8957245b5759acd34bac28f succeeded only after both independent checks and GPT approval; original project baseline restored. |
+| Runtime cleanup | v0.11.28 removes the duplicated Python coding loop/direct model protocol. Prior releases remain rollback evidence, and historical task records stay queryable. |
+| Model management | Registry initialized to exact Qwen 32K alias digest and original model digest; future promotion/retirement requires native benchmarks and stabilization. Synthetic promotion/rollback/retirement regression tests passed. No real better-model promotion is claimed. |
+
+The production release 82075d97510859527ff68d139054199938fe0767b925074950580090da3642eb succeeded with version 0.11.28, 220 repository regression tests and 105 installed-runtime tests. The main MCP tool contract remains 44 tools. The native CLI is the only coding agent runtime; the independent build/test/workflow/host-broker infrastructure is not an alternate coding engine.
+
+Interactive terminal UI, Codex app-server/SDK streaming interfaces, remote MCP connections from the worker, cloud/IDE features, unrestricted network and privileged operations are not exposed by this integration. They must not be represented as verified feature parity. GPT is invoked by the supervisor conversation or an authorized automation, not an implicit cloud API callback. A historical blocked task is evidence of an unresolved older attempt, not an active native runtime fault; reconcile its current project state before issuing new work.
