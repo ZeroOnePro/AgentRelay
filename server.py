@@ -43,6 +43,7 @@ CANCEL = {}
 ACTIVE_WEIGHT = 0
 DEPENDENCY_PREPARING=False
 NPM_BUNDLE_REVISION=3
+NPM_VALIDATOR_REVISION=2
 DEPENDENCY_FETCH_ENV={'PATH':'/usr/local/bin:/usr/bin:/bin','LANG':'C.UTF-8'}
 TERMINALS = {}
 SCHEDULE = threading.Condition(LOCK)
@@ -217,7 +218,7 @@ def deployment_activity():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.24', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'dependency_automatic_preparation': {'npm_bundle_revision':NPM_BUNDLE_REVISION,'approved_manifest_repair':True,'new_manifests':'local project-directory opt-in','managers':['npm','pip']}, 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.25', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'dependency_automatic_preparation': {'npm_bundle_revision':NPM_BUNDLE_REVISION,'approved_manifest_repair':True,'new_manifests':'local project-directory opt-in','managers':['npm','pip']}, 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -1168,14 +1169,57 @@ def validate_npm_lock(package,lock):
     packages=lock.get('packages')
     if not isinstance(packages,dict) or '' not in packages or len(packages)>10000 or package.get('workspaces'):
         raise ValueError('Expected a bounded non-workspace npm lockfile')
+    # Registry aliases and npm override selectors do not grant new fetch authority.
+    name_pattern=r'(?:@[A-Za-z0-9][A-Za-z0-9_.-]*/)?[A-Za-z0-9][A-Za-z0-9_.-]*'
+    range_pattern=r'[0-9A-Za-z*^~<>=|.+ -]+'
+    fields=('dependencies','devDependencies','optionalDependencies','peerDependencies')
+    def valid_range(value):
+        return (isinstance(value,str) and 0<len(value)<=1024
+                and bool(value.strip()) and not value.lstrip().startswith('.')
+                and re.fullmatch(range_pattern,value) is not None)
+    def valid_registry_spec(value):
+        if valid_range(value):return True
+        if not isinstance(value,str) or len(value)>1024:return False
+        alias=re.fullmatch(r'npm:('+name_pattern+r')(?:@(.+))?',value)
+        return bool(alias and (alias.group(2) is None or valid_range(alias.group(2))))
+    direct={}
+    for field in fields:
+        entries=package.get(field,{})
+        if not isinstance(entries,dict):raise ValueError('Invalid npm dependency map')
+        direct.update(entries)
+    override_nodes=0
+    def validate_overrides(tree,depth=0):
+        nonlocal override_nodes
+        if not isinstance(tree,dict) or depth>16:
+            raise ValueError('Invalid npm override map')
+        for selector,value in tree.items():
+            override_nodes+=1
+            if override_nodes>2048:raise ValueError('npm override limit exceeded')
+            if not isinstance(selector,str) or len(selector)>1024:
+                raise ValueError('Invalid npm override selector')
+            if selector=='.':
+                if not depth or isinstance(value,dict):raise ValueError('Invalid npm override self selector')
+            else:
+                match=re.fullmatch(r'('+name_pattern+r')(?:@(.+))?',selector)
+                if not match or (match.group(2) is not None and not valid_range(match.group(2))):
+                    raise ValueError('Non-registry npm override selector')
+            if isinstance(value,dict):
+                if not value:raise ValueError('Empty npm override map')
+                validate_overrides(value,depth+1)
+            elif isinstance(value,str) and value.startswith('$'):
+                target=value[1:]
+                if not re.fullmatch(name_pattern,target) or not valid_registry_spec(direct.get(target)):
+                    raise ValueError('Unresolved or unsafe npm override reference')
+            elif not valid_registry_spec(value):
+                raise ValueError('Non-registry npm override spec')
     def validate_specs(obj):
-        for field in ('dependencies','devDependencies','optionalDependencies','peerDependencies'):
+        for field in fields:
             specs=obj.get(field,{})
             if not isinstance(specs,dict):raise ValueError('Invalid npm dependency map')
             for name,spec in specs.items():
-                if not isinstance(spec,str) or not re.fullmatch(r'[0-9A-Za-z*^~<>=|.+ -]+',spec) or spec.startswith('.'):
+                if not valid_registry_spec(spec):
                     raise ValueError('Non-registry npm dependency spec: '+name)
-        if obj.get('overrides'):raise ValueError('npm overrides require separate review')
+        if 'overrides' in obj:validate_overrides(obj['overrides'])
     validate_specs(package)
     for key,item in packages.items():
         if not isinstance(item,dict):raise ValueError('Invalid npm lock entry')
@@ -1404,6 +1448,7 @@ def approve_dependency_request(request_id,automatic=False):
                 (review/Path(relative).name).write_bytes(info['text'].encode())
             print('APPROVED: exact manifest hashes:',json.dumps(record['manifest_hashes']),flush=True)
             record.update(status='preparing',started_at=time.time())
+            if record['manager']=='npm':record['validator_revision']=NPM_VALIDATOR_REVISION
             write_build_record(folder,record)
             try:
                 bundle=folder/'bundle.zip'
@@ -1511,6 +1556,9 @@ def request_dependency_bundle(project: str, manager: str, directory: str = '.'):
             elif status in ('awaiting_approval','preparing') and current:
                 return existing
             elif status in ('failed','interrupted') and current:
+                # An old validator rejection must not exhaust the new validator's retry budget.
+                if (manager=='npm' and status=='failed' and existing.get('failure_code')=='VALIDATION_FAILED'
+                        and existing.get('validator_revision',1)<NPM_VALIDATOR_REVISION):continue
                 failed.append(existing)
         if len(failed)>=3:
             raise ValueError('Dependency retry limit reached for exact manifest; review latest failed request '+failed[0]['id']+' locally')
@@ -1518,7 +1566,7 @@ def request_dependency_bundle(project: str, manager: str, directory: str = '.'):
         rid=uuid.uuid4().hex;folder=base/rid;folder.mkdir(mode=0o700)
         record={'id':rid,'project':project,'manager':manager,'directory':directory,'manifest_hashes':files,
                 'status':'awaiting_approval','created_at':time.time()}
-        if manager=='npm':record['bundle_revision']=NPM_BUNDLE_REVISION
+        if manager=='npm':record.update(bundle_revision=NPM_BUNDLE_REVISION,validator_revision=NPM_VALIDATOR_REVISION)
         if repair_of:record['repair_of']=repair_of
         if failed:
             record['retry_of']=failed[0]['id']
