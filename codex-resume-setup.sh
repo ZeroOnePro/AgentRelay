@@ -58,11 +58,11 @@ assert re.fullmatch(r"[0-9a-f]{64}",base_digest)
 # A dedicated local model tag keeps the existing model and running jobs unchanged.
 model=base if re.fullmatch(r"qwen[^:]*:codex-ctx32k-[0-9a-f]{16}",base) else base.split(":")[0]+":codex-ctx32k-"+base_digest[:16]
 if model not in installed:
-    import subprocess
+    import subprocess, os
     with tempfile.TemporaryDirectory(prefix="codex-modelfile-") as d:
         mf=Path(d)/"Modelfile"
         mf.write_text(f"FROM {base}\nPARAMETER num_ctx {ctx}\n")
-        subprocess.run(["ollama","create",model,"-f",str(mf)],check=True)
+        subprocess.run(["ollama","create",model,"-f",str(mf)],check=True,env={**os.environ,"OLLAMA_HOST":"http://127.0.0.1:11434"})
     installed=tags()
 assert model in installed,"Context-specific local model unavailable"
 show=api("/api/show",{"model":model})
