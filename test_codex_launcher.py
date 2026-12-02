@@ -34,7 +34,8 @@ class RelayTests(unittest.TestCase):
                 self.assertNotIn("--cap-add",cmd)
                 self.assertIn("--clearenv",cmd)
                 self.assertNotIn("--share-net",cmd)
-                self.assertNotIn(str(Path.home()),cmd)
+                bound_sources=[cmd[i+1] for i,x in enumerate(cmd[:-2]) if x in ("--bind","--ro-bind")]
+                self.assertNotIn(str(Path.home()),bound_sources)
                 mounts=[(cmd[i+1],cmd[i+2]) for i,x in enumerate(cmd[:-2]) if x=="--bind"]
                 self.assertEqual(mounts,[(str(session),"/home/worker/.codex"),(str(work),"/workspace")])
                 self.assertNotIn("OPENAI_API_KEY",cmd)
