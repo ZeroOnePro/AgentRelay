@@ -11,6 +11,8 @@ OLD="08aa7d01417371982f76fae2edd837a904e161f5"
 LIVE="e339e42ed9369b7248d2465a8742d4e026330abb"
 FAILED="d9f544dadfd9d7f24ba70dfdec6e254d8c7c187e8e27b50b902a51f1b5652ae0"
 COMMIT="${1:?Exact reviewed recovery commit required}"
+ACCEPT_DRIFT="${2:-}"
+[[ -z "$ACCEPT_DRIFT" || "$ACCEPT_DRIFT" == "--accept-observed-server-drift" ]] || exit 2
 [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
 git -C "$REPO" merge-base --is-ancestor "$OLD" "$COMMIT"
 # The native smoke evidence is reusable only because its entire runtime is unchanged.
@@ -73,50 +75,42 @@ trap 'systemctl --user enable --now "$TIMER"' EXIT
 if systemctl --user is-active --quiet wsl-dev-harness-deployment.service; then
     echo "Deployment supervisor is active; refusing recovery";exit 1
 fi
-"$PY" - "$RELEASE" "$REPO" "$LIVE" "$FAILED" <<'PYCODE'
-import asyncio,fcntl,hashlib,json,os,runpy,subprocess,sys
+"$PY" - "$RELEASE" "$REPO" "$LIVE" "$FAILED" "$ACCEPT_DRIFT" <<'PYCODE'
+import asyncio,difflib,fcntl,hashlib,json,os,runpy,subprocess,sys,tempfile
 from pathlib import Path
-release,repo=map(Path,sys.argv[1:3]); live_commit,failed=sys.argv[3:]
+release,repo=map(Path,sys.argv[1:3]); live_commit,failed,allow_drift=sys.argv[3:]
 ops=runpy.run_path(str(release/'deployment-supervisor.py'))
 state=ops['STATE']; install=ops['INSTALL']
 assert ops['services_ready'](), 'Live services not active'
 with (state/'supervisor.lock').open('a') as outer, (state/'deployment-admission.lock').open('a') as gate:
     fcntl.flock(outer,fcntl.LOCK_EX|fcntl.LOCK_NB)
     fcntl.flock(gate,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    # A Git head may move independently of the last deployed artifact.
-    # Verify the installed runtime against its immutable, successful release
-    # receipt instead of guessing a Git revision from observed_head.
+    # Recovery is explicitly scoped to the seven locally observed installed
+    # files; an operator may replace an exact drifted runtime, not trust it
+    # as an approved release. Preserve all observed bytes for rollback.
     runtime=('server.py','probe.py','test_server.py','configure.py','requirements.txt','start-server.sh','start-tunnel.sh')
-    installed={n:ops['sha'](ops['bytes_for'](install/n)) for n in runtime}
-    verified=None
-    for path in sorted((state/'deploy-queue').glob('*.json'),reverse=True):
-        receipt=ops['record'](path)
-        rid=path.stem
-        if not ops['HEX'].fullmatch(rid) or receipt.get('id')!=rid or receipt.get('status')!='succeeded' or receipt.get('exit_code')!=0 or receipt.get('installed_version')!='0.11.25':
-            continue
-        archive=ops['release_path'](state,rid)
-        manifest=ops['record'](archive/'manifest.json')
-        hashes=manifest.get('files',{})
-        if not isinstance(hashes,dict) or not set(runtime)<=set(hashes):
-            continue
-        if manifest.get('id')!=rid or ops['sha'](json.dumps(hashes,sort_keys=True,separators=(',',':')).encode())!=rid:
-            continue
-        if any(hashes[n]!=installed[n] for n in runtime):
-            continue
-        # Validate every archive entry using the historical manifest schema,
-        # not the new release file list (which includes Codex modules).
-        if set(p.name for p in archive.iterdir())!=set(hashes)|{'manifest.json'}:
-            continue
-        if any(Path(n).name!=n or n in ('.','..') or not isinstance(h,str) or not ops['HEX'].fullmatch(h) for n,h in hashes.items()):
-            continue
-        if any(ops['sha'](ops['bytes_for'](archive/n))!=h for n,h in hashes.items()):
-            continue
-        verified=rid
-        break
-    if verified is None:
+    observed=json.loads('{"configure.py":"727e81f545d2448c8d28ada66e8209cd0d0899d3af47c71686a83c8a4f1e009c","probe.py":"98dc2e343cc3acbed83a39d85af8849394972abd89cd4b3008bb145c271313ae","requirements.txt":"4fe75062c5d424bbc86a8cd58c63ab19aeffe4f0a0e100022252c8032e12ee5b","server.py":"980daa0132554bd92f150357c9fa708a6c5cbcdb0b896a504ed41582ac37564b","start-server.sh":"dc355335d5f34630bf46ab19e5dfae129517b4b198972e37ec661612ad9da085","start-tunnel.sh":"c97a75a4a91ad323cb29c471709fd6638cb24abb6c08e8cf9da2684d931a3e75","test_server.py":"8350c0907ea17f861601ecfc6b19a44e8733d30d8bdb9a2928124e7ac909915e"}')
+    installed_data={n:ops['bytes_for'](install/n) for n in runtime}
+    installed={n:ops['sha'](data) for n,data in installed_data.items()}
+    if installed!=observed:
         print('INSTALLED_RUNTIME_SHA256:',json.dumps(installed,sort_keys=True),flush=True)
-        raise RuntimeError('Installed runtime does not match any immutable successful v0.11.25 release; no drain or service changes made')
-    print('PASS: installed runtime matches successful approved release',verified,flush=True)
+        raise RuntimeError('Installed runtime changed again; refusing to approve unobserved bytes')
+    previous='f98859f028a776cb84e6338c620a5a19c06dde6ed2c65e8303db449afa081be3'
+    receipt=ops['record'](state/'deploy-queue'/(previous+'.json'))
+    assert receipt.get('id')==previous and receipt.get('status')=='succeeded' and receipt.get('exit_code')==0 and receipt.get('installed_version')=='0.11.25','Expected previous successful deployment receipt missing'
+    prior=ops['release_path'](state,previous)
+    manifest=ops['record'](prior/'manifest.json')
+    hashes=manifest['files']
+    assert manifest['id']==previous and ops['sha'](json.dumps(hashes,sort_keys=True,separators=(',',':')).encode())==previous,'Previous approved manifest digest mismatch'
+    assert set(runtime)<=set(hashes) and set(p.name for p in prior.iterdir())==set(hashes)|{'manifest.json'},'Previous archive file set mismatch'
+    assert all(Path(n).name==n and n not in ('.','..') and isinstance(h,str) and ops['HEX'].fullmatch(h) for n,h in hashes.items()),'Invalid previous manifest'
+    assert all(ops['sha'](ops['bytes_for'](prior/n))==h for n,h in hashes.items()),'Previous approved archive bytes changed'
+    drift=[n for n in runtime if installed[n]!=hashes[n]]
+    print('PREVIOUS_APPROVED_RELEASE:',previous,flush=True)
+    print('INSTALLED_DRIFT:',json.dumps(drift),flush=True)
+    assert set(drift)<= {'server.py'},'Unexpected installed drift outside server.py'
+    if drift:
+        assert allow_drift=='--accept-observed-server-drift','Explicit local acceptance of the exact observed server.py replacement is required'
     marker=state/'deployment-drain.json'
     if marker.exists() or marker.is_symlink():
         assert not marker.is_symlink()
@@ -134,6 +128,21 @@ with (state/'supervisor.lock').open('a') as outer, (state/'deployment-admission.
         live,activity=asyncio.run(ops['local_info']())
         assert live['version']=='0.11.25'
         assert not any(activity.get(k) for k in ('active_jobs','active_agents','active_workflows','model_maintenance'))
+        # Store a byte-for-byte private copy and a reviewable diff before
+        # releasing admission. Never rewrite the historical approved release.
+        backup=Path(tempfile.mkdtemp(prefix='pre-codex-observed-runtime-',dir=state))
+        for name,data in installed_data.items():
+            with (backup/name).open('xb') as out:
+                out.write(data);out.flush();os.fsync(out.fileno())
+            assert ops['sha'](ops['bytes_for'](backup/name))==installed[name]
+        diff=''.join(difflib.unified_diff(
+            ops['bytes_for'](prior/'server.py').decode('utf-8').splitlines(keepends=True),
+            installed_data['server.py'].decode('utf-8').splitlines(keepends=True),
+            fromfile='approved/server.py',tofile='observed/server.py'))
+        (backup/'server-drift.diff').write_text(diff)
+        ops['atomic_json'](backup/'recovery-evidence.json',{'failed_release':failed,'previous_approved_release':previous,'observed_hashes':installed,'approved_hashes':{n:hashes[n] for n in runtime},'drift':drift,'local_explicit_acceptance':bool(drift)})
+        assert all(ops['sha'](ops['bytes_for'](install/n))==installed[n] for n in runtime),'Installed runtime changed during snapshot'
+        print('PRESERVED_RUNTIME_BACKUP:',backup,flush=True)
         archive=state/('deployment-drain-recovered-'+failed+'.json')
         assert not archive.exists() and not archive.is_symlink()
         marker.rename(archive)
