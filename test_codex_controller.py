@@ -29,7 +29,7 @@ class ControllerTests(unittest.TestCase):
         self.launcher.chmod(0o700)
         cfg={'codex_backend':{'enabled':True,'launcher':str(self.launcher),'launcher_sha256':hashlib.sha256(self.launcher.read_bytes()).hexdigest()}}
         self.jobs={}
-        for name,value in {'ROOT':self.projects,'STATE':self.state,'CONFIG':cfg,'PROJECT_CONFIG':{'Demo':{}},'AGENT_THREADS':{},'MODEL_UPDATING':False}.items():
+        for name,value in {'ROOT':self.projects,'STATE':self.state,'CONFIG':cfg,'PROJECT_CONFIG':{'Demo':{}},'AGENT_THREADS':{},'WORKFLOW_THREADS':{},'MODEL_UPDATING':False}.items():
             m=patch.object(s,name,value); m.start(); self.addCleanup(m.stop)
         for name,value in {'agent_policy':lambda _: {'provider':'ollama','model':'qwen-test','allow_source_writes':True},'model_installed':lambda:{'qwen-test':{'digest':'abc'}},'project_names':lambda:['Demo'],'_codex_acceptance_job':self.accept,'get_job_status':lambda jid:self.jobs[jid]}.items():
             m=patch.object(s,name,side_effect=value);m.start();self.addCleanup(m.stop)
@@ -70,6 +70,62 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual((self.project/'app.py').read_text(),'value = 1\n')
         self.assertEqual(self.controller.cleanup(r['id'])['state'],'retained')
         self.assertEqual(self.controller.cleanup(r['id'],True)['state'],'cleaned')
+    def test_native_executable_task_waits_for_review_and_checks_all_jobs(self):
+        order=self.order()
+        order['acceptance'].append({'argv':['python3','-c','assert open("app.py").read()=="value = 2\\n"'],'expected':'second independent test exits 0'})
+        args=dict(project='Demo',goal=order['goal'],idempotency_key='native-task',runner='agent',codex_order=order)
+        t=s.execute_task(**args)
+        self.assertEqual(s.execute_task(**args)['id'],t['id'])
+        s.execution_tick(t['id']);self.join();s.execution_tick(t['id'])
+        task=s.get_task(t['id']);e=task['execution']
+        self.assertEqual(e['state'],'REVIEW_PENDING',e)
+        aid=e['agent_id'];r=s.agent_status(aid)
+        self.assertEqual(r['execution_task_id'],t['id'])
+        self.assertEqual((self.project/'app.py').read_text(),'value = 1\\n')
+        self.assertIn(t['id'],[x.get('task_id') for x in s.supervisor_inbox('Demo')['items']])
+        s.execution_tick(t['id'])
+        self.assertEqual(s.get_task(t['id'])['execution']['agent_id'],aid)
+        self.controller.approve(aid,r['candidate_sha256'],'Independent GPT test review')
+        s.execution_tick(t['id'])
+        done=s.get_task(t['id'])
+        self.assertEqual(done['execution']['state'],'SUCCEEDED',done)
+        self.assertEqual(set(done['execution']['acceptance_evidence']),{'acceptance_1','acceptance'})
+        self.assertEqual(set(done['steps'][0]['job_ids']),set(r['jobs']))
+
+    def test_native_task_failure_waits_for_correction_not_replay(self):
+        order=self.order(3)
+        t=s.execute_task('Demo',order['goal'],'native-failure','agent',codex_order=order)
+        s.execution_tick(t['id']);self.join();s.execution_tick(t['id'])
+        e=s.get_task(t['id'])['execution']
+        self.assertEqual(e['state'],'CORRECTION_PENDING',e)
+        aid=e['agent_id']
+        with self.assertRaisesRegex(ValueError,'corrective agent.resume'):
+            s.resume_task_execution(t['id'])
+        self.assertEqual(s.cancel_task_execution(t['id'])['execution']['state'],'CANCELLED')
+        self.assertEqual(s.agent_status(aid)['status'],'cancelled')
+        self.assertEqual(self.controller.cleanup(aid,True)['state'],'cleaned')
+        self.assertEqual((self.project/'app.py').read_text(),'value = 1\\n')
+
+    def test_native_task_requires_exact_order(self):
+        with self.assertRaisesRegex(ValueError,'structured work order'):
+            s.execute_task('Demo','Legacy request','legacy','agent',acceptance=[['true']])
+        order=self.order()
+        with self.assertRaisesRegex(ValueError,'Goal differs'):
+            s.execute_task('Demo','Different goal','bad','agent',codex_order=order)
+        with self.assertRaisesRegex(ValueError,'Acceptance differs'):
+            s.execute_task('Demo',order['goal'],'bad-check','agent',acceptance=[['false']],codex_order=order)
+        self.assertEqual(len(list(s.execution_records('Demo'))),0)
+
+    def test_native_supervisor_submit_structured_order(self):
+        order=self.order()
+        args=dict(project='Demo',goal=order['goal'],acceptance=[x['argv'] for x in order['acceptance']],write_paths=['app.py'])
+        self.assertIsNone(s.supervisor_submit(**args)['agent'])
+        r=s.supervisor_submit(**args,codex_order=order)['agent']
+        self.join()
+        self.assertEqual(s.agent_status(r['id'])['status'],'review_pending')
+        self.controller.cancel(r['id'])
+        self.assertEqual(self.controller.cleanup(r['id'],True)['state'],'cleaned')
+
     def test_stale_review_denied(self):
         r=self.run_order(self.order())
         self.assertEqual(r['status'],'review_pending',r)

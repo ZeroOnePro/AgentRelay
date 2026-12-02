@@ -105,7 +105,7 @@ class Controller:
         except (OSError,ValueError,KeyError) as exc:
             return {"ready":False,"reason":str(exc)[:300]}
 
-    def start(self,project,order,timeout_seconds):
+    def start(self,project,order,timeout_seconds,execution=None):
         s=self.s
         s.agent_budget(1,timeout_seconds)
         canonical=gpt_supervisor.work_order(**order)
@@ -117,9 +117,14 @@ class Controller:
         with s.LOCK,s.deployment_admission():
             policy,cfg,model_digest=self.policy(project)
             if paths and cfg.get("allow_source_writes") is not True:raise ValueError("Local source write opt-in required")
-            if s.MODEL_UPDATING or len(s.AGENT_THREADS)>=s.AGENT_LIMIT:raise ValueError("Agent concurrency limit")
+            if s.MODEL_UPDATING:raise ValueError("Local model maintenance running; retry later")
+            if len(s.AGENT_THREADS)>=s.AGENT_LIMIT or any(s.agent_status(x)["project"]==project for x in s.AGENT_THREADS):raise ValueError("Agent concurrency limit")
+            if any(s.workflow_get(x)["project"]==project for x in s.WORKFLOW_THREADS):raise ValueError("Project already has an executable worker")
             if self.revision(project)!=spec["revision"]:raise ValueError("Source revision changed")
             aid=uuid.uuid4().hex
+            if execution is not None:
+                task_id,aid=execution
+                if not s.valid_job_id(task_id) or not s.valid_job_id(aid) or s.agent_path(aid).exists():raise ValueError("Invalid or already used execution reservation")
             w,session=task_finalizer.create(self.root(),aid,lambda dest:self.copy(project,dest))
             try:
                 baseline=tree(w)
@@ -133,6 +138,7 @@ class Controller:
                    "max_steps":1,"deadline":time.time()+timeout_seconds,"jobs":[],"history":[],
                    "write_paths":paths,"required_outputs":spec["required_outputs"],"created_at":time.time(),
                    "cancel_requested":False,"changes":{},"metrics":{},"model_pin":{"provider":"ollama","model":cfg["model"],"model_digest":model_digest}}
+                if execution is not None:r["execution_task_id"]=task_id
                 # Baseline stays in private controller state, outside worker mounts.
                 (w.parent/"baseline.json").write_text(json.dumps(baseline,sort_keys=True))
                 s.agent_save(r)
@@ -201,7 +207,8 @@ class Controller:
             r=s.agent_status(aid)
             if r.get("backend")!="codex_oss" or r["status"] not in ("blocked","interrupted","review_pending") or not r.get("session_id"):
                 raise ValueError("Resumable Codex session required")
-            if len(s.AGENT_THREADS)>=s.AGENT_LIMIT:raise ValueError("Agent concurrency limit")
+            if len(s.AGENT_THREADS)>=s.AGENT_LIMIT or any(s.agent_status(x)["project"]==r["project"] for x in s.AGENT_THREADS):raise ValueError("Agent concurrency limit")
+            if any(s.workflow_get(x)["project"]==r["project"] for x in s.WORKFLOW_THREADS):raise ValueError("Project already has an executable worker")
             if s.MODEL_UPDATING:raise ValueError("Model maintenance in progress")
             self.policy(r["project"],r["model_pin"])
             if r.get("review") is not None:raise ValueError("Interrupted source apply requires reconciliation")

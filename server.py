@@ -222,7 +222,7 @@ def deployment_activity():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.26', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'dependency_automatic_preparation': {'npm_bundle_revision':NPM_BUNDLE_REVISION,'approved_manifest_repair':True,'new_manifests':'local project-directory opt-in','managers':['npm','pip']}, 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'codex_backend': {'configured': CONFIG.get('codex_backend',{}).get('enabled') is True, 'supervised_work_orders':True, 'requires_real_e2e':True}, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.27', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'dependency_automatic_preparation': {'npm_bundle_revision':NPM_BUNDLE_REVISION,'approved_manifest_repair':True,'new_manifests':'local project-directory opt-in','managers':['npm','pip']}, 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'codex_backend': {'configured': CONFIG.get('codex_backend',{}).get('enabled') is True, 'supervised_work_orders':True, 'requires_real_e2e':True}, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -425,8 +425,10 @@ EXECUTION_TERMINAL = {'BLOCKED', 'ESCALATED', 'SUCCEEDED', 'FAILED', 'CANCELLED'
 EXECUTION_TRANSITIONS = {
     'CREATED': {'PLANNING', 'CANCELLED'},
     'PLANNING': {'QUEUED', 'BLOCKED', 'ESCALATED', 'FAILED', 'CANCELLED'},
-    'QUEUED': {'RUNNING', 'VERIFYING', 'BLOCKED', 'ESCALATED', 'FAILED', 'CANCELLED', 'INTERRUPTED'},
-    'RUNNING': {'VERIFYING', 'BLOCKED', 'ESCALATED', 'FAILED', 'CANCELLED', 'INTERRUPTED'},
+    'QUEUED': {'RUNNING', 'VERIFYING', 'REVIEW_PENDING', 'CORRECTION_PENDING', 'BLOCKED', 'ESCALATED', 'FAILED', 'CANCELLED', 'INTERRUPTED'},
+    'RUNNING': {'VERIFYING', 'REVIEW_PENDING', 'CORRECTION_PENDING', 'BLOCKED', 'ESCALATED', 'FAILED', 'CANCELLED', 'INTERRUPTED'},
+    'REVIEW_PENDING': {'RUNNING', 'VERIFYING', 'CORRECTION_PENDING', 'ESCALATED', 'FAILED', 'CANCELLED', 'INTERRUPTED'},
+    'CORRECTION_PENDING': {'RUNNING', 'VERIFYING', 'REVIEW_PENDING', 'ESCALATED', 'FAILED', 'CANCELLED', 'INTERRUPTED'},
     'VERIFYING': {'SUCCEEDED', 'ESCALATED', 'FAILED', 'CANCELLED', 'INTERRUPTED'},
 }
 
@@ -449,7 +451,25 @@ def execution_save(task):
     save_task(task)
 
 
-def execution_plan(project, runner, acceptance, workflow, acceptance_steps, outputs, write_paths, risks, max_steps, timeout_seconds):
+def native_order_spec(order):
+    if not isinstance(order,dict):raise ValueError('Structured GPT work order required')
+    try:return codex_controller.gpt_supervisor.work_order(**order)['spec']
+    except TypeError as exc:raise ValueError('Invalid structured GPT work order fields') from exc
+
+
+def execution_plan(project, runner, acceptance, workflow, acceptance_steps, outputs, write_paths, risks, max_steps, timeout_seconds, codex_order=None):
+    if codex_order is not None:
+        if runner!='agent' or not CONFIG.get('codex_backend',{}).get('enabled'):
+            raise ValueError('Native work order requires enabled Codex agent runner')
+        codex_order=native_order_spec(codex_order)
+        native_checks=[row['argv'] for row in codex_order['acceptance']]
+        native_paths=list(codex_order['write_paths'])
+        if acceptance and acceptance!=native_checks:raise ValueError('Acceptance differs from GPT work order')
+        if write_paths and (len(write_paths)!=len(native_paths) or set(write_paths)!=set(native_paths)):raise ValueError('Write scope differs from GPT work order')
+        acceptance=native_checks
+        write_paths=native_paths
+    elif runner=='agent' and CONFIG.get('codex_backend',{}).get('enabled'):
+        raise ValueError('GPT structured work order required: use codex_order with task.execute or codex.start')
     if type(timeout_seconds) is not int or not 60 <= timeout_seconds <= (AGENT_MAX_SECONDS if runner=='agent' else 3600):
         raise ValueError('Invalid execution timeout')
     if runner == 'agent':
@@ -459,7 +479,7 @@ def execution_plan(project, runner, acceptance, workflow, acceptance_steps, outp
         agent_exact_write_paths(project,write_paths)
         for argv in acceptance:
             validate_job_request(project, argv, 300, 1, '.')
-        gates = ['acceptance']
+        gates = ([f'acceptance_{i+1}' for i in range(len(acceptance)-1)]+['acceptance']) if codex_order is not None else ['acceptance']
     elif runner == 'workflow':
         if acceptance or write_paths or risks:
             raise ValueError('Workflow gates are explicit DAG steps')
@@ -490,15 +510,17 @@ def execution_plan(project, runner, acceptance, workflow, acceptance_steps, outp
         if output['step'] not in gates or key in seen or p.is_absolute() or p.as_posix() != output['path'] or not p.parts or '..' in p.parts or any(not allowed(part) for part in p.parts) or p.suffix.lower() not in ARTIFACT_SUFFIXES or not re.fullmatch(r'[a-f0-9]{64}', output['sha256']):
             raise ValueError('Invalid acceptance output')
         seen.add(key)
-    return {'runner': runner, 'acceptance': acceptance, 'workflow': workflow, 'gates': gates,
+    plan={'runner': runner, 'acceptance': acceptance, 'workflow': workflow, 'gates': gates,
             'outputs': outputs, 'write_paths': write_paths, 'risks': risks,
             'max_steps': max_steps, 'timeout_seconds': timeout_seconds}
+    if codex_order is not None:plan['codex_order']=codex_order
+    return plan
 
 
 def execute_task(project: str, goal: str, idempotency_key: str, runner: str, acceptance: list[list[str]]=None,
                  workflow: list[dict]=None, acceptance_steps: list[str]=None, outputs: list[dict]=None,
                  write_paths: list[str]=None, risks: list[str]=None, max_steps: int=24,
-                 timeout_seconds: int=900, task_id: str='', wait_for_user: str=''):
+                 timeout_seconds: int=900, task_id: str='', wait_for_user: str='', codex_order: dict=None):
     """Persist and schedule an executable task, or explicitly attach execution to a legacy checklist."""
     project_root(project)
     if not goal.strip() or len(goal) > 2000 or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,100}', idempotency_key):
@@ -508,6 +530,10 @@ def execute_task(project: str, goal: str, idempotency_key: str, runner: str, acc
     task_id = task_id or request_id[:32]
     payload = [runner, acceptance or [], workflow or [], acceptance_steps or [], outputs or [],
                write_paths or [], risks or [], max_steps, timeout_seconds]
+    if codex_order is not None:
+        canonical=native_order_spec(codex_order)
+        if canonical['goal']!=goal:raise ValueError('Goal differs from GPT work order')
+        payload.append(canonical)
     serialized = json.dumps([goal, *payload], ensure_ascii=False, sort_keys=True).encode()
     serialized = json.dumps([serialized.decode(), wait_for_user], ensure_ascii=False).encode()
     if len(serialized) > 48_000 or len(wait_for_user) > 500:
@@ -595,6 +621,8 @@ def execution_dispatch(task):
         raise ValueError('Project already has an executable worker')
     if plan['runner'] == 'workflow':
         workflow_create(project, goal, plan['workflow'], execution=reservation)
+    elif plan.get('codex_order') is not None:
+        CODEX.start(project,plan['codex_order'],plan['timeout_seconds'],execution=reservation)
     else:
         route = supervisor_route(project, goal, plan['write_paths'], plan['risks'])
         if route['route'] != 'local':
@@ -613,7 +641,20 @@ def execution_job_ids(child, runner):
 def execution_acceptance(task, child):
     e = task['execution']
     plan = e['plan']
-    if plan['runner'] == 'agent':
+    native=plan.get('codex_order') is not None
+    if native:
+        review=child.get('review') or {}
+        evidence=child.get('test_evidence',[])
+        if child.get('backend')!='codex_oss' or child.get('status')!='succeeded' or review.get('decision')!='approve' or review.get('candidate_sha256')!=child.get('candidate_sha256') or len(evidence)!=len(plan['acceptance']):
+            raise ValueError('Exact GPT-approved native acceptance required')
+        ids=[]
+        for argv,row in zip(plan['acceptance'],evidence):
+            if row.get('argv')!=argv or row.get('candidate_sha256')!=child['candidate_sha256'] or row.get('status')!='succeeded' or row.get('exit_code')!=0 or row.get('job_id') in ids:
+                raise ValueError('Native acceptance command/evidence mismatch')
+            ids.append(row['job_id'])
+        if set(ids)!=set(review.get('acceptance_jobs',[])):raise ValueError('Native review acceptance jobs mismatch')
+        gates=dict(zip(plan['gates'],ids))
+    elif plan['runner'] == 'agent':
         gates = {'acceptance': child.get('acceptance_job')}
     else:
         gates = {step['id']: step.get('job_id') for step in child['steps'] if step['id'] in plan['gates']}
@@ -624,6 +665,8 @@ def execution_acceptance(task, child):
         job = get_job_status(job_id)
         if job['project'] != task['project'] or job['status'] != 'succeeded' or job.get('exit_code') != 0:
             raise ValueError('Acceptance job did not exit successfully')
+        if native and (job.get('candidate_owner')!=child['id'] or job.get('candidate_sha256')!=child['candidate_sha256']):
+            raise ValueError('Native acceptance candidate ownership mismatch')
         evidence[gate] = {'job_id': job_id, 'exit_code': 0, 'outputs': []}
     for output in plan['outputs']:
         item = evidence[output['step']]
@@ -695,6 +738,12 @@ def execution_tick_locked(task):
         return child
     elif status == 'cancelled':
         execution_transition(task, 'CANCELLED', 'Worker cancellation confirmed')
+    elif status == 'review_pending' and e['plan'].get('codex_order') is not None:
+        if e['state']!='REVIEW_PENDING':
+            execution_transition(task,'REVIEW_PENDING','Independent acceptance passed; exact GPT candidate approval required')
+    elif status in ('blocked','interrupted') and e['plan'].get('codex_order') is not None and child.get('session_id') and not child.get('review'):
+        if e['state']!='CORRECTION_PENDING':
+            execution_transition(task,'CORRECTION_PENDING','GPT corrective agent.resume required: '+str(child.get('summary',''))[:350])
     elif status == 'interrupted':
         execution_transition(task, 'INTERRUPTED', str(child.get('summary') or child.get('reason') or 'Worker interrupted; existing job evidence retained')[:500])
     elif status in ('failed', 'blocked'):
@@ -705,6 +754,10 @@ def execution_tick_locked(task):
         worker = threads.get(child['id'])
         if worker is None or not worker.is_alive():
             execution_transition(task, 'INTERRUPTED', 'Running worker has no live scheduler lease')
+        elif e['state'] in ('REVIEW_PENDING','CORRECTION_PENDING'):
+            e['deadline']=child['deadline']
+            e.pop('timeout_signalled',None)
+            execution_transition(task,'RUNNING','Explicit GPT corrective resume')
         elif time.time() >= e['deadline'] and not e.get('timeout_signalled'):
             (agent_cancel if runner == 'agent' else workflow_cancel)(child['id'])
             e['timeout_signalled'] = True
@@ -780,6 +833,8 @@ def cancel_task_execution(task_id: str):
             e['cancel_requested'] = True
             execution_save(task)
         else:
+            if child and child.get('backend')=='codex_oss' and child['status'] in ('review_pending','blocked','interrupted') and not child.get('review'):
+                agent_cancel(child['id'])
             execution_transition(task, 'CANCELLED', 'Cancellation requested')
         return execution_view(task)
 
@@ -787,8 +842,8 @@ def cancel_task_execution(task_id: str):
 def execution_handoff(task_id):
     task = get_task(task_id)
     e = task.get('execution')
-    if e is None or e['state'] not in ('BLOCKED', 'ESCALATED', 'FAILED', 'INTERRUPTED'):
-        raise ValueError('Executable task has no unresolved failure')
+    if e is None or e['state'] not in ('BLOCKED', 'ESCALATED', 'FAILED', 'INTERRUPTED','REVIEW_PENDING','CORRECTION_PENDING'):
+        raise ValueError('Executable task has no unresolved supervisor action')
     if e.get('supervisor_resolution'):
         raise ValueError('Executable task already resolved')
     return {'task_id': task_id, 'project': task['project'], 'goal': task['goal'], 'state': e['state'],
@@ -802,6 +857,8 @@ def resume_task_execution(task_id: str):
     with LOCK:
         task = get_task(task_id)
         e = task.get('execution')
+        if e and e['plan'].get('codex_order') is not None:
+            raise ValueError('Native tasks require explicit GPT corrective agent.resume or a new work order, never replay')
         if not e or e['state'] not in ('BLOCKED', 'ESCALATED', 'FAILED', 'INTERRUPTED') or e['attempt'] >= 3:
             raise ValueError('No remaining resumable attempts')
         snapshot = {k: v for k, v in e.items() if k not in ('request_id', 'spec_hash', 'plan', 'history')}
@@ -3542,7 +3599,8 @@ def model_update_claim(candidate=None):
         r=model_registry()
         now=time.time()
         if candidate is None:
-            if now-r.get('last_check',0)<policy['interval_hours']*3600:return None
+            native_bootstrap=policy.get('native_rotation') and not r.get('native_rotation')
+            if not native_bootstrap and now-r.get('last_check',0)<policy['interval_hours']*3600:return None
         elif now-r.get('last_manual_check',0)<6*3600:
             raise ValueError('Explicit model evaluation limited to once per six hours')
         MODEL_UPDATING=True
@@ -4125,13 +4183,26 @@ def supervisor_route(project: str,goal: str,write_paths: list[str]=None,risks: l
             'policy':'heuristic advisory; supervisor can refine scope; never proof of model ability',
             'next_action':{'supervisor':'GPT investigates or implements using scoped MCP tools','hybrid':'GPT decomposes into bounded local tasks','local':'Submit agent.start with independent acceptance'}[route]}
 
-def supervisor_submit(project: str,goal: str,acceptance: list[list[str]],write_paths: list[str]=None,risks: list[str]=None,max_steps: int=AGENT_DEFAULT_STEPS,timeout_seconds: int=AGENT_DEFAULT_SECONDS,required_outputs: list[str]=None):
-    """Route a task; start local work only when classified local, otherwise return a supervisor plan."""
+def supervisor_submit(project: str,goal: str,acceptance: list[list[str]],write_paths: list[str]=None,risks: list[str]=None,max_steps: int=AGENT_DEFAULT_STEPS,timeout_seconds: int=AGENT_DEFAULT_SECONDS,required_outputs: list[str]=None,codex_order: dict=None):
+    """Route a task or submit an exact GPT-authored native work order."""
+    if codex_order is not None:
+        if not CONFIG.get('codex_backend',{}).get('enabled'):raise ValueError('Native backend not enabled')
+        spec=native_order_spec(codex_order)
+        paths=list(spec['write_paths'])
+        if goal!=spec['goal'] or acceptance!=[x['argv'] for x in spec['acceptance']]:
+            raise ValueError('Goal or acceptance differs from GPT work order')
+        if write_paths is not None and (len(write_paths)!=len(paths) or set(write_paths)!=set(paths)):raise ValueError('Write scope differs from GPT work order')
+        if required_outputs is not None and required_outputs!=spec['required_outputs']:raise ValueError('Outputs differ from GPT work order')
+        route=supervisor_route(project,goal,paths,risks)
+        return {'routing':route,'agent':CODEX.start(project,spec,timeout_seconds)}
     route=supervisor_route(project,goal,write_paths,risks)
     required_outputs=agent_output_requirements(project,write_paths,required_outputs)
     if not isinstance(acceptance,list) or not 1<=len(acceptance)<=10 or len(json.dumps(acceptance).encode())>4000:raise ValueError('Bounded caller acceptance commands required')
     for argv in acceptance:validate_job_request(project,argv,300,1,'.')
     agent_budget(max_steps,timeout_seconds)
+    if CONFIG.get('codex_backend',{}).get('enabled'):
+        route['next_action']='GPT prepares exact codex.baseline work order and submits codex.start or codex_order'
+        return {'routing':route,'agent':None,'goal':goal,'acceptance':acceptance,'write_paths':write_paths or [],'required_outputs':required_outputs}
     if route['route']!='local':return {'routing':route,'agent':None,'goal':goal,'acceptance':acceptance,'write_paths':write_paths or [],'required_outputs':required_outputs}
     return {'routing':route,'agent':agent_start(project,goal,acceptance,max_steps,timeout_seconds,write_paths,required_outputs=required_outputs)}
 
@@ -4176,7 +4247,7 @@ def supervisor_inbox(project: str,limit: int=20):
                       'updated_at':r.get('finished_at',r.get('updated_at'))})
     for task in execution_records(project):
         e=task['execution']
-        if e['state'] not in ('BLOCKED','ESCALATED','FAILED','INTERRUPTED') or e.get('supervisor_resolution'):continue
+        if e['state'] not in ('BLOCKED','ESCALATED','FAILED','INTERRUPTED','REVIEW_PENDING','CORRECTION_PENDING') or e.get('supervisor_resolution'):continue
         items.append({'task_id':task['id'],'agent_id':e.get('agent_id'),'reason':e['reason'],
                       'goal':task['goal'],'status':e['state'],'updated_at':e['last_progress_at']})
     items.sort(key=lambda item:item.get('updated_at') or 0,reverse=True)
