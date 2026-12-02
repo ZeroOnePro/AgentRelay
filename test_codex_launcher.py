@@ -24,7 +24,7 @@ class RelayTests(unittest.TestCase):
             root=Path(td)
             work=root/"work";work.mkdir(mode=0o700)
             session=root/"session";session.mkdir(mode=0o700)
-            with patch("codex_launcher.local_config",return_value=(Path("/usr/bin/codex"),"qwen-test")),patch("codex_launcher.shutil.which",return_value="/usr/bin/tool"),patch("codex_launcher.subprocess.run") as run:
+            with patch("codex_launcher.local_config",return_value=(Path("/usr/bin/codex"),"qwen-test",32768)),patch("codex_launcher.shutil.which",return_value="/usr/bin/tool"),patch("codex_launcher.subprocess.run") as run:
                 run.return_value.returncode=0
                 rc=main(["launcher",str(work),str(session),"--","exec","--oss","--local-provider","ollama","--model","qwen-test","-"])
                 self.assertEqual(rc,0)
@@ -36,3 +36,5 @@ class RelayTests(unittest.TestCase):
                 self.assertNotIn("ip link",shell)
                 self.assertIn("/api/version",shell)
                 self.assertIn("exit 125",shell)
+                self.assertIn("model_context_window=32768",cmd)
+                self.assertIn("model_auto_compact_token_limit=24576",cmd)
