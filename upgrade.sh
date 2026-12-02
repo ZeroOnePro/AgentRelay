@@ -14,11 +14,11 @@ fi
 BACKUP="$DEST.backup.$(date +%Y%m%d%H%M%S)"
 STAGE=$(mktemp -d)
 trap 'rm -rf -- "$STAGE"' EXIT
-cp "$SRC"/{server.py,probe.py,test_server.py,configure.py,requirements.txt,start-server.sh,start-tunnel.sh} "$STAGE/"
+cp "$SRC"/{server.py,probe.py,test_server.py,configure.py,requirements.txt,start-server.sh,start-tunnel.sh,codex_runtime.py,gpt_supervisor.py,task_finalizer.py,codex_controller.py,test_codex_runtime.py,test_gpt_supervisor.py,test_task_finalizer.py,test_codex_controller.py,codex_launcher.py,test_codex_launcher.py} "$STAGE/"
 (cd "$STAGE" && "$DEST/.venv/bin/python" -m unittest -v)
 "$DEST/.venv/bin/python" -c 'from importlib.metadata import version; assert version("mcp") == "1.30.0", "MCP version differs; use a fresh venv or install requirements.txt locally"'
 mkdir -m 700 "$BACKUP"
-for f in server.py probe.py test_server.py configure.py requirements.txt start-server.sh start-tunnel.sh; do
+for f in server.py probe.py test_server.py configure.py requirements.txt start-server.sh start-tunnel.sh codex_runtime.py gpt_supervisor.py task_finalizer.py codex_controller.py test_codex_runtime.py test_gpt_supervisor.py test_task_finalizer.py test_codex_controller.py codex_launcher.py test_codex_launcher.py; do
   if [[ -f "$DEST/$f" ]]; then cp -p "$DEST/$f" "$BACKUP/"; fi
   case "$f" in *.sh) mode=700;; *) mode=600;; esac
   install -m "$mode" "$STAGE/$f" "$DEST/$f"

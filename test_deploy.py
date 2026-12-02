@@ -16,7 +16,7 @@ class DeployTest(unittest.TestCase):
         self.dest=self.home/'.local/share/wsl-dev-harness'
         (self.dest/'.venv/bin').mkdir(parents=True)
         self.bin=root/'bin';self.bin.mkdir()
-        self.files=('server.py','probe.py','test_server.py','configure.py','requirements.txt','start-server.sh','start-tunnel.sh')
+        self.files=('server.py','probe.py','test_server.py','configure.py','requirements.txt','start-server.sh','start-tunnel.sh','codex_runtime.py','gpt_supervisor.py','task_finalizer.py','codex_controller.py','test_codex_runtime.py','test_gpt_supervisor.py','test_task_finalizer.py','test_codex_controller.py','codex_launcher.py','test_codex_launcher.py')
         for name in self.files:
             (self.dest/name).write_text('old '+name)
         self.script(self.dest/'.venv/bin/python',"""#!/bin/bash
@@ -35,7 +35,7 @@ exit 0
         self.script(self.src/'upgrade.sh',"""#!/bin/bash
 set -e
 d="$HOME/.local/share/wsl-dev-harness"
-for f in server.py probe.py test_server.py configure.py requirements.txt start-server.sh start-tunnel.sh; do
+for f in server.py probe.py test_server.py configure.py requirements.txt start-server.sh start-tunnel.sh codex_runtime.py gpt_supervisor.py task_finalizer.py codex_controller.py test_codex_runtime.py test_gpt_supervisor.py test_task_finalizer.py test_codex_controller.py codex_launcher.py test_codex_launcher.py; do
   echo "new $f" > "$d/$f"
 done
 if [[ "$FAIL_UPGRADE" == 1 ]]; then exit 1; fi
@@ -63,5 +63,14 @@ if [[ "$FAIL_UPGRADE" == 1 ]]; then exit 1; fi
         self.assertNotEqual(r.returncode,0,r.stdout)
         self.assert_release('old')
         self.assertIn('ROLLBACK_OK',r.stdout)
+
+    def test_first_upgrade_rollback_removes_only_new_files(self):
+        for name in self.files[7:]:(self.dest/name).unlink()
+        (self.dest/'unrelated').write_text('keep')
+        r=self.deploy(FAIL_NEW_PROBE='1')
+        self.assertIn('ROLLBACK_OK',r.stdout)
+        for name in self.files[:7]:self.assertEqual((self.dest/name).read_text(),'old '+name)
+        for name in self.files[7:]:self.assertFalse((self.dest/name).exists())
+        self.assertEqual((self.dest/'unrelated').read_text(),'keep')
 
 if __name__=='__main__':unittest.main()

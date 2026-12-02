@@ -21,6 +21,10 @@ import threading
 import time
 import uuid
 import zipfile
+import codex_controller
+import sys
+
+CODEX = codex_controller.Controller(sys.modules[__name__])
 
 CONFIG_PATH = Path(os.environ.get('DEV_HARNESS_CONFIG', str(Path.home() / '.config/wsl-dev-harness/config.json')))
 CONFIG = json.loads(CONFIG_PATH.read_text()) if CONFIG_PATH.is_file() else {}
@@ -158,7 +162,7 @@ def persist_job(job):
     if not valid_job_id(job['id']): raise ValueError('Invalid job ID')
     directory=STATE/'job-index'
     directory.mkdir(mode=0o700,parents=True,exist_ok=True)
-    data={k:job[k] for k in ('id','project','status','created_at','started_at','finished_at','exit_code','weight','parent_job','cwd','interactive','host_input_labels') if k in job}
+    data={k:job[k] for k in ('id','project','status','created_at','started_at','finished_at','exit_code','weight','parent_job','cwd','interactive','host_input_labels','candidate_owner','candidate_sha256') if k in job}
     if 'error' in job: data['error']=str(job['error'])[:1000]
     fd,tmp=tempfile.mkstemp(dir=directory,prefix='.job-')
     try:
@@ -217,7 +221,7 @@ def deployment_activity():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.24', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'dependency_automatic_preparation': {'npm_bundle_revision':NPM_BUNDLE_REVISION,'approved_manifest_repair':True,'new_manifests':'local project-directory opt-in','managers':['npm','pip']}, 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.25', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'dependency_automatic_preparation': {'npm_bundle_revision':NPM_BUNDLE_REVISION,'approved_manifest_repair':True,'new_manifests':'local project-directory opt-in','managers':['npm','pip']}, 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'codex_backend': {'configured': CONFIG.get('codex_backend',{}).get('enabled') is True, 'supervised_work_orders':True, 'requires_real_e2e':True}, 'agent_provider': CONFIG.get('model_agent',{}).get('provider','openai') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -2040,6 +2044,8 @@ def job_worker(job, base, argv, timeout, previous=None, cwd='.', interactive=Fal
         folder.mkdir(mode=0o700, parents=True)
         work = folder / 'work'
         snapshot(base if previous is None else STATE / 'jobs' / previous / 'work', work, PROJECT_CONFIG.get(job['project'], {}).get('snapshot_exclude', []) if previous is None else [], CANCEL[jid], reviewed_project_sources(job['project']))
+        if job.get('candidate_owner'):
+            if codex_controller.tree_hash(work)!=job['candidate_sha256']:raise ValueError('Candidate test snapshot changed')
         if CANCEL[jid].is_set(): raise InterruptedError('cancelled')
         sandbox = shutil.which('bwrap')
         if not sandbox: raise RuntimeError('bubblewrap required; no unsafe fallback')
@@ -2122,19 +2128,31 @@ def validate_job_request(project,argv,timeout_seconds,weight,cwd):
     return base
 
 
-def _enqueue(project, argv, timeout_seconds, weight=1, previous=None, cwd='.', interactive=False, rows=24, columns=100, dependency_request=None, host_inputs=None):
+def _enqueue(project, argv, timeout_seconds, weight=1, previous=None, cwd='.', interactive=False, rows=24, columns=100, dependency_request=None, host_inputs=None, candidate=None):
     base=validate_job_request(project,argv,timeout_seconds,weight,cwd)
+    if candidate is not None:
+        owner,expected=candidate
+        if not valid_job_id(owner) or not re.fullmatch(r'[a-f0-9]{64}',expected):raise ValueError('Invalid internal candidate identity')
+        base=CODEX.root()/owner/'work'
+        if base.is_symlink() or not base.is_dir() or base.resolve()!=base:raise ValueError('Unsafe internal candidate')
+        if previous is not None or host_inputs or dependency_request:raise ValueError('Invalid candidate job options')
     with LOCK,deployment_admission():
         if sum(j['status'] in ('queued','running') for j in JOBS.values()) >= WORKERS * 4: raise ValueError('Queue full')
         jid = uuid.uuid4().hex
         job = {'id': jid, 'project':project, 'status':'queued', 'created_at':time.time(), 'weight':weight, 'parent_job':previous,'cwd':cwd,'interactive':interactive}
         if host_inputs:job['host_input_labels']=[x['label'] for x in host_inputs]
+        if candidate is not None:job.update(candidate_owner=owner,candidate_sha256=expected)
         persist_job(job)
         JOBS[jid]=job
         CANCEL[jid]=threading.Event()
         audit('job_queued', id=jid, project=project, executable=Path(argv[0]).name)
         POOL.submit(job_worker, job, base, argv, timeout_seconds, previous,cwd,interactive,rows,columns,dependency_request,host_inputs)
         return dict(job)
+
+
+def _codex_acceptance_job(project,argv,work,expected,owner,timeout):
+    if work!=CODEX.root()/owner/'work':raise ValueError('Wrong candidate root')
+    return _enqueue(project,argv,timeout,candidate=(owner,expected))
 
 
 def get_deployment_status(release_id: str):
@@ -2403,6 +2421,7 @@ def continue_job(job_id: str, argv: list[str], timeout_seconds: int = 300, weigh
         if previous['status'] not in ('succeeded','failed') or 'exit_code' not in previous or not (STATE/'jobs'/job_id/'work').is_dir():
             raise ValueError('Only completed executed jobs can be continued')
         if previous.get('host_input_labels'):raise ValueError('Host inputs must be explicitly selected for each new job; use job.run_with_host_inputs')
+        if previous.get('candidate_owner'):raise ValueError('Independent Codex acceptance snapshots cannot be continued')
         return _enqueue(previous['project'],argv,timeout_seconds,weight,job_id,cwd=cwd)
 
 
@@ -3871,6 +3890,7 @@ def agent_cancel(agent_id: str):
     """Cancel a model agent and its own active sandbox jobs."""
     with LOCK:
         r=agent_status(agent_id)
+        if r.get('backend')=='codex_oss':return CODEX.cancel(agent_id)
         if r['status'] not in AGENT_TERMINAL:
             r['cancel_requested']=True;agent_save(r)
             for jid in r['jobs']:
@@ -4064,6 +4084,7 @@ def agent_records(project):
     return sorted(out,key=lambda r:r.get('created_at',0),reverse=True)
 
 def escalation_reason(r):
+    if r.get('status')=='review_pending':return 'gpt_review_required'
     if r.get('status') not in ('blocked','failed','interrupted'):return None
     summary=r.get('summary','') or ''
     if r.get('acceptance_failures',0)>=3:return 'acceptance_exhausted'
@@ -4144,6 +4165,7 @@ def supervisor_verify(agent_id: str):
     """Run the stopped agent's original acceptance commands, without changing source."""
     with LOCK:
         r=agent_status(agent_id)
+        if r.get('backend')=='codex_oss':raise ValueError('Codex candidate acceptance is controller-owned')
         if not escalation_reason(r):raise ValueError('Stopped agent required')
         if any(agent_status(a)['project']==r['project'] for a in AGENT_THREADS):
             raise ValueError('Project agent still running')
@@ -4161,6 +4183,7 @@ def supervisor_resolve(agent_id: str,job_id: str,summary: str):
     if task_path(agent_id).is_file():return execution_resolve(agent_id,job_id,summary)
     with LOCK:
         r=agent_status(agent_id);job=get_job_status(job_id)
+        if r.get('backend')=='codex_oss':raise ValueError('Use codex.approve with reviewed candidate hash')
         if not escalation_reason(r) or r.get('supervisor_verification_job')!=job_id or job.get('project')!=r['project'] or job.get('status')!='succeeded':
             raise ValueError('Successful original acceptance job from supervisor.verify required')
         if job.get('created_at',0)<r.get('finished_at',r.get('created_at',0)):raise ValueError('Verification must follow stopped attempt')
@@ -4303,6 +4326,9 @@ def agent_report(agent_id: str):
 def agent_resume(agent_id: str,guidance: str,max_steps: int=AGENT_DEFAULT_STEPS,timeout_seconds: int=AGENT_DEFAULT_SECONDS,write_paths: list[str]=None,required_outputs: list[str]=None):
     """Supervisor provides a revised plan after reviewing a terminal agent; no implicit GPT API call."""
     previous=agent_status(agent_id)
+    if previous.get('backend')=='codex_oss':
+        if write_paths is not None or required_outputs is not None:raise ValueError('New scope requires a new GPT work order')
+        return CODEX.resume(agent_id,guidance,timeout_seconds)
     if previous['status'] not in ('blocked','failed','interrupted'):raise ValueError('Only stopped unsuccessful agents can resume')
     if not isinstance(guidance,str) or not guidance.strip() or len(guidance)>4000:raise ValueError('Supervisor guidance required')
     # The supervisor can explicitly correct an invalid scope, but the worker
@@ -4678,6 +4704,7 @@ def agent_start(project: str,goal: str,acceptance: list[list[str]],max_steps: in
 
 
 def _agent_start(project,goal,acceptance,max_steps,timeout_seconds,write_paths,parent_agent='',required_outputs=None,execution=None,resume_guidance=''):
+    if CONFIG.get('codex_backend',{}).get('enabled') is True:raise ValueError('GPT structured work order required: use codex.baseline and codex.start')
     cfg=agent_policy(project)
     write_paths=[] if write_paths is None else write_paths
     agent_exact_write_paths(project,write_paths)
@@ -4728,7 +4755,7 @@ def recover_agents():
     for path in sorted((STATE/'agents').glob('*.json'))[:128]:
         try:r=agent_status(path.stem)
         except (OSError,ValueError,KeyError):continue
-        if r['status']=='running':
+        if r['status'] in ('running','applying'):
             r.update(status='interrupted',summary='Server restarted; model actions are not replayed',finished_at=time.time())
             agent_save(r)
 
@@ -6722,9 +6749,40 @@ def fifa_anisette_health(project: str):
     return result
 
 
+def codex_readiness(project: str):
+    """Check locally pinned Codex launcher and exact installed Ollama model."""
+    return CODEX.readiness(project)
+
+
+def codex_baseline(project: str):
+    """Hash eligible project snapshot and exact Git revision for GPT work order."""
+    return CODEX.baseline(project)
+
+
+def codex_start(project: str, order: dict, timeout_seconds: int=1800):
+    """Execute a structured GPT work order using upstream Codex OSS in isolation."""
+    return CODEX.start(project,order,timeout_seconds)
+
+
+def codex_candidate_file(agent_id: str, path: str):
+    """Read an exact changed candidate source file for independent GPT review."""
+    return CODEX.candidate_file(agent_id,path)
+
+
+def codex_approve(agent_id: str, reviewed_sha256: str, review_notes: str):
+    """Supervisor-only review and guarded application of exact tested candidate."""
+    return CODEX.approve(agent_id,reviewed_sha256,review_notes)
+
+
+def codex_cleanup(agent_id: str, discard_recovery: bool=False):
+    """Finalize only task-owned workspace after terminal evidence and reference checks."""
+    return CODEX.cleanup(agent_id,discard_recovery)
+
+
 def capability_registry():
     # Stable namespace, curated typed functions. Only explicitly registered functions can run.
     return {
+        'codex.readiness':codex_readiness,'codex.baseline':codex_baseline,'codex.start':codex_start,'codex.candidate_file':codex_candidate_file,'codex.approve':codex_approve,'codex.cleanup':codex_cleanup,
         'workspace.create':create_project,'workspace.profile':project_profile,'workspace.list':list_projects,
         'runtime.inventory':runtime_inventory,'runtime.rust.prepare':runtime_rust_prepare,'resource.status':resource_status,'runtime.action':run_project_action,'runtime.prepare':runtime_prepare,
         'agent.start':agent_start,'agent.status':agent_status,'agent.cancel':agent_cancel,'agent.report':agent_report,'agent.resume':agent_resume,'supervisor.route':supervisor_route,'supervisor.submit':supervisor_submit,'supervisor.inbox':supervisor_inbox,'supervisor.pending':supervisor_pending,'supervisor.handoff':supervisor_handoff,'supervisor.verify':supervisor_verify,'supervisor.resolve':supervisor_resolve,'supervisor.metrics':supervisor_metrics,'context.search':context_search,'context.memory':context_memory,'context.pack':context_pack,'model.status':model_status,'model.rollback':model_rollback,'model.evaluate':model_evaluate,'model.runtime':model_runtime,

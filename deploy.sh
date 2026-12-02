@@ -37,9 +37,13 @@ asyncio.run(check())
 PY
 (cd "$SRC" && "$DEST/.venv/bin/python" -m unittest -v)
 # Preserve the exact installed release independently of upgrade.sh's backup.
-FILES=(server.py probe.py test_server.py configure.py requirements.txt start-server.sh start-tunnel.sh)
+FILES=(server.py probe.py test_server.py configure.py requirements.txt start-server.sh start-tunnel.sh codex_runtime.py gpt_supervisor.py task_finalizer.py codex_controller.py test_codex_runtime.py test_gpt_supervisor.py test_task_finalizer.py test_codex_controller.py codex_launcher.py test_codex_launcher.py)
+NEW_FILES=(codex_runtime.py gpt_supervisor.py task_finalizer.py codex_controller.py test_codex_runtime.py test_gpt_supervisor.py test_task_finalizer.py test_codex_controller.py codex_launcher.py test_codex_launcher.py)
 BACKUP=$(mktemp -d "$DEST.rollback.XXXXXXXX")
 for f in "${FILES[@]}"; do
+  if [[ ! -e "$DEST/$f" && ! -L "$DEST/$f" && " ${NEW_FILES[*]} " == *" $f "* ]]; then
+    touch "$BACKUP/$f.absent"; continue
+  fi
   [[ -f "$DEST/$f" && ! -L "$DEST/$f" ]] || { echo "Missing installed file: $f"; exit 1; }
   cp -p -- "$DEST/$f" "$BACKUP/$f"
 done
@@ -103,6 +107,11 @@ restore_release() {
   local f temp
   stop_server || return 1
   for f in "${FILES[@]}"; do
+    if [[ -f "$BACKUP/$f.absent" ]]; then
+      [[ ! -L "$DEST/$f" ]] || return 1
+      rm -f -- "$DEST/$f" || return 1
+      continue
+    fi
     temp=$(mktemp "$DEST/.rollback.XXXXXXXX") || return 1
     cp -p -- "$BACKUP/$f" "$temp" || return 1
     mv -T -- "$temp" "$DEST/$f" || return 1

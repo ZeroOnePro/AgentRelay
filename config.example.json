@@ -32,5 +32,10 @@
     "cpu_percent_per_weight": 100,
     "memory_mib_per_weight": 1536,
     "tasks_per_weight": 256
+  },
+  "codex_backend": {
+    "enabled": false,
+    "launcher": "/absolute/path/to/reviewed-codex-launcher",
+    "launcher_sha256": ""
   }
 }
