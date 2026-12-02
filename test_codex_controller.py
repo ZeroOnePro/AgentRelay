@@ -81,7 +81,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(e['state'],'REVIEW_PENDING',e)
         aid=e['agent_id'];r=s.agent_status(aid)
         self.assertEqual(r['execution_task_id'],t['id'])
-        self.assertEqual((self.project/'app.py').read_text(),'value = 1\\n')
+        self.assertEqual((self.project/'app.py').read_text(),'value = 1\n')
         self.assertIn(t['id'],[x.get('task_id') for x in s.supervisor_inbox('Demo')['items']])
         s.execution_tick(t['id'])
         self.assertEqual(s.get_task(t['id'])['execution']['agent_id'],aid)
@@ -104,7 +104,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(s.cancel_task_execution(t['id'])['execution']['state'],'CANCELLED')
         self.assertEqual(s.agent_status(aid)['status'],'cancelled')
         self.assertEqual(self.controller.cleanup(aid,True)['state'],'cleaned')
-        self.assertEqual((self.project/'app.py').read_text(),'value = 1\\n')
+        self.assertEqual((self.project/'app.py').read_text(),'value = 1\n')
 
     def test_native_task_requires_exact_order(self):
         with self.assertRaisesRegex(ValueError,'structured work order'):
