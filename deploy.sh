@@ -35,7 +35,20 @@ async def check():
                     raise SystemExit('Active jobs: stop deployment')
 asyncio.run(check())
 PY
-(cd "$SRC" && "$DEST/.venv/bin/python" -m unittest -v)
+# Tests must never import the live configuration or live state.
+if ! (
+  TEST_ROOT=$(mktemp -d)
+  trap 'rm -rf -- "$TEST_ROOT"' EXIT
+  mkdir -m 700 "$TEST_ROOT/workspace" "$TEST_ROOT/state"
+  export DEV_HARNESS_CONFIG="$TEST_ROOT/config.json" DEV_HARNESS_STATE="$TEST_ROOT/state"
+  export DEV_HARNESS_WORKSPACE="$TEST_ROOT/workspace" DEV_HARNESS_PROJECTS=""
+  printf '{}\n' > "$DEV_HARNESS_CONFIG"
+  cd "$SRC"
+  "$DEST/.venv/bin/python" -m unittest -v
+); then
+  echo 'PREFLIGHT_FAILED: release unit tests failed; live service was not changed' >&2
+  exit 1
+fi
 # Preserve the exact installed release independently of upgrade.sh's backup.
 FILES=(server.py probe.py test_server.py configure.py requirements.txt start-server.sh start-tunnel.sh codex_runtime.py gpt_supervisor.py task_finalizer.py codex_controller.py test_codex_runtime.py test_gpt_supervisor.py test_task_finalizer.py test_codex_controller.py codex_launcher.py test_codex_launcher.py)
 NEW_FILES=(codex_runtime.py gpt_supervisor.py task_finalizer.py codex_controller.py test_codex_runtime.py test_gpt_supervisor.py test_task_finalizer.py test_codex_controller.py codex_launcher.py test_codex_launcher.py)

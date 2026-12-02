@@ -21,7 +21,12 @@ class DeployTest(unittest.TestCase):
             (self.dest/name).write_text('old '+name)
         self.script(self.dest/'.venv/bin/python',"""#!/bin/bash
 if [[ "$1" == "-" ]]; then cat >/dev/null; exit 0; fi
-if [[ "$1" == "-m" ]]; then exit 0; fi
+if [[ "$1" == "-m" ]]; then
+  [[ -n "$DEV_HARNESS_CONFIG" && -f "$DEV_HARNESS_CONFIG" && "$DEV_HARNESS_CONFIG" != "$HOME/.config/wsl-dev-harness/config.json" ]] || exit 71
+  [[ -d "$DEV_HARNESS_WORKSPACE" && -d "$DEV_HARNESS_STATE" && -z "$DEV_HARNESS_PROJECTS" ]] || exit 72
+  if [[ "$FAIL_TESTS" == 1 ]]; then exit 1; fi
+  exit 0
+fi
 if [[ "$FAIL_NEW_PROBE" == 1 ]] && grep -q '^new ' "$1"; then exit 1; fi
 exit 0
 """)
@@ -53,6 +58,13 @@ if [[ "$FAIL_UPGRADE" == 1 ]]; then exit 1; fi
         self.assertEqual(r.returncode,0,r.stdout)
         self.assert_release('new')
         self.assertIn('Deployment complete',r.stdout)
+    def test_preflight_unit_failure_keeps_live_release_and_allows_drain_recovery(self):
+        r=self.deploy(FAIL_TESTS='1')
+        self.assertNotEqual(r.returncode,0,r.stdout)
+        self.assert_release('old')
+        self.assertIn('PREFLIGHT_FAILED:',r.stdout)
+        self.assertFalse(list(self.dest.parent.glob(self.dest.name+'.rollback.*')))
+
     def test_rollback_on_failed_probe(self):
         r=self.deploy(FAIL_NEW_PROBE='1')
         self.assertNotEqual(r.returncode,0,r.stdout)

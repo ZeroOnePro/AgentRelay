@@ -20,6 +20,7 @@ class UniversalTest(unittest.TestCase):
         self.state=Path(self.tmp.name)/'state'
         self.patchers=[patch.object(s,'ROOT',self.root),patch.object(s,'STATE',self.state),
                        patch.object(s,'PROJECTS',()),patch.object(s,'PROJECT_CONFIG',{}),
+                       patch.object(s,'CONFIG',{}),
                        patch.object(s,'DYNAMIC_PROJECTS',{}),patch.object(s,'JOBS',{})]
         for p in self.patchers:p.start();self.addCleanup(p.stop)
 
@@ -97,6 +98,12 @@ class UniversalTest(unittest.TestCase):
             job_id = e['acceptance_evidence']['acceptance']['job_id']
             self.assertEqual(s.get_job_status(job_id)['exit_code'], 0)
             self.assertIn('VERIFYING', [event['state'] for event in e['events']])
+
+    def test_codex_mode_rejects_unstructured_legacy_agent(self):
+        s.create_project('Demo')
+        with patch.object(s,'CONFIG',{'codex_backend':{'enabled':True}}):
+            with self.assertRaisesRegex(ValueError,'GPT structured work order required'):
+                s._agent_start('Demo','Unstructured legacy request',[['true']],24,900,[],required_outputs=[])
 
     def test_execution_recovers_unlinked_reservation_and_never_runs_checklist(self):
         s.create_project('Demo')
