@@ -120,6 +120,62 @@ class HarnessTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             s.approve_dependency_request(retry['id'],automatic=True)
 
+    def test_npm_registry_aliases_and_nested_overrides(self):
+        item={'resolved':'https://registry.npmjs.org/foo/-/foo-1.0.0.tgz',
+              'integrity':'sha512-'+'a'*86+'=='}
+        lock={'lockfileVersion':3,'packages':{'':{},'node_modules/foo':item}}
+        package={'dependencies':{'foo':'^1.0.0','native':'npm:@scope/pkg@^2'},
+                 'overrides':{'@expo/fingerprint':{'minimatch':'11.0.9'},
+                              'foo@^1':{'.':'$foo','child':'npm:other@2'}}}
+        self.assertEqual(s.validate_npm_lock(package,lock),1)
+        lock['packages']['node_modules/foo']['peerDependencies']={
+            'native':'npm:typescript@>=7.1.0-dev.20261009.1 || >=7.1.0-beta <7.1.0-dev'}
+        self.assertEqual(s.validate_npm_lock(package,lock),1)
+
+    def test_npm_alias_and_override_unsafe_specs_rejected(self):
+        lock={'lockfileVersion':3,'packages':{'':{}}}
+        bad_specs=('npm:foo@https://evil.example/x','npm:foo@file:../x',
+                   'npm:foo@github:a/b','npm:foo@npm:bar@1','npm:../../x',
+                   'workspace:*','git+https://evil.example/x','https://evil.example/x')
+        for spec in bad_specs:
+            for manifest in ({'dependencies':{'x':spec}},
+                             {'overrides':{'x':{'child':spec}}}):
+                with self.subTest(manifest=manifest),self.assertRaises(ValueError):
+                    s.validate_npm_lock(manifest,lock)
+        for overrides in ({'x':'$missing'},{'x@https://evil.example/x':'1'},
+                          {'.':'1'},{'x':{'.':{'a':'1'}}},[],{'x':{}}):
+            with self.subTest(overrides=overrides),self.assertRaises(ValueError):
+                s.validate_npm_lock({'overrides':overrides},lock)
+        item={'resolved':'https://registry.npmjs.org/foo/-/foo-1.0.0.tgz',
+              'integrity':'sha512-'+'a'*86+'=='}
+        for bad in ({'resolved':'https://evil.example/foo.tgz'},
+                    {'integrity':'sha1-abc'},{'link':True}):
+            with self.subTest(bad=bad),self.assertRaises(ValueError):
+                s.validate_npm_lock({'overrides':{'foo':'npm:bar@1'}},
+                    {'lockfileVersion':3,'packages':{'':{},'node_modules/foo':dict(item,**bad)}})
+
+    def test_npm_validator_revision_retries_only_old_validation_failures(self):
+        (self.p/'package.json').write_text('{}')
+        (self.p/'package-lock.json').write_text('{"lockfileVersion":3,"packages":{"":{}}}')
+        old_ids=[]
+        with patch.object(s,'NPM_VALIDATOR_REVISION',1):
+            for _ in range(3):
+                req=s.request_dependency_bundle('demo','npm')
+                old_ids.append(req['id'])
+                req.update(status='failed',failure_code='VALIDATION_FAILED')
+                s.write_build_record(s.dependency_folder(req['id']),req)
+            with self.assertRaisesRegex(ValueError,'retry limit'):
+                s.request_dependency_bundle('demo','npm')
+        for _ in range(3):
+            req=s.request_dependency_bundle('demo','npm')
+            self.assertNotIn(req['id'],old_ids)
+            self.assertEqual(req['validator_revision'],s.NPM_VALIDATOR_REVISION)
+            self.assertFalse(s.dependency_auto_authorized(req))
+            req.update(status='failed',failure_code='VALIDATION_FAILED')
+            s.write_build_record(s.dependency_folder(req['id']),req)
+        with self.assertRaisesRegex(ValueError,'retry limit'):
+            s.request_dependency_bundle('demo','npm')
+
     def test_project_list(self):
         self.assertEqual(s.list_projects(),['demo'])
     def test_write_conflict(self):
