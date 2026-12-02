@@ -33,7 +33,7 @@ install -m 700 "$RELEASE/codex_launcher.py" "$RUNTIME/codex_launcher.py"
 "$RUNTIME/codex" --version
 
 PYTHONDONTWRITEBYTECODE=1 python3 - "$RELEASE" "$RUNTIME" "$CONFIG" <<'PY'
-import sys, json, hashlib, time, tempfile, shutil, urllib.request
+import sys, json, hashlib, time, tempfile, shutil, urllib.request, re
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import codex_runtime
@@ -41,13 +41,40 @@ root=Path(sys.argv[2])
 config=json.loads(Path(sys.argv[3]).read_text())
 launcher=root/"codex_launcher.py"
 local=json.loads((root/"codex_launcher.json").read_text())
-model=local["model"]
-assert model==config["model_agent"]["model"]
+base=config["model_agent"]["model"]
 assert config["model_agent"]["provider"]=="ollama"
+assert base.startswith("qwen") and "cloud" not in base.lower() and "remote" not in base.lower()
 assert hashlib.sha256((root/"codex").read_bytes()).hexdigest()==local["codex_sha256"],"Native binary changed"
-tags=json.load(urllib.request.urlopen("http://127.0.0.1:11434/api/tags",timeout=10))
-assert any(m.get("name")==model and not m.get("remote_model") and not m.get("remote_host") for m in tags["models"]),"Local Qwen unavailable"
+def api(path,payload=None):
+    req=urllib.request.Request("http://127.0.0.1:11434"+path,data=None if payload is None else json.dumps(payload).encode(),headers={"Content-Type":"application/json"})
+    return json.load(urllib.request.urlopen(req,timeout=30))
+def tags():
+    return {m["name"]:m for m in api("/api/tags")["models"] if not m.get("remote_model") and not m.get("remote_host")}
+installed=tags()
+assert base in installed,"Local Qwen unavailable"
+ctx=32768
+base_digest=installed[base]["digest"].removeprefix("sha256:")
+assert re.fullmatch(r"[0-9a-f]{64}",base_digest)
+# A dedicated local model tag keeps the existing model and running jobs unchanged.
+model=base if re.fullmatch(r"qwen[^:]*:codex-ctx32k-[0-9a-f]{16}",base) else base.split(":")[0]+":codex-ctx32k-"+base_digest[:16]
+if model not in installed:
+    import subprocess
+    with tempfile.TemporaryDirectory(prefix="codex-modelfile-") as d:
+        mf=Path(d)/"Modelfile"
+        mf.write_text(f"FROM {base}\nPARAMETER num_ctx {ctx}\n")
+        subprocess.run(["ollama","create",model,"-f",str(mf)],check=True)
+    installed=tags()
+assert model in installed,"Context-specific local model unavailable"
+show=api("/api/show",{"model":model})
+assert re.search(r"(?m)^num_ctx\s+32768\s*$",show.get("parameters","")),"Ollama model num_ctx is not 32768"
+assert "tools" in show.get("capabilities",[]),"Qwen model does not advertise tools"
+model_digest=installed[model]["digest"].removeprefix("sha256:")
+assert re.fullmatch(r"[0-9a-f]{64}",model_digest)
+local.update(model=model,context_window=ctx)
+(root/"codex_launcher.json").write_text(json.dumps(local,indent=2))
+(root/"codex_launcher.json").chmod(0o600)
 print("LOCAL_MODEL:",model,flush=True)
+print("CONTEXT_WINDOW:",ctx,flush=True)
 policy={"enabled":True,"launcher":str(launcher),"launcher_sha256":hashlib.sha256(launcher.read_bytes()).hexdigest()}
 folder=Path(tempfile.mkdtemp(prefix="codex-smoke-",dir=root))
 work=folder/"work";state=folder/"session"
@@ -73,6 +100,8 @@ except BaseException:
     raise
 else:
     shutil.rmtree(folder)
+(root/"validated-model.json").write_text(json.dumps({"model":model,"digest":model_digest,"context_window":ctx}))
+(root/"validated-model.json").chmod(0o600)
 print("PASS: NATIVE_CODEX_QWEN_EDIT_AND_RESUME",flush=True)
 PY
 
@@ -92,6 +121,8 @@ import json, hashlib, sys, os, tempfile
 from pathlib import Path
 path=Path(sys.argv[1]); launcher=Path(sys.argv[2])/"codex_launcher.py"
 cfg=json.loads(path.read_text())
+validated=json.loads((launcher.parent/"validated-model.json").read_text())
+cfg["model_agent"].update(model=validated["model"],model_digest=validated["digest"],num_ctx=validated["context_window"])
 cfg["codex_backend"]={"enabled":True,"launcher":str(launcher),"launcher_sha256":hashlib.sha256(launcher.read_bytes()).hexdigest()}
 fd,tmp=tempfile.mkstemp(dir=path.parent)
 with os.fdopen(fd,"w") as f:
