@@ -90,7 +90,9 @@ def local_config():
     if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_uid!=os.getuid() or st.st_mode&0o077:
         raise ValueError("Private local launcher configuration required")
     cfg=json.loads(p.read_text())
-    if set(cfg)!={"codex","codex_sha256","model"}:raise ValueError("Exact launcher configuration required")
+    if set(cfg)!={"codex","codex_sha256","model","context_window"}:raise ValueError("Exact launcher configuration required")
+    context=cfg["context_window"]
+    if type(context) is not int or not 8192<=context<=32768:raise ValueError("Context window must be 8192–32768")
     b=Path(cfg["codex"])
     if not b.is_absolute() or b.resolve()!=b or not b.is_file() or not os.access(b,os.X_OK):raise ValueError("Native Codex binary required")
     with b.open("rb") as f:
@@ -99,15 +101,17 @@ def local_config():
         if hashlib.file_digest(f,"sha256").hexdigest()!=cfg["codex_sha256"]:raise ValueError("Codex binary digest changed")
     m=cfg["model"]
     if not isinstance(m,str) or not re.fullmatch(r"qwen[a-zA-Z0-9_.:-]{0,94}",m) or any(x in m.lower() for x in ("cloud","remote")):raise ValueError("Local Qwen model required")
-    return b,m
+    return b,m,context
 
 def main(argv):
-    binary,model=local_config()
+    binary,model,context=local_config()
     if len(argv)<5 or argv[3]!="--":raise ValueError("Usage: launcher WORK SESSION -- CODEX_ARGS...")
     work,session=private_path(argv[1]),private_path(argv[2])
     if work.parent!=session.parent or work.name!="work" or session.name!="session":raise ValueError("Expected task-owned sibling directories")
     args=argv[4:]
     if args.count("--model")!=1 or args[args.index("--model")+1]!=model or "--oss" not in args or "--local-provider" not in args or args[args.index("--local-provider")+1]!="ollama":raise ValueError("Pinned local inference only")
+    if args[0]!="exec":raise ValueError("Expected native Codex exec")
+    args=[*args[:1],"-c",f"model_context_window={context}","-c",f"model_auto_compact_token_limit={context*3//4}",*args[1:]]
     for tool in ("bwrap","socat","curl"):
         if not shutil.which(tool,path="/usr/bin:/bin"):raise ValueError("Missing isolation dependency: "+tool)
     with tempfile.TemporaryDirectory(prefix="codex-relay-") as td:
