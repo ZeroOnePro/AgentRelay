@@ -84,20 +84,6 @@ class UniversalTest(unittest.TestCase):
             time.sleep(.05)
         self.fail('Execution did not reach a terminal state')
 
-
-        cmd = [['python3', '-c', 'assert 2 + 2 == 4']]
-        with patch.object(s, 'agent_policy', return_value={'provider': 'openai', 'model': 'test'}), \
-             patch.object(s, 'agent_model', return_value={'action': 'finish'}), \
-             patch.object(s, 'model_runtime_result'), patch.object(s, 'admission_capacity', return_value=1):
-            first = s.invoke_capability('task.execute', {'project': 'Demo', 'goal': 'Verify a change',
-                                                          'idempotency_key': 'agent', 'runner': 'agent', 'acceptance': cmd})
-            e = self.drive_execution(first['id'])
-            self.assertEqual(e['state'], 'SUCCEEDED', e)
-            self.assertEqual(s.agent_status(e['agent_id'])['execution_task_id'], first['id'])
-            job_id = e['acceptance_evidence']['acceptance']['job_id']
-            self.assertEqual(s.get_job_status(job_id)['exit_code'], 0)
-            self.assertIn('VERIFYING', [event['state'] for event in e['events']])
-
     def test_codex_only_rejects_unstructured_agent(self):
         s.create_project('Demo')
         for cfg in ({},{'codex_backend':{'enabled':True}}):
@@ -108,11 +94,6 @@ class UniversalTest(unittest.TestCase):
                     s.execute_task('Demo','Unstructured request','legacy','agent',acceptance=[['true']])
         for name in ('agent_worker','agent_model','agent_dispatch','agent_tools','_agent_start'):
             self.assertFalse(hasattr(s,name))
-
-
-        with patch.object(s,'CONFIG',{'codex_backend':{'enabled':True}}):
-            with self.assertRaisesRegex(ValueError,'GPT structured work order required'):
-                s._agent_start('Demo','Unstructured legacy request',[['true']],24,900,[],required_outputs=[])
 
     def test_execution_recovers_unlinked_reservation_and_never_runs_checklist(self):
         s.create_project('Demo')
@@ -173,19 +154,6 @@ class UniversalTest(unittest.TestCase):
         with patch.object(s,'workflow_create',side_effect=ValueError('Worker unavailable')):
             self.assertEqual(self.drive_execution(failed['id'])['state'],'ESCALATED')
         self.assertEqual(s.supervisor_handoff(failed['id'])['reason'],'Worker unavailable')
-
-
-        waiting = s.execute_task('Demo', 'Check evidence', 'wait', 'agent', acceptance=[['true']],
-                                 wait_for_user='Local input needed')
-        with patch.object(s, '_agent_start') as start:
-            self.assertEqual(self.drive_execution(waiting['id'])['state'], 'BLOCKED')
-            s.execution_tick(waiting['id'])
-            start.assert_not_called()
-        failed = s.execute_task('Demo', 'Check evidence', 'provider', 'agent', acceptance=[['true']])
-        with patch.object(s, '_agent_start', side_effect=ValueError('Model unavailable')):
-            self.assertEqual(self.drive_execution(failed['id'])['state'], 'ESCALATED')
-        self.assertEqual(s.supervisor_handoff(failed['id'])['reason'], 'Model unavailable')
-        self.assertFalse(s.supervisor_handoff(failed['id'])['automatic_gpt_callback'])
 
     def test_execution_recovers_dead_workflow_and_retains_evidence(self):
         s.create_project('Demo')
@@ -528,72 +496,11 @@ class UniversalTest(unittest.TestCase):
             s.agent_save(r)
             self.assertTrue(s.agent_report(r['id'])['review_required'])
 
-
-        config={'model_agent':{'enabled':True,'provider':'ollama','model':'qwen3.6:35b-a3b-coding','projects':['Demo'],'allow_source_writes':True}}
-        source=self.root/'Demo'/'app.py';source.write_text('answer = 1\n')
-        before=s.digest(source.read_bytes())
-        with patch.object(s,'CONFIG',config),patch.dict(s.os.environ,{},clear=True):
-            self.assertTrue(s.agent_available())
-            cfg=s.agent_policy('Demo')
-            with self.assertRaises(ValueError):s.agent_policy('Other')
-            r={'id':'a'*32,'project':'Demo','jobs':[],'history':[],'write_paths':['app.py'],'changes':{},'status':'blocked'}
-            out=s.agent_dispatch(r,'patch',{'path':'app.py','expected_sha256':before,'old':'answer = 1','new':'answer = 2'},cfg)
-            self.assertEqual(source.read_text(),'answer = 2\n')
-            self.assertEqual(r['changes']['app.py'],{'before':before,'after':out['sha256']})
-            for name,args in [('file.write',{'path':'outside.py','expected_sha256':'NEW','text':'bad'}),('job.logs',{'job_id':'b'*32}),('deployment.request',{}),('file.list',{'project':'Other'}),('patch',{'path':'app.py','expected_sha256':before,'old':'answer = 2','new':'bad'})]:
-                with self.subTest(name=name),self.assertRaises(ValueError):s.agent_dispatch(r,name,args,cfg)
-            with self.assertRaises(ValueError):s.agent_dispatch(r,'patch',{'path':'app.py','expected_sha256':out['sha256'],'old':'answer = 2','new':'bad'},cfg,True)
-            s.agent_save(r)
-            self.assertTrue(s.agent_report(r['id'])['review_required'])
-            self.assertEqual(s.agent_report(r['id'])['changes']['app.py']['after'],out['sha256'])
-
-
-        cfg={'provider':'ollama','model':'qwen3.6:35b-a3b-coding','num_ctx':8192}
-        response={'done':True,'done_reason':'stop','message':{'content':'{"action":"finish","name":"","arguments":{},"summary":"done"}'},'prompt_eval_count':23,'eval_count':7,'load_duration':100,'prompt_eval_duration':200,'eval_duration':350000000}
-        opener=MagicMock();opener.open.return_value.__enter__.return_value.read.return_value=json.dumps(response).encode()
-        metrics={}
-        with patch('urllib.request.build_opener',return_value=opener):
-            got=s.agent_model(cfg,[{'role':'user','content':'test'}],metrics)
-        self.assertEqual(got['action'],'finish')
-        req=opener.open.call_args.args[0]
-        self.assertEqual(req.full_url,'http://127.0.0.1:11434/api/chat')
-        self.assertNotIn('Authorization',req.headers)
-        data=json.loads(req.data);self.assertEqual(data['options']['num_ctx'],8192);self.assertFalse(data['stream']);self.assertEqual(data['format'],s.agent_decision_schema())
-        self.assertEqual(data['options']['num_gpu'],-1)
-        self.assertEqual(data['options']['num_thread'],min(4,s.os.cpu_count() or 1))
-        self.assertEqual((metrics['input_tokens'],metrics['output_tokens'],metrics['calls']),(23,7,1))
-        self.assertEqual(metrics['decode_ns'],350000000)
-        self.assertEqual(metrics['load_ns'],100)
-        self.assertEqual(metrics['prefill_ns'],200)
-
     def test_ollama_runtime_options(self):
         self.assertEqual(s.ollama_runtime_options({'num_gpu':-1,'num_thread':4}),{'num_gpu':-1,'num_thread':4})
         self.assertEqual(s.ollama_runtime_options({'num_gpu':12,'num_thread':2}),{'num_gpu':12,'num_thread':2})
         for cfg in ({'num_gpu':-2},{'num_gpu':True},{'num_thread':0},{'num_thread':'4'},{'num_thread':129}):
             with self.subTest(cfg=cfg),self.assertRaises(ValueError):s.ollama_runtime_options(cfg)
-
-
-        self.assertEqual(s.ollama_runtime_options({'num_gpu':12,'num_thread':2}),{'num_gpu':12,'num_thread':2})
-        for cfg in ({'num_gpu':-2},{'num_gpu':True},{'num_thread':0},{'num_thread':'4'},{'num_thread':129}):
-            with self.subTest(cfg=cfg),self.assertRaises(ValueError):s.ollama_runtime_options(cfg)
-        pin={'digest':'a'*64}
-        self.assertNotEqual(s.model_benchmark_key(pin,{'num_thread':2}),s.model_benchmark_key(pin,{'num_thread':4}))
-        self.assertNotEqual(s.model_benchmark_key(pin,{'num_gpu':12}),s.model_benchmark_key(pin,{'num_gpu':-1}))
-
-
-        cfg={'provider':'ollama','model':'local'}
-        def record(aid):
-            return {'id':aid,'project':'Demo','goal':'fix','status':'running','jobs':[],'history':[],
-                    'acceptance':[['python3','-V']],'deadline':s.time.time()+300,'max_steps':5,'cancel_requested':False,'write_paths':[]}
-        for status,expected in [('failed','blocked'),('succeeded','succeeded')]:
-            r=record(('a' if status=='failed' else 'b')*32);s.agent_save(r)
-            def submit(*args):
-                jid=s.uuid.uuid4().hex;s.JOBS[jid]={'id':jid,'project':'Demo','status':status};return s.JOBS[jid]
-            with patch.object(s,'agent_policy',return_value=cfg),patch.object(s,'agent_messages',return_value=[]),patch.object(s,'agent_model',return_value={'action':'finish','summary':'claimed success'}),patch.object(s,'run_pipeline',side_effect=submit):
-                s.agent_worker(r['id'])
-            result=s.agent_status(r['id'])
-            self.assertEqual(result['status'],expected,result)
-            self.assertEqual(len(result['jobs']),3 if status=='failed' else 1)
 
     def test_agent_exact_scope_and_deadline(self):
         s.create_project('Demo')
@@ -606,76 +513,6 @@ class UniversalTest(unittest.TestCase):
         for steps,seconds in [(1001,86400),(1000,86401),(True,900),(0,900)]:
             with self.assertRaises(ValueError):s.agent_budget(steps,seconds)
 
-
-        (self.root/'Demo'/'src').mkdir()
-        self.assertEqual(s.agent_exact_write_paths('Demo',['src/new.py']),['src/new.py'])
-        for paths in (['src'],['.'],['src/missing/new.py'],['src/new.py','src/new.py']):
-            with self.subTest(paths=paths),self.assertRaises(ValueError):
-                s.agent_exact_write_paths('Demo',paths)
-        s.agent_budget(1000,86400)
-        plan=s.execution_plan('Demo','agent',[['python3','-V']],[],[],[],['src/new.py'],[],1000,86400)
-        self.assertEqual(plan['max_steps'],1000)
-        self.assertEqual(plan['timeout_seconds'],86400)
-        for steps,seconds in [(1001,86400),(1000,86401),(True,900),(0,900)]:
-            with self.assertRaises(ValueError):s.agent_budget(steps,seconds)
-        r={'max_steps':121,'changes':{},'jobs':[]}
-        for step in range(121):
-            self.assertTrue(s.agent_begin_step(r))
-        self.assertFalse(s.agent_begin_step(r))
-        self.assertEqual(r['steps_used'],121)
-        self.assertEqual([x['step'] for x in r['checkpoints']],[60,120])
-
-
-        r={'id':'6'*32,'project':'Demo','goal':'verify','status':'running','jobs':[],'history':[],
-           'acceptance':[['python3','-V']],'deadline':s.time.time()+300,'max_steps':65,
-           'cancel_requested':False,'write_paths':[]}
-        s.agent_save(r)
-        decisions=[{'action':'tool','name':'file.read','arguments':{'path':'AGENTS.md','offset':i},'summary':'read'} for i in range(61)]
-        decisions.append({'action':'finish','name':'','arguments':{},'summary':'done'})
-        jid='5'*32;s.JOBS[jid]={'id':jid,'project':'Demo','status':'succeeded'}
-        with patch.object(s,'agent_policy',return_value={'provider':'ollama','model':'local'}),patch.object(s,'agent_model',side_effect=decisions),patch.object(s,'agent_messages',return_value=[]),patch.object(s,'agent_dispatch',return_value={'result':'ok'}),patch.object(s,'run_pipeline',return_value=s.JOBS[jid]) as run:
-            s.agent_worker(r['id'])
-        out=s.agent_status(r['id'])
-        self.assertEqual(out['status'],'succeeded',out)
-        self.assertEqual(out['steps_used'],62)
-        self.assertEqual(out['checkpoints'][0]['step'],60)
-        self.assertGreater(out['history_compacted'],0)
-        self.assertEqual(out['acceptance_job'],jid)
-        run.assert_called_once()
-
-
-        def decision(path,summary):
-            return {'name':'file.read','arguments':{'path':path,'offset':0},'summary':summary}
-        for i in range(2):
-            for path in ('AGENTS.md','README.md'):
-                self.assertIsNone(s.agent_operation_guard(r,decision(path,str(i))))
-        for i in range(2):
-            for path in ('AGENTS.md','README.md'):
-                self.assertEqual(s.agent_operation_guard(r,decision(path,str(i+2))),'redirect')
-        self.assertEqual(s.agent_operation_guard(r,decision('AGENTS.md','another summary')),'block')
-        self.assertEqual(s.agent_operation_guard(r,{'name':'file.read','arguments':{'path':'AGENTS.md'},'summary':'omitted offset'}),'block')
-        s.agent_write_progress(r)
-        self.assertIsNone(s.agent_operation_guard(r,decision('AGENTS.md','now fresh')))
-        self.assertEqual(r['last_write_step'],10)
-
-
-        f=self.root/'Demo'/'large.py';f.write_text('a'*6000)
-        r={'project':'Demo'}
-        d={'action':'tool','name':'file.read','arguments':{'path':'large.py'},'summary':'read'}
-        s.agent_record_page(r,s.agent_dispatch(r,'file.read',d['arguments'],{}))
-        advanced=s.agent_advance_read(r,d)
-        self.assertEqual(advanced['arguments']['offset'],2500)
-        s.agent_record_page(r,s.agent_dispatch(r,'file.read',advanced['arguments'],{}))
-        eof={**d,'arguments':{'path':'large.py','offset':6000}}
-        advanced=s.agent_advance_read(r,eof)
-        self.assertEqual(advanced['arguments']['offset'],5000)
-        s.agent_record_page(r,s.agent_dispatch(r,'file.read',advanced['arguments'],{}))
-        self.assertEqual(s.agent_advance_read(r,d),d)
-        f.write_text('b'*6000)
-        self.assertEqual(s.agent_advance_read(r,d),d)
-        self.assertEqual(r['read_index'],[])
-        self.assertEqual(r['source_evidence'],[])
-
     def test_agent_recovery_scope_requires_new_native_order(self):
         s.create_project('Demo')
         self.assertTrue(s.agent_missing_write_scope('Fix native logic',[]))
@@ -685,23 +522,6 @@ class UniversalTest(unittest.TestCase):
         self.assertEqual(s.supervisor_route('Demo','Fix native logic')['route'],'supervisor')
         with self.assertRaisesRegex(ValueError,'structured work order'):
             s.agent_start('Demo','Fix native logic',[['python3','-V']])
-
-
-        self.assertTrue(s.agent_missing_write_scope('Fix native logic',[]))
-        self.assertTrue(s.agent_missing_write_scope('Latest policy: implement push-only collection',[]))
-        self.assertFalse(s.agent_missing_write_scope('Verify fix',[]))
-        self.assertFalse(s.agent_missing_write_scope('Fix native logic',['app.py']))
-        self.assertEqual(s.supervisor_route('Demo','Fix native logic')['route'],'supervisor')
-        with patch.object(s,'agent_policy',return_value={'allow_source_writes':True}):
-            with self.assertRaisesRegex(ValueError,'exact supervisor-approved write paths'):
-                s.agent_start('Demo','Fix native logic',[['python3','-V']])
-        r={'history':[],'steps_used':10}
-        self.assertTrue(s.agent_replan(r,'first'))
-        self.assertTrue(s.agent_replan(r,'second'))
-        self.assertFalse(s.agent_replan(r,'third'))
-        self.assertEqual(r['steps_used'],10)
-        s.agent_write_progress(r)
-        self.assertTrue(s.agent_replan(r,'after genuine progress'))
 
     def test_agent_history_compaction_bounds_persisted_state(self):
         s.create_project('Demo')
@@ -722,32 +542,6 @@ class UniversalTest(unittest.TestCase):
             s.agent_resume(r['id'],'fix exact scope')
         self.assertEqual(s.agent_status(r['id']),r)
         self.assertTrue(s.agent_report(r['id'])['review_required'])
-
-
-        (self.root/'Demo'/'src').mkdir()
-        r={'id':'3'*32,'project':'Demo','goal':'original objective '*200,
-           'status':'blocked','history':[],'jobs':[],'acceptance':[['python3','-V']],
-           'write_paths':['src'],'steps_used':120,'max_steps':1000}
-        s.agent_save(r)
-        self.assertTrue(s.agent_stalled(r))
-        s.agent_write_progress(r)
-        self.assertFalse(s.agent_stalled(r))
-        self.assertFalse(s.agent_stalled({'steps_used':1000,'write_paths':[]}))
-        with patch.object(s,'_agent_start',return_value={'id':'resumed'}) as start:
-            self.assertEqual(s.agent_resume(r['id'],'fix exact scope',1000,86400,
-                                            ['src/new.py'],['src/new.py'])['id'],'resumed')
-            self.assertEqual(start.call_args.args[1],r['goal'])
-            self.assertEqual(start.call_args.args[2],r['acceptance'])
-            self.assertEqual(start.call_args.args[5],['src/new.py'])
-            self.assertEqual(start.call_args.kwargs['resume_guidance'],'fix exact scope')
-
-
-        s.agent_track_write(r,'app.py','before',{'sha256':'after'})
-        self.assertEqual(r['last_write_step'],1)
-        r['steps_used']=99
-        s.agent_track_write(r,'app.py','after',{'sha256':'before'})
-        self.assertEqual(r['last_write_step'],1)
-        self.assertEqual(r['revisited_write_states'],1)
 
     def test_agent_recovery_and_log_compaction(self):
         s.create_project('Demo')
@@ -779,162 +573,11 @@ class UniversalTest(unittest.TestCase):
         with patch.object(s,'model_http',return_value=b'{"schemaVersion":2,"layers":[]}'):
             with self.assertRaises(ValueError):s.model_manifest('newcoder:latest')
 
-
-        def bench(passed,seconds=100,tokens=1000,calls=len(s.MODEL_BENCH_CASES)):
-            return {'version':s.MODEL_BENCH_VERSION,'passed':passed,'seconds':seconds,'tokens':tokens,'calls':calls}
-        base=bench(names[:-1])
-        self.assertTrue(s.model_better(base,bench(names)))
-        self.assertTrue(s.model_better(base,bench(names[:-1],79)))
-        self.assertTrue(s.model_better(base,bench(names[:-1],100,790)))
-        self.assertFalse(s.model_better(base,bench(names[1:],20,100)))
-        self.assertFalse(s.model_better(base,bench(names[:-1],90)))
-        self.assertFalse(s.model_better(base,bench(names,160)))
-        self.assertFalse(s.model_better(base,bench(names,20,0)))
-        self.assertFalse(s.model_better(base,bench(names,20,100,7)))
-
-
-        cfg={'provider':'ollama','model':'candidate:latest'}
-        def respond(config,messages,metrics):
-            data=json.loads(messages[1]['content'])
-            metrics['calls']=metrics.get('calls',0)+1
-            metrics['input_tokens']=metrics.get('input_tokens',0)+10
-            metrics['output_tokens']=metrics.get('output_tokens',0)+10
-            return {'action':'tool','name':'patch','arguments':{'path':'app.py','expected_sha256':data['sha256'],'old':data['source'],'new':'def solve(*args): return 0\n'}}
-        with patch.object(s,'model_api',return_value={'capabilities':['completion','tools']}),patch.object(s,'agent_model',side_effect=respond),patch.object(s,'model_bench_execute',return_value=True) as execute:
-            result=s.model_benchmark(pin,cfg)
-            self.assertEqual(len(result['passed']),len(s.MODEL_BENCH_CASES))
-            self.assertEqual(execute.call_count,len(s.MODEL_BENCH_CASES))
-        with patch.object(s,'model_api',return_value={'capabilities':['completion','tools']}),patch.object(s,'agent_model',return_value={'action':'finish'}),patch.object(s,'model_bench_execute') as execute:
-            result=s.model_benchmark(pin,cfg)
-            self.assertEqual(result['passed'],[])
-            execute.assert_not_called()
-
-
-        active={'name':'baseline:latest','digest':'a'*64,'size':1000}
-        candidate={'name':'candidate:latest','digest':'b'*64,'size':1100}
-        names=[x[0] for x in s.MODEL_BENCH_CASES]
-        base={'version':s.MODEL_BENCH_VERSION,'passed':names[:-1],'seconds':100,'tokens':1000,'calls':len(s.MODEL_BENCH_CASES)}
-        better={'version':s.MODEL_BENCH_VERSION,'passed':names,'seconds':100,'tokens':1000,'calls':len(s.MODEL_BENCH_CASES)}
-        cfg={'model_agent':{'enabled':True,'provider':'ollama','model':active['name'],'projects':['Demo'],'auto_update':{'enabled':True,'auto_promote':True}}}
-        installed={x['name']:x for x in (active,candidate)}
-        with patch.object(s,'CONFIG',cfg),patch.object(s,'AGENT_THREADS',{}),patch.object(s,'MODEL_UPDATING',False),patch.object(s,'model_installed',return_value=installed),patch.object(s,'model_discover',return_value=[candidate['name']]),patch.object(s,'model_manifest',return_value=candidate),patch.object(s,'model_resources',return_value=True),patch.object(s,'model_benchmark',side_effect=[base,better]),patch.object(s,'model_api',return_value={}):
-            s.model_update_once()
-            self.assertEqual(s.model_status()['active'],candidate)
-            self.assertEqual(s.model_status()['previous'],active)
-            self.assertEqual(s.agent_policy('Demo')['model'],candidate['name'])
-            self.assertFalse(s.MODEL_UPDATING)
-            for _ in range(3):s.model_runtime_result({'provider':'ollama','model_digest':candidate['digest']},False)
-            self.assertEqual(s.model_status()['active'],active)
-            self.assertFalse(s.model_registry()['rollback_armed'])
-            for _ in range(3):s.model_runtime_result({'provider':'ollama','model_digest':active['digest']},False)
-            self.assertEqual(s.model_status()['active'],active)
-            r=s.model_registry();r['last_check']=0;s.model_registry_save(r)
-            s.model_update_once()
-            self.assertEqual(s.model_status()['active'],active)
-            self.assertEqual(s.model_status()['status'],'unchanged')
-
-
-        candidate={'name':'candidate:latest','digest':'b'*64,'size':1100}
-        names=[x[0] for x in s.MODEL_BENCH_CASES]
-        base={'version':s.MODEL_BENCH_VERSION,'passed':names,'seconds':100,'tokens':1000,'calls':len(s.MODEL_BENCH_CASES)}
-        bad={'version':s.MODEL_BENCH_VERSION,'passed':names[1:],'seconds':20,'tokens':100,'calls':len(s.MODEL_BENCH_CASES)}
-        cfg={'model_agent':{'enabled':True,'provider':'ollama','model':active['name'],'auto_update':{'enabled':True,'auto_promote':True}}}
-        with patch.object(s,'CONFIG',cfg),patch.object(s,'AGENT_THREADS',{'running':True}),patch.object(s,'MODEL_UPDATING',False),patch.object(s,'model_installed',return_value={x['name']:x for x in (active,candidate)}) as install,patch.object(s,'model_discover',return_value=[candidate['name']]),patch.object(s,'model_manifest',return_value=candidate),patch.object(s,'model_resources',return_value=True),patch.object(s,'model_benchmark',side_effect=[base,bad]),patch.object(s,'model_api',return_value={}):
-            s.model_update_once();install.assert_not_called()
-            s.AGENT_THREADS.clear();s.model_update_once()
-            self.assertEqual(s.model_status()['active'],active)
-            self.assertIsNone(s.model_status()['previous'])
-            self.assertEqual(s.model_status()['status'],'unchanged')
-
-
-        candidate={'name':'candidate:latest','digest':'b'*64,'size':1100}
-        cfg={'model_agent':{'enabled':True,'provider':'ollama','model':active['name'],'auto_update':{'enabled':True,'auto_promote':True,'max_downloads_per_week':1}}}
-        with patch.object(s,'CONFIG',cfg),patch.object(s,'AGENT_THREADS',{}),patch.object(s,'MODEL_UPDATING',False),patch.object(s,'model_installed',return_value={active['name']:active}),patch.object(s,'model_discover',return_value=[candidate['name']]),patch.object(s,'model_manifest',return_value=candidate),patch.object(s,'model_resources',return_value=True),patch.object(s,'model_benchmark') as bench,patch.object(s,'model_api',return_value={'status':'success'}) as api:
-            s.model_update_once()
-            self.assertEqual(s.model_status()['active'],active)
-            self.assertIn('digest/size mismatch',s.model_status()['reason'])
-            bench.assert_not_called()
-            self.assertEqual(len(s.model_registry()['downloads']),1)
-            r=s.model_registry();r['last_check']=0;s.model_registry_save(r)
-            s.model_update_once()
-            self.assertEqual(sum(call.args[0]=='/api/pull' for call in api.call_args_list),1)
-            self.assertFalse(s.MODEL_UPDATING)
-
     def test_model_registry_disabled_and_catalog_compatibility(self):
         with patch.object(s,'CONFIG',{'model_agent':{'enabled':True,'provider':'ollama','model':'baseline:latest'}}):
             self.assertFalse(s.model_status()['enabled'])
         self.assertTrue({'model.status','model.rollback'}<={x['name'] for x in s.capability_catalog()['capabilities']})
 
-
-
-        source=self.root/'Demo'/'app.py';source.write_text('answer = 1\n')
-        cfg={'allow_source_writes':True}
-        r={'project':'Demo','write_paths':['app.py'],'jobs':[]}
-        tools=s.agent_tools()
-        self.assertIn('file.read',tools)
-        self.assertNotIn('read',tools)
-        self.assertEqual(tools['file.read']['required'],['path'])
-        self.assertEqual(s.agent_prompt_tools()['file.read'],{'path':'string','offset':'integer (optional)'})
-        self.assertLess(len(json.dumps(s.agent_prompt_tools())),len(json.dumps(tools))//2)
-        read=s.agent_dispatch(r,'file.read',{'path':'app.py','offset':1},cfg)
-        self.assertEqual(read['text'],'nswer = 1\n')
-        self.assertEqual(read['sha256'],s.digest(source.read_bytes()))
-        self.assertEqual(s.agent_dispatch(r,'file.read',{'path':'app.py'},cfg,True)['text'],source.read_text())
-        for args in ({'path':'app.py','offset':True},{'path':'app.py','unexpected':1},{'path':'../other.py'}):
-            with self.assertRaises(ValueError):s.agent_dispatch(r,'file.read',args,cfg)
-        with self.assertRaises(ValueError):s.agent_dispatch(r,'read',{'path':'app.py'},cfg)
-
-
-        candidate={'name':'candidate:latest','digest':'b'*64,'size':1100}
-        cfg={'model_agent':{'enabled':True,'provider':'ollama','model':active['name'],'auto_update':{'enabled':True,'auto_promote':True}}}
-        with patch.object(s,'CONFIG',cfg),patch.object(s,'AGENT_THREADS',{}),patch.object(s,'MODEL_UPDATING',False),patch.object(s,'model_installed',return_value={active['name']:active}),patch.object(s,'model_discover',return_value=[active['name'],'missing:latest',candidate['name']]),patch.object(s,'model_manifest',side_effect=[ValueError('unavailable'),candidate]),patch.object(s,'model_resources',return_value=False),patch.object(s,'model_api',return_value={}):
-            s.model_update_once()
-            status=s.model_status()
-            self.assertEqual(status['status'],'unchanged')
-            self.assertEqual(status['scan']['discovered'],3)
-            self.assertEqual(status['scan']['same_or_previous'],1)
-            self.assertEqual(status['scan']['manifest_error'],1)
-            self.assertEqual(status['scan']['resource_denied'],1)
-            self.assertEqual(status['active'],active)
-
-
-
-        self.assertEqual(schema['properties']['action']['enum'],['tool','finish','blocked'])
-        self.assertEqual(set(schema['required']),{'action','name','arguments','summary'})
-        valid={'action':'tool','name':'file.read','arguments':{'path':'app.py'},'summary':''}
-        self.assertEqual(s.validate_agent_decision(valid),valid)
-        self.assertEqual(s.validate_agent_decision({'action':'finish','name':'','arguments':{},'summary':'done'})['action'],'finish')
-        for bad in ({'action':'read','path':'app.py'},
-                    {**valid,'action':'read'},
-                    {**valid,'name':'read'},
-                    {**valid,'arguments':{'path':'app.py','project':'Other'}},
-                    {**valid,'arguments':{'path':42}},
-                    {**valid,'action':'finish'}):
-            with self.subTest(bad=bad),self.assertRaises(ValueError):s.validate_agent_decision(bad)
-
-
-
-        candidate={'name':'candidate:27b-q4_K_M','digest':'b'*64,'size':1100}
-        names=[x[0] for x in s.MODEL_BENCH_CASES]
-        base={'version':s.MODEL_BENCH_VERSION,'passed':names,'seconds':100,'tokens':1000,'calls':len(s.MODEL_BENCH_CASES)}
-        bad={'version':s.MODEL_BENCH_VERSION,'passed':names[:-1],'seconds':20,'tokens':100,'calls':len(s.MODEL_BENCH_CASES)}
-        config={'model_agent':{'enabled':True,'provider':'ollama','model':active['name'],'auto_update':{'enabled':True,'auto_promote':True}}}
-        with patch.object(s,'CONFIG',config),patch.object(s,'AGENT_THREADS',{}),patch.object(s,'MODEL_UPDATING',False),patch.object(s,'model_installed',return_value={x['name']:x for x in (active,candidate)}),patch.object(s,'model_discover') as discovery,patch.object(s,'model_manifest',return_value=candidate),patch.object(s,'model_resources',return_value=True),patch.object(s,'model_benchmark',side_effect=[base,bad]),patch.object(s,'model_api',return_value={}):
-            registry=s.model_registry()
-            registry['last_check']=s.time.time()
-            s.model_registry_save(registry)
-            claim=s.model_update_claim(candidate['name'])
-            self.assertTrue(s.MODEL_UPDATING)
-            with self.assertRaises(ValueError):s.model_update_claim(candidate['name'])
-            s.model_update_execute(*claim,candidate['name'])
-            discovery.assert_not_called()
-            status=s.model_status()
-            self.assertEqual(status['active'],active)
-            self.assertEqual(status['status'],'unchanged')
-            self.assertEqual(status['phase'],'complete')
-            self.assertEqual(status['requested_candidate'],candidate['name'])
-            self.assertFalse(s.MODEL_UPDATING)
-            with self.assertRaises(ValueError):s.model_update_claim(candidate['name'])
 
     def test_model_evaluate_requires_local_policy_and_official_tag(self):
         for bad in ('https://evil.example/model','user/model:latest','foo:cloud','foo'):
@@ -956,18 +599,6 @@ class UniversalTest(unittest.TestCase):
         with self.assertRaises(ValueError):s.supervisor_route('Demo','x',['../outside'])
         for goal,paths in (('Implement helper',['app.py']),('architecture',[]),('Implement helper',[])):
             self.assertIsNone(s.supervisor_submit('Demo',goal,[['python3','-V']],paths)['agent'])
-
-
-        self.assertEqual(s.supervisor_route('Demo','Add a unit test',['app.py'])['route'],'local')
-        self.assertEqual(s.supervisor_route('Demo','Investigate a race condition')['route'],'supervisor')
-        self.assertEqual(s.supervisor_route('Demo','원인 불명 간헐적 오류')['route'],'supervisor')
-        self.assertEqual(s.supervisor_route('Demo','Implement feature',['app.py'],risks=['cross_module'])['route'],'hybrid')
-        with self.assertRaises(ValueError):s.supervisor_route('Demo','x',['../outside'])
-        with patch.object(s,'agent_start',return_value={'id':'local'}) as start:
-            self.assertEqual(s.supervisor_submit('Demo','Implement helper',[['python3','-V']],['app.py'])['agent']['id'],'local')
-            self.assertIsNone(s.supervisor_submit('Demo','architecture',[['python3','-V']])['agent'])
-            self.assertIsNone(s.supervisor_submit('Demo','Implement helper',[['python3','-V']])['agent'])
-            self.assertEqual(start.call_count,1)
 
     def test_supervisor_inbox_handoff_memory_and_resolution(self):
         s.create_project('Demo');s.create_project('Other')
@@ -1013,15 +644,6 @@ class UniversalTest(unittest.TestCase):
             self.assertEqual(found['mode'],'lexical_then_local_embedding')
             self.assertEqual(found['matches'][0]['semantic_score'],1.0)
 
-
-        r={'project':'Demo','delegates':0}
-        with patch.object(s,'agent_delegate',return_value={'status':'finish','summary':'review'}) as delegate:
-            result=s.agent_dispatch(r,'delegate.batch',{'goals':['inspect API','inspect tests']},{})
-            self.assertEqual(result['mode'],'serial_read_only_subagents')
-            self.assertEqual(delegate.call_count,2)
-            with self.assertRaises(ValueError):s.agent_dispatch(r,'delegate.batch',{'goals':['third']},{})
-            with self.assertRaises(ValueError):s.agent_dispatch(r,'delegate.batch',{'goals':['write']},{},True)
-
     def test_web_e2e_validation_and_sandbox_submission(self):
         s.create_project('Demo')
         steps=[{'action':'fill','selector':'#name','value':'x'},{'action':'click','selector':'#submit'},{'action':'assert_text','selector':'#result','value':'x'}]
@@ -1046,62 +668,6 @@ class UniversalTest(unittest.TestCase):
             self.assertEqual(out['gpu'][0]['memory_total_mib'],'16000')
 
 
-
-        cfg={'provider':'ollama','model':'local'}
-        r={'id':'d'*32,'project':'Demo','goal':'inspect','status':'running','jobs':[],'history':[],
-           'acceptance':[['python3','-V']],'deadline':s.time.time()+300,'max_steps':6,'cancel_requested':False,'write_paths':[]}
-        s.agent_save(r)
-        with patch.object(s,'agent_policy',return_value=cfg),patch.object(s,'agent_model',side_effect=s.AgentProtocolError('Invalid argument type')),patch.object(s,'model_runtime_result') as health:
-            s.agent_worker(r['id'])
-        out=s.agent_status(r['id'])
-        self.assertEqual(out['status'],'blocked')
-        self.assertEqual(out['failure_counts']['protocol_error'],3)
-        self.assertEqual(s.escalation_reason(out),'protocol_exhausted')
-        health.assert_not_called()
-
-
-        cfg={'provider':'ollama','model':'local','allow_source_writes':True}
-        r={'id':'e'*32,'project':'Demo','goal':'create test','status':'running','jobs':[],'history':[],
-           'acceptance':[['python3','-V']],'deadline':s.time.time()+300,'max_steps':6,'cancel_requested':False,
-           'write_paths':['test.py'],'required_outputs':['test.py']}
-        s.agent_save(r)
-        finish={'action':'finish','name':'','arguments':{},'summary':'done'}
-        create={'action':'tool','name':'file.write','arguments':{'path':'test.py','text':'assert True\n','expected_sha256':'NEW'},'summary':''}
-        jid='f'*32
-        s.JOBS[jid]={'id':jid,'project':'Demo','status':'succeeded'}
-        with patch.object(s,'agent_policy',return_value=cfg),patch.object(s,'agent_model',side_effect=[finish,s.AgentProtocolError('Unknown argument'),create,finish]),patch.object(s,'agent_prompt_tools',return_value={}),patch.object(s,'run_pipeline',return_value=s.JOBS[jid]) as run:
-            s.agent_worker(r['id'])
-        out=s.agent_status(r['id'])
-        self.assertEqual(out['status'],'succeeded',out)
-        self.assertEqual(out['failure_counts'],{'missing_output':1,'protocol_error':1})
-        self.assertEqual((self.root/'Demo'/'test.py').read_text(),'assert True\n')
-        self.assertIn('test.py',out['changes'])
-        run.assert_called_once()
-        with self.assertRaises(ValueError):s.agent_output_requirements('Demo',['test.py'],['other.py'])
-
-
-        r={'id':'9'*32,'project':'Demo','goal':'fix','status':'running','jobs':[],'history':[],
-           'acceptance':[['python3','-V']],'deadline':s.time.time()+300,'max_steps':6,'cancel_requested':False,'write_paths':['app.py']}
-        s.agent_save(r);jid='8'*32;s.JOBS[jid]={'id':jid,'project':'Demo','status':'failed'}
-        with patch.object(s,'agent_policy',return_value={'provider':'ollama','model':'local'}),patch.object(s,'agent_model',return_value={'action':'finish','summary':'done'}),patch.object(s,'agent_prompt_tools',return_value={}),patch.object(s,'run_pipeline',return_value=s.JOBS[jid]) as run:
-            s.agent_worker(r['id'])
-        out=s.agent_status(r['id'])
-        self.assertEqual(s.escalation_reason(out),'no_progress')
-        self.assertEqual(out['failure_counts']['unchanged_after_failure'],2)
-        run.assert_called_once()
-
-
-        cfg={'provider':'ollama','model':'local'}
-        opener=MagicMock()
-        for content,reason,expected in [('not JSON','stop','complete JSON'),('{"action":"wrong"}','stop','Missing required'),('{}','length','output budget')]:
-            response={'done':True,'done_reason':reason,'message':{'content':content},'prompt_eval_count':23,'eval_count':7}
-            opener.open.return_value.__enter__.return_value.read.return_value=json.dumps(response).encode()
-            metrics={}
-            with patch('urllib.request.build_opener',return_value=opener),self.assertRaisesRegex(s.AgentProtocolError,expected):
-                s.agent_model(cfg,[{'role':'user','content':'test'}],metrics)
-            self.assertEqual(metrics['calls'],1)
-
-
     def test_gpu_preference_does_not_change_acceptance_gate(self):
         self.assertTrue(s.model_gpu_fit(12*10**9,{'gpu_candidate_gb':13}))
         self.assertFalse(s.model_gpu_fit(18*10**9,{'gpu_candidate_gb':13}))
@@ -1109,13 +675,6 @@ class UniversalTest(unittest.TestCase):
         base={'version':'native-v1','passed':names,'seconds':10,'total':len(names),'calls':len(names)+2,'resume':True}
         worse={**base,'passed':names[:-1],'seconds':1,'gpu_residency_percent':100}
         self.assertFalse(s.CODEX.native_better(base,worse))
-
-
-        self.assertFalse(s.model_gpu_fit(18*10**9,{'gpu_candidate_gb':13}))
-        names=[x[0] for x in s.MODEL_BENCH_CASES]
-        base={'version':s.MODEL_BENCH_VERSION,'passed':names,'seconds':10,'tokens':100,'calls':len(names)}
-        worse={**base,'passed':names[:-1],'seconds':1,'gpu_residency_percent':100}
-        self.assertFalse(s.model_better(base,worse))
 
     def test_supervisor_metrics_and_context_pack(self):
         s.create_project('Demo')
@@ -1159,7 +718,6 @@ class UniversalTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):s.host_export('Demo','desktop','copy.ipa','build.ipa',h)
         s.host_create('Demo','desktop','한글 보고.txt','hello')
         self.assertEqual(s.host_read('Demo','desktop','한글 보고.txt')['text'],'hello')
-
         self.assertIn('host.import',{x['name'] for x in s.capability_catalog()['capabilities']})
 
     def test_host_broker_local_approval_exact_move_and_delete(self):
@@ -1295,14 +853,12 @@ class UniversalTest(unittest.TestCase):
         with patch.object(s,'_enqueue',return_value={'id':'fixture'}) as enq:
             self.assertEqual(s.run_with_host_inputs('Demo',inputs,[['python3','-V']]),{'id':'fixture'})
             self.assertEqual(enq.call_args.kwargs['host_inputs'],inputs)
-
         self.assertIn('job.run_with_host_inputs',{x['name'] for x in s.capability_catalog()['capabilities']})
 
 
 
     def test_ios_scope_and_syslog_filter(self):
         self.create_ios_fixture()
-
         with self.assertRaises(ValueError):s.ios_status('Other')
         with self.assertRaises(ValueError):s.ios_syslog('Demo',seconds=16)
         with patch.object(s,'ios_tool',side_effect=lambda name:'/usr/bin/'+name),patch.object(s,'ios_capture',side_effect=[(b'a'*40+b'\n','exit',0),(b'','exit',0),(b'Nov 28 12:00:01 fifa[123] <Notice>: loading\nNov 28 12:00:02 Mail[7] <Notice>: private\nNov 28 12:00:03 fifa[123] partial','duration',-9)]) as cap:
@@ -1341,13 +897,11 @@ class UniversalTest(unittest.TestCase):
             self.assertEqual(got['text'],'test')
             self.assertEqual(cap.call_args.args[0][-4:],[s.FIFA_DIAGNOSTIC_BUNDLE,'FIFA16_LocalUT.log','0','4'])
 
-
     def test_ios_install_denies_unapproved_and_arbitrary_inputs(self):
         s.create_project('fifa16')
         self.assertEqual(s.ios_install_readiness('fifa16'),{'status':'local_setup_required'})
         for project,path in [('Other','HarnessOutputs/FIFA16_Offline_Test130.ipa'),('fifa16','../FIFA16_Offline_Test130.ipa'),('fifa16','HarnessOutputs/Other.ipa'),('fifa16','HarnessOutputs/FIFA16_Offline_Test130.ipa')]:
             with self.assertRaises(ValueError):s.ios_install_start(project,path,'a'*64)
-
         self.assertIn('device.ios.install.status',{x['name'] for x in s.capability_catalog()['capabilities']})
 
     def test_apple_profile_preserves_exact_team_app_and_device(self):
@@ -1405,7 +959,6 @@ class UniversalTest(unittest.TestCase):
             self.assertEqual(len(backups),1)
             self.assertEqual((backups[0]/'modules-2'/'old.jar').read_bytes(),b'old')
             self.assertEqual(s.gradle_cache_status('Demo')['request_id'],req['id'])
-
             with self.assertRaises(ValueError):ops['approve_gradle_cache'](req['id'],str(source))
             (source/'bad.jar').symlink_to(source/'new.jar')
             req2=s.gradle_cache_request('Demo')
