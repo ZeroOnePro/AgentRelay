@@ -5,7 +5,6 @@ umask 077
 REPO="$HOME/workspace/WSL-Dev-Harness"
 BASE="$HOME/.local/share/wsl-dev-harness-codex"
 CONFIG="$HOME/.config/wsl-dev-harness/config.json"
-PARENT="3063197751fed9969b97d9df4301d6c4ba401b51"
 INITIAL="8cde60996b846d51df41fcba32e4659ec8990951"
 COMMIT="${1:?Pass reviewed commit SHA}"
 [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
@@ -70,7 +69,7 @@ assert re.search(r"(?m)^num_ctx\s+32768\s*$",show.get("parameters","")),"Ollama 
 assert "tools" in show.get("capabilities",[]),"Qwen model does not advertise tools"
 model_digest=installed[model]["digest"].removeprefix("sha256:")
 assert re.fullmatch(r"[0-9a-f]{64}",model_digest)
-local.update(model=model,context_window=ctx)
+local.update(model=model,context_window=ctx,allow_model_rotation=True)
 (root/"codex_launcher.json").write_text(json.dumps(local,indent=2))
 (root/"codex_launcher.json").chmod(0o600)
 print("LOCAL_MODEL:",model,flush=True)
@@ -100,17 +99,20 @@ except BaseException:
     raise
 else:
     shutil.rmtree(folder)
-(root/"validated-model.json").write_text(json.dumps({"model":model,"digest":model_digest,"context_window":ctx}))
+(root/"validated-model.json").write_text(json.dumps({"model":model,"digest":model_digest,"context_window":ctx,"source":{"name":base,"digest":base_digest}}))
 (root/"validated-model.json").chmod(0o600)
 print("PASS: NATIVE_CODEX_QWEN_EDIT_AND_RESUME",flush=True)
 PY
 
 # Only after the actual native smoke test passes.
-MAIN=$(git -C "$REPO" ls-remote origin refs/heads/main | awk '{print $1}')
-if [[ "$MAIN" == "$PARENT" ]]; then
+git -C "$REPO" fetch origin main
+MAIN=$(git -C "$REPO" rev-parse FETCH_HEAD)
+if [[ "$MAIN" != "$COMMIT" ]]; then
+    if ! git -C "$REPO" merge-base --is-ancestor "$MAIN" "$COMMIT"; then
+        printf 'STOP: main contains unmerged work: %s\n' "$MAIN"
+        exit 1
+    fi
     git -C "$REPO" push origin "$COMMIT:refs/heads/main"
-elif [[ "$MAIN" != "$COMMIT" ]]; then
-    echo "STOP: GitHub main changed unexpectedly; no force push";exit 1
 fi
 cd "$RELEASE"
 RID=$(python3 deployment-supervisor.py --plan | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
@@ -122,7 +124,12 @@ from pathlib import Path
 path=Path(sys.argv[1]); launcher=Path(sys.argv[2])/"codex_launcher.py"
 cfg=json.loads(path.read_text())
 validated=json.loads((launcher.parent/"validated-model.json").read_text())
-cfg["model_agent"].update(model=validated["model"],model_digest=validated["digest"],num_ctx=validated["context_window"])
+agent=cfg["model_agent"]
+agent.update(model=validated["model"],model_digest=validated["digest"],num_ctx=validated["context_window"])
+update=agent.setdefault("auto_update",{})
+update.update(enabled=True,auto_promote=True,native_rotation=True,retire_previous=True,interval_hours=24)
+if validated["source"]["name"]!=validated["model"]:update["initial_source"]=validated["source"]
+for k,v in {"max_model_gb":24,"reserve_disk_gb":25,"max_downloads_per_week":2,"prefer_gpu_resident":True,"gpu_candidate_gb":13}.items():update.setdefault(k,v)
 cfg["codex_backend"]={"enabled":True,"launcher":str(launcher),"launcher_sha256":hashlib.sha256(launcher.read_bytes()).hexdigest()}
 fd,tmp=tempfile.mkstemp(dir=path.parent)
 with os.fdopen(fd,"w") as f:
@@ -132,4 +139,4 @@ PY
 # Configure before re-enabling the automatic deployment timer.
 python3 deployment-supervisor.py --enable-auto-main "$COMMIT" "$RID"
 python3 deployment-supervisor.py --approve-and-enqueue "$RID"
-printf '\nCODEX_LOCAL_SETUP_COMPLETE\nTARGET_VERSION: 0.11.25\nRELEASE_ID: %s\n' "$RID"
+printf '\nCODEX_LOCAL_SETUP_COMPLETE\nTARGET_VERSION: 0.11.26\nRELEASE_ID: %s\n' "$RID"

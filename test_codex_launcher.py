@@ -24,7 +24,7 @@ class RelayTests(unittest.TestCase):
             root=Path(td)
             work=root/"work";work.mkdir(mode=0o700)
             session=root/"session";session.mkdir(mode=0o700)
-            with patch("codex_launcher.local_config",return_value=(Path("/usr/bin/codex"),"qwen-test",32768)),patch("codex_launcher.shutil.which",return_value="/usr/bin/tool"),patch("codex_launcher.subprocess.run") as run:
+            with patch("codex_launcher.local_config",return_value=(Path("/usr/bin/codex"),"qwen-test",32768,False)),patch("codex_launcher.shutil.which",return_value="/usr/bin/tool"),patch("codex_launcher.subprocess.run") as run:
                 run.return_value.returncode=0
                 rc=main(["launcher",str(work),str(session),"--","exec","--oss","--local-provider","ollama","--model","qwen-test","-"])
                 self.assertEqual(rc,0)
@@ -38,3 +38,16 @@ class RelayTests(unittest.TestCase):
                 self.assertIn("exit 125",shell)
                 self.assertIn("model_context_window=32768",cmd)
                 self.assertIn("model_auto_compact_token_limit=24576",cmd)
+
+    def test_dynamic_rotation_only_managed_local_alias(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);work=root/"work";work.mkdir(mode=0o700);session=root/"session";session.mkdir(mode=0o700)
+            for allowed,model,expected in ((True,"devstral:codex-ctx32k-"+"a"*16,True),(False,"devstral:codex-ctx32k-"+"a"*16,False),(True,"gpt-5",False),(True,"qwen-cloud:codex-ctx32k-"+"a"*16,False)):
+                with self.subTest(model=model,allowed=allowed),patch("codex_launcher.local_config",return_value=(Path("/usr/bin/codex"),"qwen-test",32768,allowed)),patch("codex_launcher.shutil.which",return_value="/usr/bin/tool"),patch("codex_launcher.subprocess.run") as run:
+                    args=["launcher",str(work),str(session),"--","exec","--oss","--local-provider","ollama","--model",model,"-"]
+                    if expected:
+                        run.return_value.returncode=0
+                        self.assertEqual(main(args),0)
+                        self.assertIn(model,run.call_args.args[0])
+                    else:
+                        with self.assertRaises(ValueError):main(args)

@@ -15,12 +15,12 @@ import subprocess
 import time
 import uuid
 
-MODEL = re.compile(r"qwen[a-zA-Z0-9_.:-]{0,94}")
+MODEL = re.compile(r"(?:qwen[a-zA-Z0-9_.:-]{0,94}|[a-z0-9][a-z0-9_.-]{0,63}:codex-ctx32k-[0-9a-f]{16})")
 MAX_EVENTS = 8_000_000
 
 def local_model(name):
-    if not isinstance(name, str) or not MODEL.fullmatch(name) or any(x in name.lower() for x in ("cloud", "remote")):
-        raise ValueError("Installed local Qwen model required")
+    if not isinstance(name, str) or not MODEL.fullmatch(name) or any(x in name.lower() for x in ("cloud", "remote", "mlx")):
+        raise ValueError("Installed local coding model required")
     return name
 
 def session_id(value):

@@ -90,7 +90,8 @@ def local_config():
     if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_uid!=os.getuid() or st.st_mode&0o077:
         raise ValueError("Private local launcher configuration required")
     cfg=json.loads(p.read_text())
-    if set(cfg)!={"codex","codex_sha256","model","context_window"}:raise ValueError("Exact launcher configuration required")
+    if set(cfg)-{"codex","codex_sha256","model","context_window","allow_model_rotation"} or not {"codex","codex_sha256","model","context_window"}<=set(cfg):raise ValueError("Exact launcher configuration required")
+    if type(cfg.get("allow_model_rotation",False)) is not bool:raise ValueError("Invalid local model rotation policy")
     context=cfg["context_window"]
     if type(context) is not int or not 8192<=context<=32768:raise ValueError("Context window must be 8192–32768")
     b=Path(cfg["codex"])
@@ -101,15 +102,19 @@ def local_config():
         if hashlib.file_digest(f,"sha256").hexdigest()!=cfg["codex_sha256"]:raise ValueError("Codex binary digest changed")
     m=cfg["model"]
     if not isinstance(m,str) or not re.fullmatch(r"qwen[a-zA-Z0-9_.:-]{0,94}",m) or any(x in m.lower() for x in ("cloud","remote")):raise ValueError("Local Qwen model required")
-    return b,m,context
+    return b,m,context,cfg.get("allow_model_rotation",False)
 
 def main(argv):
-    binary,model,context=local_config()
+    binary,model,context,rotation=local_config()
     if len(argv)<5 or argv[3]!="--":raise ValueError("Usage: launcher WORK SESSION -- CODEX_ARGS...")
     work,session=private_path(argv[1]),private_path(argv[2])
     if work.parent!=session.parent or work.name!="work" or session.name!="session":raise ValueError("Expected task-owned sibling directories")
     args=argv[4:]
-    if args.count("--model")!=1 or args[args.index("--model")+1]!=model or "--oss" not in args or "--local-provider" not in args or args[args.index("--local-provider")+1]!="ollama":raise ValueError("Pinned local inference only")
+    if args.count("--model")!=1 or "--oss" not in args or "--local-provider" not in args or args[args.index("--local-provider")+1]!="ollama":raise ValueError("Pinned local inference only")
+    selected=args[args.index("--model")+1]
+    if selected!=model and not (rotation and re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,63}:codex-ctx32k-[0-9a-f]{16}",selected) and not re.search(r"cloud|remote|mlx",selected,re.I)):
+        raise ValueError("Model not authorized by local rotation policy")
+    model=selected
     if args[0]!="exec":raise ValueError("Expected native Codex exec")
     args=[*args[:1],"-c",f"model_context_window={context}","-c",f"model_auto_compact_token_limit={context*3//4}",*args[1:]]
     for tool in ("bwrap","socat","curl"):
@@ -125,7 +130,7 @@ def main(argv):
         cmd=["/usr/bin/bwrap","--unshare-all","--die-with-parent","--cap-drop","ALL","--clearenv",
              "--setenv","PATH","/usr/bin:/bin","--setenv","HOME","/home/worker","--setenv","CODEX_HOME","/home/worker/.codex",
              "--setenv","CODEX_OSS_BASE_URL","http://127.0.0.1:11434/v1","--setenv","OLLAMA_HOST","http://127.0.0.1:11434",
-             "--setenv","LANG","C.UTF-8","--ro-bind","/usr","/usr"]
+             "--setenv","LANG","C.UTF-8","--setenv","PYTHONDONTWRITEBYTECODE","1","--ro-bind","/usr","/usr"]
         for path in ("/bin","/lib","/lib64","/sbin"):
             if os.path.exists(path):cmd += ["--ro-bind",path,path]
         cmd += ["--proc","/proc","--dev","/dev","--tmpfs","/tmp","--dir","/home/worker",

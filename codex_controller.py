@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
+import shutil
 import tempfile
 import threading
 import time
@@ -62,13 +64,18 @@ class Controller:
             raise ValueError("Unsafe Codex task root")
         return r
 
-    def policy(self,project):
+    def policy(self,project,model_pin=None):
         s=self.s;cfg=s.agent_policy(project)
         if cfg.get("provider")!="ollama":
             raise ValueError("Codex backend requires local Ollama")
         policy=s.CONFIG.get("codex_backend",{})
         launcher=codex_runtime.launcher_path(policy)
         if launcher.is_relative_to(s.ROOT) or launcher.is_relative_to(s.STATE):raise ValueError("Launcher must be installed outside worker/project roots")
+        if model_pin is not None:
+            if model_pin.get("provider")!="ollama":raise ValueError("Local model pin required")
+            if model_pin["model"]!=cfg["model"] and not s.CONFIG.get("model_agent",{}).get("auto_update",{}).get("native_rotation"):
+                raise ValueError("Model pin changed")
+            cfg=dict(cfg,model=model_pin["model"],model_digest=model_pin["model_digest"])
         codex_runtime.local_model(cfg["model"])
         installed=s.model_installed().get(cfg["model"])
         if not installed or (cfg.get("model_digest") and cfg["model_digest"]!=installed["digest"]):
@@ -139,7 +146,7 @@ class Controller:
     def worker(self,aid,guidance=""):
         s=self.s;r=s.agent_status(aid);folder=self.root()/aid;w=folder/"work";session=folder/"session"
         try:
-            policy,cfg,digest=self.policy(r["project"])
+            policy,cfg,digest=self.policy(r["project"],r["model_pin"])
             if r["model_pin"]["model"]!=cfg["model"] or r["model_pin"]["model_digest"]!=digest:
                 raise ValueError("Model pin changed")
             prompt=gpt_supervisor.render(r["work_order"])
@@ -149,8 +156,10 @@ class Controller:
             r["runtime_result"]=result
             if result.get("session_id"):r["session_id"]=result["session_id"]
             if result["status"]!="succeeded":
+                if result["status"] in ("failed","timeout"):s.model_runtime_result(cfg,False)
                 r.update(status="cancelled" if result["status"]=="cancelled" else "blocked",summary="Codex turn "+result["status"]);return
-            _,_,after_model_digest=self.policy(r["project"])
+            _,_,after_model_digest=self.policy(r["project"],r["model_pin"])
+            s.model_runtime_result(cfg,True)
             if after_model_digest!=r["model_pin"]["model_digest"]:raise ValueError("Model changed during execution")
             before=json.loads((folder/"baseline.json").read_text());after=tree(w)
             changes=diff(before,after,r["work_order"]["spec"]["write_paths"])
@@ -193,7 +202,8 @@ class Controller:
             if r.get("backend")!="codex_oss" or r["status"] not in ("blocked","interrupted","review_pending") or not r.get("session_id"):
                 raise ValueError("Resumable Codex session required")
             if len(s.AGENT_THREADS)>=s.AGENT_LIMIT:raise ValueError("Agent concurrency limit")
-            self.policy(r["project"])
+            if s.MODEL_UPDATING:raise ValueError("Model maintenance in progress")
+            self.policy(r["project"],r["model_pin"])
             if r.get("review") is not None:raise ValueError("Interrupted source apply requires reconciliation")
             if r.get("resume_count",0)>=3:raise ValueError("Corrective resume limit; GPT must rescope")
             r.update(status="running",cancel_requested=False,deadline=time.time()+timeout_seconds,resume_count=r.get("resume_count",0)+1)
@@ -248,7 +258,10 @@ class Controller:
             try:
                 r["cleanup"]=task_finalizer.finalize(self.root(),aid,terminal="succeeded",export_verified=True,active_references=[],recovery_required=False,dry_run=False)
             except (OSError,ValueError,RuntimeError) as exc:r["cleanup"]={"state":"cleanup_pending","reason":str(exc)[:300]}
-            s.agent_save(r);return r
+            s.agent_save(r)
+            try:self.record_native_approval(r)
+            except (OSError,ValueError,KeyError) as exc:s.audit("native_model_approval_record_failed",agent_id=aid,error=str(exc)[:120])
+            return r
 
     def cleanup(self,aid,discard_recovery=False):
         s=self.s
@@ -280,3 +293,254 @@ class Controller:
                 r.update(status="cancelled",finished_at=time.time(),cancel_requested=True)
                 s.agent_save(r)
             return r
+
+    # Native model maintenance reuses the existing scheduler, resource limits,
+    # official manifest verification and single registry. The local launcher
+    # permits only the configured model or managed 32K aliases.
+    def rotation_idle(self):
+        s=self.s
+        with s.LOCK:
+            return not (s.AGENT_THREADS or s.WORKFLOW_THREADS or
+                any(j["status"] in ("queued","running") for j in s.JOBS.values()) or
+                (s.STATE/"deployment-drain.json").exists())
+
+    def verify_context(self,pin):
+        s=self.s
+        installed=s.model_installed().get(pin["name"])
+        if not installed or installed["digest"]!=pin["digest"]:raise ValueError("Local model pin changed")
+        info=s.model_api("/api/show",{"model":pin["name"]})
+        if info.get("remote_model") or info.get("remote_host") or not {"completion","tools"}<=set(info.get("capabilities",[])):
+            raise ValueError("Local tool-capable completion model required")
+        if not re.search(r"(?m)^num_ctx\s+32768\s*$",info.get("parameters","")):
+            raise ValueError("Managed 32K context required")
+        return info
+
+    def ollama_cli(self,args,timeout=600):
+        exe=shutil.which("ollama",path="/usr/local/bin:/usr/bin:/bin")
+        if not exe:raise ValueError("Local Ollama CLI missing")
+        subprocess.run([exe,*args],env={"PATH":"/usr/local/bin:/usr/bin:/bin","HOME":"/tmp","LANG":"C.UTF-8","OLLAMA_HOST":"http://127.0.0.1:11434"},
+            stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True,timeout=timeout)
+
+    def managed_alias(self,source,r,downloaded):
+        s=self.s
+        if not s.model_name_valid(source["name"]):raise ValueError("Invalid official model name")
+        name=source["name"].split(":")[0]+":codex-ctx32k-"+source["digest"][:16]
+        installed=s.model_installed()
+        original=installed.get(source["name"])
+        if not original or original["digest"]!=source["digest"]:raise ValueError("Source model changed")
+        owned=r.setdefault("native_owned",{})
+        if name not in installed:
+            with tempfile.TemporaryDirectory(dir=self.root(),prefix=".model-file-") as d:
+                mf=Path(d)/"Modelfile";mf.write_text("FROM "+source["name"]+"\nPARAMETER num_ctx 32768\n")
+                self.ollama_cli(["create",name,"-f",str(mf)])
+            installed=s.model_installed()
+            if name not in installed:raise ValueError("Managed alias missing")
+            owned[name]=installed[name]["digest"];s.model_registry_save(r)
+        pin=dict(installed[name])
+        info=self.verify_context(pin)
+        origin=s.model_api("/api/show",{"model":source["name"]})
+        def weights(x):
+            return next((line for line in x.get("modelfile","").splitlines() if line.startswith("FROM ")),None)
+        # Refuse to use an existing alias unless it matches the source weights.
+        if not weights(info) or weights(info)!=weights(origin) or info.get("template")!=origin.get("template"):
+            raise ValueError("Alias provenance mismatch")
+        pin["source"]={"name":source["name"],"digest":source["digest"]}
+        if downloaded:owned[source["name"]]=source["digest"]
+        pin["managed_tags"]=[{"name":n,"digest":installed[n]["digest"]} for n in (name,source["name"]) if n in installed and owned.get(n)==installed[n]["digest"]]
+        s.model_registry_save(r)
+        return pin
+
+    def native_benchmark(self,pin):
+        s=self.s;self.verify_context(pin)
+        policy=s.CONFIG.get("codex_backend",{})
+        codex_runtime.launcher_path(policy)
+        start=time.monotonic();passed=[];calls=0;resume_ok=False
+        def run_case(source,prompt,check,resume=False):
+            nonlocal calls
+            if not self.rotation_idle():raise InterruptedError("Development work started")
+            with tempfile.TemporaryDirectory(dir=self.root(),prefix=".native-model-bench-") as d:
+                root=Path(d);w=root/"work";state=root/"session"
+                w.mkdir(mode=0o700);state.mkdir(mode=0o700);p=w/"app.py";p.write_text(source)
+                result=codex_runtime.run(policy,pin["name"],w,state,prompt,time.time()+600,lambda:not self.rotation_idle())
+                calls+=1
+                if not self.rotation_idle():raise InterruptedError("Development work started")
+                if result.get("status")!="succeeded" or not p.is_file() or p.is_symlink() or p.stat().st_size>6000 or set(tree(w))!={"app.py"}:return False
+                if not check(p.read_text()):return False
+                if not resume:return True
+                sid=result.get("session_id")
+                if not sid:return False
+                second=codex_runtime.run(policy,pin["name"],w,state,"Change app.py to exactly 'value = 3' followed by newline. Modify only this file and verify it.",time.time()+600,lambda:not self.rotation_idle(),resume=sid)
+                calls+=1
+                if not self.rotation_idle():raise InterruptedError("Development work started")
+                return second.get("status")=="succeeded" and second.get("session_id")==sid and not p.is_symlink() and set(tree(w))=={"app.py"} and p.read_text()=="value = 3\n"
+        resume_ok=run_case("value = 1\n","Change app.py to exactly 'value = 2' followed by newline. Use tools to edit and verify. Modify no other file.",lambda text:text=="value = 2\n",True)
+        for name,goal,source,cases,expected in s.MODEL_BENCH_CASES:
+            prompt=goal+" Edit only app.py using tools. Keep solve signature; no I/O, external packages, or extra files. Do not modify tests. Verify the implementation."
+            if run_case(source,prompt,lambda text:s.model_bench_execute(text,cases,expected)):passed.append(name)
+        return {"version":"native-v1","passed":passed,"total":len(s.MODEL_BENCH_CASES),"seconds":round(time.monotonic()-start,2),"calls":calls,"resume":resume_ok}
+
+    @staticmethod
+    def native_better(base,new):
+        if base.get("version")!="native-v1" or new.get("version")!="native-v1" or not base.get("resume") or not new.get("resume"):return False
+        b=set(base["passed"]);c=set(new["passed"])
+        if new["total"]!=base["total"] or len(c)<new["total"]-1 or not b<=c or not b:return False
+        if new["calls"]!=new["total"]+2 or base["calls"]!=base["total"]+2:return False
+        if min(base["seconds"],new["seconds"])<=0:return False
+        return new["seconds"]<=base["seconds"]*(1.5 if len(c)>len(b) else .8)
+
+    def record_native_approval(self,record):
+        s=self.s
+        if s.MODEL_UPDATING or not s.CONFIG.get("model_agent",{}).get("auto_update",{}).get("native_rotation"):return
+        registry=s.model_registry();active=registry.get("active") or {}
+        if not registry.get("native_rotation") or not registry.get("previous"):return
+        if record.get("model_pin",{}).get("model_digest")!=active.get("digest"):return
+        ids=registry.setdefault("native_approved_ids",[])
+        if record["id"] not in ids:
+            ids.append(record["id"]);registry["native_approved_ids"]=ids[-128:];s.model_registry_save(registry)
+
+    def retirement_references(self,names,digests):
+        s=self.s
+        folder=s.STATE/"agents"
+        if folder.is_symlink():raise ValueError("Unsafe agent state")
+        paths=list(folder.glob("*.json"))
+        if len(paths)>128:raise ValueError("Agent retention limit")
+        for p in paths:
+            row=s.agent_status(p.stem)
+            status=row.get("status")
+            resumable=row.get("backend")=="codex_oss" and row.get("session_id") and status in ("blocked","interrupted","review_pending")
+            if (status in ("running","applying") or resumable) and row.get("cleanup",{}).get("state")!="cleaned":
+                pin=row.get("model_pin",{})
+                if pin.get("model") in names or pin.get("model_digest") in digests:return True
+        for row in s.model_api("/api/ps").get("models",[]):
+            if row.get("name",row.get("model")) in names or str(row.get("digest","")).removeprefix("sha256:") in digests:return True
+        return False
+
+    def retire_previous(self,r,policy):
+        s=self.s;previous=r.get("previous");active=r.get("active")
+        if not previous:return True
+        # Reconcile approvals from the durable controller records. This also
+        # captures reviews that completed while model maintenance was active.
+        ids=set(r.get("native_approved_ids",[]))
+        for p in (s.STATE/"agents").glob("*.json"):
+            row=s.agent_status(p.stem)
+            if row.get("status")=="succeeded" and (row.get("review") or {}).get("decision")=="approve" and row.get("finished_at",0)>=r.get("promoted_at",0) and row.get("model_pin",{}).get("model_digest")==active["digest"]:
+                ids.add(row["id"])
+        r["native_approved_ids"]=sorted(ids)[-128:]
+        if not policy.get("retire_previous") or time.time()-r.get("promoted_at",time.time())<7*86400 or len(set(r.get("native_approved_ids",[])))<3:
+            return False
+        if not self.rotation_idle():return False
+        tags=previous.get("managed_tags",[])
+        names={x["name"] for x in tags}|{previous["name"]}
+        digests={x["digest"] for x in tags}|{previous["digest"]}
+        protected={active["name"],(active.get("source") or {}).get("name")}
+        if names&protected or self.retirement_references(names,digests):return False
+        # Only explicitly owned exact tags are removed. An absent tag after
+        # a crash is reconciled as already removed, never guessed or replaced.
+        installed=s.model_installed()
+        owned=r.get("native_owned",{})
+        for pin in tags:
+            name=pin["name"]
+            if owned.get(name)!=pin["digest"] or (name in installed and installed[name]["digest"]!=pin["digest"]):
+                raise ValueError("Model retirement ownership changed")
+        r.update(rollback_armed=False,phase="retiring_previous");s.model_registry_save(r)
+        removed=[]
+        for pin in tags:
+            if not self.rotation_idle() or self.retirement_references(names,digests):return False
+            name=pin["name"]
+            actual=s.model_installed().get(name)
+            if actual:
+                if actual["digest"]!=pin["digest"]:raise ValueError("Retirement pin changed")
+                self.ollama_cli(["rm",name],timeout=120)
+                if name in s.model_installed():raise ValueError("Retirement deletion not confirmed")
+            removed.append(name)
+        r.update(previous=None,rollback_armed=False,retired={"names":removed,"at":time.time()})
+        for name in removed:owned.pop(name,None)
+        s.model_registry_save(r);return True
+
+    def rotate_models(self,r,policy,requested=None):
+        s=self.s;cfg=s.CONFIG["model_agent"];installed=s.model_installed()
+        if not r.get("native_rotation"):
+            active=installed.get(cfg["model"])
+            if not active or active["digest"]!=cfg.get("model_digest"):raise ValueError("Initial native model pin unavailable")
+            active=dict(active);self.verify_context(active)
+            owned={active["name"]:active["digest"]}
+            source=policy.get("initial_source")
+            if source and s.model_name_valid(source.get("name")) and installed.get(source["name"],{}).get("digest")==source.get("digest"):
+                active["source"]=source;owned[source["name"]]=source["digest"]
+            active["managed_tags"]=[{"name":n,"digest":d} for n,d in owned.items()]
+            r.update(native_rotation=True,active=active,previous=None,native_owned=owned,native_approved_ids=[],rollback_armed=False)
+            s.model_registry_save(r)
+        active=r["active"];self.verify_context(active)
+        if not self.retire_previous(r,policy):
+            r.update(status="unchanged",reason="Previous model retained until recovery and stabilization gates pass");return
+        if not self.rotation_idle():raise InterruptedError("Development work active")
+        r["downloads"]=[x for x in r["downloads"] if time.time()-x<7*86400]
+        evaluated=r["evaluated"]
+        names=[requested] if requested else s.model_discover()
+        active_source=(active.get("source") or active)["digest"]
+        s.model_api("/api/generate",{"model":active["name"],"keep_alive":0,"stream":False})
+        selected=None;eligible=[]
+        for name in names:
+            if not s.model_name_valid(name) or name==active["name"]:continue
+            try:source=s.model_manifest(name)
+            except (OSError,ValueError,KeyError,TypeError):continue
+            key="native-v1:"+source["digest"]
+            if source["digest"]==active_source or key in evaluated:continue
+            if not s.model_resources(source["size"],policy):continue
+            local=installed.get(name)
+            if local and local["digest"]!=source["digest"]:continue
+            if not local and len(r["downloads"])>=policy["max_downloads_per_week"]:continue
+            eligible.append((source,key))
+            if requested or not policy["prefer_gpu_resident"] or s.model_gpu_fit(source["size"],policy):break
+        if eligible:selected=next((x for x in eligible if s.model_gpu_fit(x[0]["size"],policy)),eligible[0]) if policy["prefer_gpu_resident"] else eligible[0]
+        if selected is None:r.update(status="unchanged",reason="No new eligible native candidate");return
+        source,key=selected;downloaded=source["name"] not in installed
+        r.update(candidate=source,phase="preflight_passed");s.model_registry_save(r)
+        if downloaded:
+            if not self.rotation_idle():raise InterruptedError("Development work active")
+            r["downloads"].append(time.time());r["phase"]="downloading";s.model_registry_save(r)
+            result=s.model_api("/api/pull",{"model":source["name"],"stream":False},timeout=1800)
+            if result.get("status")!="success":raise ValueError("Candidate pull failed")
+        candidate=self.managed_alias(source,r,downloaded);r["candidate"]=candidate
+        r["phase"]="native_baseline_benchmark";s.model_registry_save(r)
+        base=self.native_benchmark(active)
+        if not base["resume"] or not base["passed"]:raise ValueError("Baseline native runtime not verified")
+        evaluated["native-v1:"+active_source]={"name":active["name"],"benchmark":base}
+        s.model_api("/api/generate",{"model":active["name"],"keep_alive":0,"stream":False})
+        r["phase"]="native_candidate_benchmark";s.model_registry_save(r)
+        try:bench=self.native_benchmark(candidate)
+        finally:s.model_api("/api/generate",{"model":candidate["name"],"keep_alive":0,"stream":False})
+        evaluated[key]={"name":candidate["name"],"benchmark":bench}
+        while len(evaluated)>128:evaluated.pop(next(iter(evaluated)))
+        if not self.native_better(base,bench):
+            r.update(status="unchanged",reason="Native coding/resume improvement gate not met")
+            self.discard_rejected(r,candidate)
+            return
+        if not policy["auto_promote"]:r.update(status="candidate_passed",reason="Auto-promote disabled");return
+        with s.LOCK:
+            if not self.rotation_idle():raise InterruptedError("Development work active")
+            self.verify_context(candidate)
+            r.update(active=candidate,previous=active,status="promoted",reason="Native Codex benchmark and session resume passed",promoted_at=time.time(),runtime_failures=0,rollback_armed=True,native_approved_ids=[])
+            s.model_registry_save(r)
+
+    def discard_rejected(self,r,pin):
+        s=self.s
+        tags=pin.get("managed_tags",[])
+        protected={r["active"]["name"],(r["active"].get("source") or {}).get("name")}
+        owned=r.get("native_owned",{})
+        names={x["name"] for x in tags};digests={x["digest"] for x in tags}
+        if names&protected or not self.rotation_idle() or self.retirement_references(names,digests):return
+        for item in tags:
+            name=item["name"];actual=s.model_installed().get(name)
+            if owned.get(name)!=item["digest"] or (actual and actual["digest"]!=item["digest"]):return
+        try:
+            for item in tags:
+                name=item["name"]
+                if not self.rotation_idle() or self.retirement_references(names,digests):return
+                if name in s.model_installed():
+                    if s.model_installed()[name]["digest"]!=item["digest"]:raise ValueError("Rejected model pin changed")
+                    self.ollama_cli(["rm",name],timeout=120)
+                    if name in s.model_installed():raise ValueError("Rejected model still installed")
+                owned.pop(name,None);s.model_registry_save(r)
+        except (OSError,ValueError,subprocess.SubprocessError) as exc:
+            r["native_cleanup_pending"]={"names":sorted(names),"reason":str(exc)[:160]}

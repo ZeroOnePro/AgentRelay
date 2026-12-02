@@ -23,7 +23,9 @@
       "max_downloads_per_week": 2,
       "store_path": "/usr/share/ollama",
       "prefer_gpu_resident": true,
-      "gpu_candidate_gb": 13
+      "gpu_candidate_gb": 13,
+      "native_rotation": false,
+      "retire_previous": false
     },
     "embedding_model": null
   },

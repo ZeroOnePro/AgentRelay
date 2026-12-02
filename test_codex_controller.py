@@ -90,3 +90,55 @@ class ControllerTests(unittest.TestCase):
         (self.controller.root()/r['id']/'work'/'app.py').write_text('value = 7\n')
         with self.assertRaises(ValueError):self.controller.approve(r['id'],r['candidate_sha256'],'Reviewed')
         self.assertEqual((self.project/'app.py').read_text(),'value = 1\n')
+
+
+class NativeModelRotationTests(unittest.TestCase):
+    def test_quality_first_and_speed_gate(self):
+        b={"version":"native-v1","passed":list("abcdefgh"),"total":8,"calls":10,"resume":True,"seconds":100}
+        better={**b,"seconds":79}
+        self.assertTrue(codex_controller.Controller.native_better(b,better))
+        self.assertFalse(codex_controller.Controller.native_better(b,{**b,"seconds":81}))
+        self.assertFalse(codex_controller.Controller.native_better(b,{**better,"resume":False}))
+        self.assertFalse(codex_controller.Controller.native_better(b,{**better,"passed":list("abcdefg")}))
+        self.assertFalse(codex_controller.Controller.native_better(b,{**better,"calls":9}))
+        self.assertTrue(codex_controller.Controller.native_better({**b,"passed":list("abcdefg")},{**b,"seconds":140}))
+    def test_retirement_requires_stabilization_and_no_refs(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        with tempfile.TemporaryDirectory() as d:
+            pin={"name":"qwen:old","digest":"a"*64}
+            active={"name":"qwen:new","digest":"b"*64}
+            server=SimpleNamespace(STATE=Path(d),model_registry_save=MagicMock(),model_installed=MagicMock(return_value={pin["name"]:pin}))
+            controller=codex_controller.Controller(server)
+            r={"active":active,"previous":{**pin,"managed_tags":[pin]},"native_owned":{pin["name"]:pin["digest"]},"native_approved_ids":["one","two","three"],"promoted_at":time.time()-8*86400}
+            with patch.object(controller,"rotation_idle",return_value=True),patch.object(controller,"retirement_references",return_value=True),patch.object(controller,"ollama_cli") as remove:
+                self.assertFalse(controller.retire_previous(r,{"retire_previous":True}))
+                remove.assert_not_called()
+            r["promoted_at"]=time.time()
+            with patch.object(controller,"rotation_idle",return_value=True),patch.object(controller,"retirement_references",return_value=False),patch.object(controller,"ollama_cli") as remove:
+                self.assertFalse(controller.retire_previous(r,{"retire_previous":True}))
+                remove.assert_not_called()
+            r["promoted_at"]=time.time()-8*86400
+            r["native_approved_ids"]=["one","two"]
+            with patch.object(controller,"rotation_idle",return_value=True),patch.object(controller,"retirement_references",return_value=False),patch.object(controller,"ollama_cli") as remove:
+                self.assertFalse(controller.retire_previous(r,{"retire_previous":True}))
+                remove.assert_not_called()
+    def test_retirement_exact_owned_digest_only(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        with tempfile.TemporaryDirectory() as d:
+            pin={"name":"qwen:old","digest":"a"*64}
+            active={"name":"qwen:new","digest":"b"*64}
+            installed={pin["name"]:pin}
+            server=SimpleNamespace(STATE=Path(d),model_registry_save=MagicMock(),model_installed=lambda:dict(installed))
+            controller=codex_controller.Controller(server)
+            r={"active":active,"previous":{**pin,"managed_tags":[pin]},"native_owned":{pin["name"]:"c"*64},"native_approved_ids":["one","two","three"],"promoted_at":time.time()-8*86400}
+            with patch.object(controller,"rotation_idle",return_value=True),patch.object(controller,"retirement_references",return_value=False),patch.object(controller,"ollama_cli") as remove:
+                with self.assertRaises(ValueError):controller.retire_previous(r,{"retire_previous":True})
+                remove.assert_not_called()
+            r["native_owned"][pin["name"]]=pin["digest"]
+            with patch.object(controller,"rotation_idle",return_value=True),patch.object(controller,"retirement_references",return_value=False),patch.object(controller,"ollama_cli",side_effect=lambda args,timeout:installed.pop(args[1])) as remove:
+                self.assertTrue(controller.retire_previous(r,{"retire_previous":True}))
+                remove.assert_called_once_with(["rm",pin["name"]],timeout=120)
+                self.assertIsNone(r["previous"])
+                self.assertEqual(r["retired"]["names"],[pin["name"]])
