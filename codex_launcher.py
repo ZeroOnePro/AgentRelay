@@ -3,7 +3,7 @@
 
 Install this exact reviewed file outside project/state roots. Its companion
 .json pins the absolute native Codex ELF binary and the one local Qwen model.
-Requires Linux bubblewrap, iproute2 and socat. No host HOME, credentials,
+Requires Linux bubblewrap, socat and curl. No host HOME, credentials,
 network namespace, project checkout, or arbitrary host sockets are mounted.
 """
 import hashlib
@@ -108,7 +108,7 @@ def main(argv):
     if work.parent!=session.parent or work.name!="work" or session.name!="session":raise ValueError("Expected task-owned sibling directories")
     args=argv[4:]
     if args.count("--model")!=1 or args[args.index("--model")+1]!=model or "--oss" not in args or "--local-provider" not in args or args[args.index("--local-provider")+1]!="ollama":raise ValueError("Pinned local inference only")
-    for tool in ("bwrap","ip","socat"):
+    for tool in ("bwrap","socat","curl"):
         if not shutil.which(tool,path="/usr/bin:/bin"):raise ValueError("Missing isolation dependency: "+tool)
     with tempfile.TemporaryDirectory(prefix="codex-relay-") as td:
         sock=Path(td)/"ollama.sock"
@@ -117,8 +117,8 @@ def main(argv):
         thread=threading.Thread(target=relay.serve_forever,daemon=True);thread.start()
         # No host network access; only the restricted Unix socket is mounted.
         # The inner relay listens on the private network namespace loopback.
-        inner='ip link set lo up || exit 125; socat TCP-LISTEN:11434,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/relay/ollama.sock & exec /opt/codex "$@"'
-        cmd=["/usr/bin/bwrap","--unshare-all","--die-with-parent","--cap-drop","ALL","--cap-add","CAP_NET_ADMIN","--clearenv",
+        inner='socat TCP-LISTEN:11434,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/relay/ollama.sock & relay_pid=$!; for i in $(seq 1 30); do if curl --noproxy "*" -fsS --max-time 1 http://127.0.0.1:11434/api/version >/dev/null 2>&1; then exec /opt/codex "$@"; fi; kill -0 "$relay_pid" 2>/dev/null || break; sleep 0.2; done; echo "Local Ollama relay readiness failed" >&2; exit 125'
+        cmd=["/usr/bin/bwrap","--unshare-all","--die-with-parent","--cap-drop","ALL","--clearenv",
              "--setenv","PATH","/usr/bin:/bin","--setenv","HOME","/home/worker","--setenv","CODEX_HOME","/home/worker/.codex",
              "--setenv","CODEX_OSS_BASE_URL","http://127.0.0.1:11434/v1","--setenv","OLLAMA_HOST","http://127.0.0.1:11434",
              "--setenv","LANG","C.UTF-8","--ro-bind","/usr","/usr"]
