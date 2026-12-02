@@ -149,6 +149,48 @@ class ControllerTests(unittest.TestCase):
 
 
 class NativeModelRotationTests(unittest.TestCase):
+    def test_registry_native_promotion_rollback_and_scheduler_claim(self):
+        from unittest.mock import MagicMock
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as d:
+            active={"name":"qwen:codex-ctx32k-"+"a"*16,"digest":"a"*64,"size":1000}
+            source={"name":"devstral:latest","digest":"b"*64,"size":1100}
+            candidate={"name":"devstral:codex-ctx32k-"+"b"*16,"digest":"c"*64,"size":1100}
+            installed={x["name"]:x for x in (active,source,candidate)}
+            cfg={'codex_backend':{'enabled':True},'model_agent':{'enabled':True,'provider':'ollama','model':active['name'],'model_digest':active['digest'],'num_ctx':32768,'auto_update':{'enabled':True,'native_rotation':True,'auto_promote':True}}}
+            names=[x[0] for x in s.MODEL_BENCH_CASES]
+            base={'version':'native-v1','passed':names,'total':len(names),'calls':len(names)+2,'resume':True,'seconds':100}
+            with patch.object(s,'STATE',Path(d)),patch.object(s,'CONFIG',cfg),patch.object(s,'AGENT_THREADS',{}),patch.object(s,'WORKFLOW_THREADS',{}),patch.object(s,'JOBS',{}),patch.object(s,'MODEL_UPDATING',False),patch.object(s,'model_installed',return_value=installed),patch.object(s,'model_api',return_value={}),patch.object(s,'model_manifest',return_value=source),patch.object(s,'model_resources',return_value=True),patch.object(s.CODEX,'verify_context',return_value={}),patch.object(s.CODEX,'managed_alias',return_value=candidate),patch.object(s.CODEX,'native_benchmark',side_effect=[base,{**base,'seconds':79}]):
+                claim=s.model_update_claim(source['name'])
+                self.assertTrue(s.MODEL_UPDATING)
+                with self.assertRaises(ValueError):s.model_update_claim(source['name'])
+                s.model_update_execute(*claim,source['name'])
+                self.assertFalse(s.MODEL_UPDATING)
+                self.assertEqual(s.model_status()['active']['digest'],candidate['digest'])
+                self.assertEqual(s.model_status()['previous']['digest'],active['digest'])
+                for _ in range(3):s.model_runtime_result({'provider':'ollama','model_digest':candidate['digest']},False)
+                self.assertEqual(s.model_status()['active']['digest'],active['digest'])
+                self.assertFalse(s.model_registry()['rollback_armed'])
+
+    def test_native_rotation_regression_retains_baseline(self):
+        from unittest.mock import MagicMock
+        with tempfile.TemporaryDirectory() as d:
+            active={"name":"qwen:codex-ctx32k-"+"a"*16,"digest":"a"*64,"size":1000}
+            source={"name":"devstral:latest","digest":"b"*64,"size":1100}
+            candidate={"name":"devstral:codex-ctx32k-"+"b"*16,"digest":"c"*64,"size":1100}
+            installed={x["name"]:x for x in (active,source,candidate)}
+            cfg={'codex_backend':{'enabled':True},'model_agent':{'enabled':True,'provider':'ollama','model':active['name'],'model_digest':active['digest'],'num_ctx':32768,'auto_update':{'enabled':True,'native_rotation':True,'auto_promote':True}}}
+            names=[x[0] for x in s.MODEL_BENCH_CASES]
+            base={'version':'native-v1','passed':names,'total':len(names),'calls':len(names)+2,'resume':True,'seconds':100}
+            with patch.object(s,'STATE',Path(d)),patch.object(s,'CONFIG',cfg),patch.object(s,'AGENT_THREADS',{'running':True}),patch.object(s,'WORKFLOW_THREADS',{}),patch.object(s,'JOBS',{}),patch.object(s,'MODEL_UPDATING',False),patch.object(s,'model_installed',return_value=installed),patch.object(s,'model_api',return_value={}),patch.object(s,'model_manifest',return_value=source),patch.object(s,'model_resources',return_value=True),patch.object(s.CODEX,'verify_context',return_value={}),patch.object(s.CODEX,'managed_alias',return_value=candidate),patch.object(s.CODEX,'native_benchmark',side_effect=[base,{**base,'passed':names[:-1],'seconds':20}]),patch.object(s.CODEX,'discard_rejected') as discard:
+                self.assertIsNone(s.model_update_claim())
+                s.AGENT_THREADS.clear()
+                claim=s.model_update_claim(source['name'])
+                s.model_update_execute(*claim,source['name'])
+                self.assertEqual(s.model_status()['active']['digest'],active['digest'])
+                self.assertIsNone(s.model_status()['previous'])
+                discard.assert_called_once()
+
     def test_quality_first_and_speed_gate(self):
         b={"version":"native-v1","passed":list("abcdefgh"),"total":8,"calls":10,"resume":True,"seconds":100}
         better={**b,"seconds":79}

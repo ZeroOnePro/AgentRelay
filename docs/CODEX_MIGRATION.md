@@ -1,4 +1,4 @@
-# Native Codex + local model migration (0.11.26)
+# Native Codex + local model migration (0.11.28)
  
 This candidate uses upstream Codex CLI for the agent loop. GPT authors structured work orders, reviews exact diffs and test evidence, and approves guarded writes. Qwen is the local inference model, not the final approval authority. No cloud fallback is configured.
 
@@ -20,7 +20,7 @@ In the server's local configuration, set codex_backend.enabled=true and set laun
 4. codex.approve only after independent review and acceptance; apply checks source drift and candidate digest.
 5. codex.cleanup is ownership-checked and idempotent. Successful workspaces are automatically removed; failed workspaces are retained for recovery unless explicitly discarded. Logs and session evidence are preserved.
 
-Legacy agent.start is disabled once codex_backend.enabled is true. Keep the legacy runtime and rollback package until actual local Codex inference, resume, cancellation, apply, cleanup and deployment rollback have been verified. Never delete unmerged branches or unrelated user work. This candidate is not evidence that production has been migrated.
+The redundant custom agent execution loop, direct cloud/local chat decision protocol, delegation, and legacy model benchmark implementation are removed from this release. agent.start and supervisor.submit accept an exact codex_order; task.execute persists the same order and waits in REVIEW_PENDING or CORRECTION_PENDING until GPT explicitly acts. Legacy records remain readable and verifiable; never replay an old agent plan automatically. Rollback uses the previous approved release, not a second active runtime. Do not delete unmerged branches, retained audit evidence, or unrelated user work.
 
 
 ## Automatic local model rotation

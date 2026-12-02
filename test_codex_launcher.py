@@ -32,6 +32,13 @@ class RelayTests(unittest.TestCase):
                 self.assertIn("--unshare-all",cmd)
                 self.assertIn("--cap-drop",cmd)
                 self.assertNotIn("--cap-add",cmd)
+                self.assertIn("--clearenv",cmd)
+                self.assertNotIn("--share-net",cmd)
+                self.assertNotIn(str(Path.home()),cmd)
+                mounts=[(cmd[i+1],cmd[i+2]) for i,x in enumerate(cmd[:-2]) if x=="--bind"]
+                self.assertEqual(mounts,[(str(session),"/home/worker/.codex"),(str(work),"/workspace")])
+                self.assertNotIn("OPENAI_API_KEY",cmd)
+                self.assertNotIn("8769",cmd)
                 shell=cmd[cmd.index("-c")+1]
                 self.assertNotIn("ip link",shell)
                 self.assertIn("/api/version",shell)
