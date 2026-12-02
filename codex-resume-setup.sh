@@ -85,8 +85,6 @@ elif [[ "$MAIN" != "$COMMIT" ]]; then
 fi
 cd "$RELEASE"
 RID=$(python3 deployment-supervisor.py --plan | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
-# Re-pin the exact reviewed deployment authority once.
-python3 deployment-supervisor.py --enable-auto-main "$COMMIT" "$RID"
 BACKUP="$CONFIG.before-codex.$(date +%s)"
 cp -p "$CONFIG" "$BACKUP"
 python3 - "$CONFIG" "$RUNTIME" <<'PY'
@@ -100,5 +98,7 @@ with os.fdopen(fd,"w") as f:
     json.dump(cfg,f,indent=2);f.flush();os.fsync(f.fileno())
 os.chmod(tmp,0o600);os.replace(tmp,path)
 PY
+# Configure before re-enabling the automatic deployment timer.
+python3 deployment-supervisor.py --enable-auto-main "$COMMIT" "$RID"
 python3 deployment-supervisor.py --approve-and-enqueue "$RID"
 printf '\nCODEX_LOCAL_SETUP_COMPLETE\nTARGET_VERSION: 0.11.25\nRELEASE_ID: %s\n' "$RID"
