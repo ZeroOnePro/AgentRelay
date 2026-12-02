@@ -80,11 +80,43 @@ release,repo=map(Path,sys.argv[1:3]); live_commit,failed=sys.argv[3:]
 ops=runpy.run_path(str(release/'deployment-supervisor.py'))
 state=ops['STATE']; install=ops['INSTALL']
 assert ops['services_ready'](), 'Live services not active'
-old_bytes=subprocess.check_output(['git','-C',str(repo),'show',live_commit+':server.py'])
-assert (install/'server.py').read_bytes()==old_bytes,'Installed server differs from previously verified version'
 with (state/'supervisor.lock').open('a') as outer, (state/'deployment-admission.lock').open('a') as gate:
     fcntl.flock(outer,fcntl.LOCK_EX|fcntl.LOCK_NB)
     fcntl.flock(gate,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    # A Git head may move independently of the last deployed artifact.
+    # Verify the installed runtime against its immutable, successful release
+    # receipt instead of guessing a Git revision from observed_head.
+    runtime=('server.py','probe.py','test_server.py','configure.py','requirements.txt','start-server.sh','start-tunnel.sh')
+    installed={n:ops['sha'](ops['bytes_for'](install/n)) for n in runtime}
+    verified=None
+    for path in sorted((state/'deploy-queue').glob('*.json'),reverse=True):
+        receipt=ops['record'](path)
+        rid=path.stem
+        if not ops['HEX'].fullmatch(rid) or receipt.get('id')!=rid or receipt.get('status')!='succeeded' or receipt.get('exit_code')!=0 or receipt.get('installed_version')!='0.11.25':
+            continue
+        archive=ops['release_path'](state,rid)
+        manifest=ops['record'](archive/'manifest.json')
+        hashes=manifest.get('files',{})
+        if not isinstance(hashes,dict) or not set(runtime)<=set(hashes):
+            continue
+        if manifest.get('id')!=rid or ops['sha'](json.dumps(hashes,sort_keys=True,separators=(',',':')).encode())!=rid:
+            continue
+        if any(hashes[n]!=installed[n] for n in runtime):
+            continue
+        # Validate every archive entry using the historical manifest schema,
+        # not the new release file list (which includes Codex modules).
+        if set(p.name for p in archive.iterdir())!=set(hashes)|{'manifest.json'}:
+            continue
+        if any(Path(n).name!=n or n in ('.','..') or not isinstance(h,str) or not ops['HEX'].fullmatch(h) for n,h in hashes.items()):
+            continue
+        if any(ops['sha'](ops['bytes_for'](archive/n))!=h for n,h in hashes.items()):
+            continue
+        verified=rid
+        break
+    if verified is None:
+        print('INSTALLED_RUNTIME_SHA256:',json.dumps(installed,sort_keys=True),flush=True)
+        raise RuntimeError('Installed runtime does not match any immutable successful v0.11.25 release; no drain or service changes made')
+    print('PASS: installed runtime matches successful approved release',verified,flush=True)
     marker=state/'deployment-drain.json'
     if marker.exists() or marker.is_symlink():
         assert not marker.is_symlink()
