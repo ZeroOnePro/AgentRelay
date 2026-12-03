@@ -23,6 +23,13 @@ In the server's local configuration, set codex_backend.enabled=true and set laun
 The redundant custom agent execution loop, direct cloud/local chat decision protocol, delegation, and legacy model benchmark implementation are removed from this release. agent.start and supervisor.submit accept an exact codex_order; task.execute persists the same order and waits in REVIEW_PENDING or CORRECTION_PENDING until GPT explicitly acts. Legacy records remain readable and verifiable; never replay an old agent plan automatically. Rollback uses the previous approved release, not a second active runtime. Do not delete unmerged branches, retained audit evidence, or unrelated user work.
 
 
+## Progress and native checkpoints (0.11.29)
+
+- The initial native tool-step and wall-clock windows can extend on a new approved-path fingerprint or a new passing declared check for that state. Reads, changing logs, and returns to a previously observed state do not earn extra time. Independent acceptance still runs against the exact candidate.
+- Each invocation including automatic continuations is capped at 1,000 tool steps and the lesser of three times the requested duration or 24 hours. No-progress, repeated-failure, cancellation, log, resource and permission stops remain in force.
+- A recognized native context failure can resume from the exact retained session and scoped files if no tool is unresolved. A completed failed turn with repeated failures may receive alternate-strategy guidance. There are at most two automatic continuations, and another continuation requires fresh progress. Server restart leaves interrupted records for reconciliation, and historical agents are never replayed.
+- Corrective resumes reject already-used guidance against the same scoped state. Independent checks with a recorded nonzero result are not rerun on the same candidate within the same work order. A scoped input change or a new reviewed work order is required.
+
 ## Automatic local model rotation
 
 The reviewed setup enables the existing local model-maintenance scheduler at a

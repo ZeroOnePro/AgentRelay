@@ -2,7 +2,7 @@
 
 **GPT Supervisor + Upstream Codex OSS + Local Ollama Inference**
 
-현재 운영 릴리스: **v0.11.28** (2026-12-03). 기존 자체 모델 실행 루프는 제거했다. GPT가 요구사항·설계·정확한 작업 지시·독립 테스트·후보 검토를 담당하고, 로컬 Codex가 격리된 작업 공간에서 구현한다. 모델 추론은 WSL loopback Ollama만 사용하며 클라우드 추론 fallback은 없다.
+이 소스의 릴리스: **v0.11.29**. 현재 운영 버전은 `server_info`로 확인한다. 기존 자체 모델 실행 루프는 제거했다. GPT가 요구사항·설계·정확한 작업 지시·독립 테스트·후보 검토를 담당하고, 로컬 Codex가 격리된 작업 공간에서 구현한다. 모델 추론은 WSL loopback Ollama만 사용하며 클라우드 추론 fallback은 없다.
 
 [Architecture](docs/ARCHITECTURE.md) · [Setup](docs/SETUP.md) · [Security](docs/SECURITY.md) · [Codex migration and validation](docs/CODEX_MIGRATION.md) · [Experiments](docs/EXPERIMENTS.md) · [AGENTS.md](AGENTS.md)
 

@@ -19,6 +19,12 @@ import codex_runtime
 import gpt_supervisor
 import task_finalizer
 
+AUTO_CONTINUATIONS = 2
+CONTINUATION_GUIDANCE = {
+    "context_exhausted": "Resume the existing task from the retained session and files. Verify the current scoped state, carry forward completed work, and finish only remaining requirements.",
+    "repeated_failure": "The previous strategy repeated the same failure on unchanged inputs. Use the retained evidence to choose a materially different approach. Do not rerun the failed operation without a verified change to its inputs or prerequisites.",
+}
+
 def tree(root):
     root=Path(root)
     if root.is_symlink() or not root.is_dir():raise ValueError("Missing candidate workspace")
@@ -105,9 +111,10 @@ class Controller:
         except (OSError,ValueError,KeyError) as exc:
             return {"ready":False,"reason":str(exc)[:300]}
 
-    def start(self,project,order,timeout_seconds,execution=None):
+    def start(self,project,order,timeout_seconds,execution=None,*,max_steps=None):
         s=self.s
-        s.agent_budget(1,timeout_seconds)
+        max_steps = s.AGENT_SLICE_STEPS if max_steps is None else max_steps
+        s.agent_budget(max_steps,timeout_seconds)
         canonical=gpt_supervisor.work_order(**order)
         spec=canonical["spec"];paths=list(spec["write_paths"])
         s.agent_exact_write_paths(project,paths)
@@ -135,7 +142,8 @@ class Controller:
                         raise ValueError("Write scope hash changed: "+path)
                 r={"id":aid,"project":project,"goal":spec["goal"],"acceptance":checks,"status":"running",
                    "backend":"codex_oss","work_order":canonical,"source_sha256":spec["source_sha256"],
-                   "max_steps":1,"deadline":time.time()+timeout_seconds,"jobs":[],"history":[],
+                   "max_steps":max_steps,"deadline":time.time()+timeout_seconds,
+                   "timeout_seconds":timeout_seconds,"jobs":[],"history":[],
                    "write_paths":paths,"required_outputs":spec["required_outputs"],"created_at":time.time(),
                    "cancel_requested":False,"changes":{},"metrics":{},"model_pin":{"provider":"ollama","model":cfg["model"],"model_digest":model_digest}}
                 if execution is not None:r["execution_task_id"]=task_id
@@ -149,6 +157,66 @@ class Controller:
                 task_finalizer.finalize(self.root(),aid,terminal="failed",export_verified=False,active_references=[],recovery_required=False,dry_run=False)
                 raise
 
+    def scoped_state(self, work, paths):
+        files = []
+        for name in paths:
+            path = Path(name)
+            try:
+                with self.s.broker_dir(work, path.parts[:-1]) as parent:
+                    fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+                    with os.fdopen(fd, "rb") as src:
+                        st = os.fstat(src.fileno())
+                        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > self.s.MAX_FILE:
+                            return None
+                        data = src.read(self.s.MAX_FILE + 1)
+                        if len(data) > self.s.MAX_FILE:
+                            return None
+                        files.append((name, hashlib.sha256(data).hexdigest()))
+            except FileNotFoundError:
+                files.append((name, "missing"))
+            except OSError:
+                return None
+        return gpt_supervisor.fingerprint(files)
+
+    def native_turn(self, record, work, session, prompt, budget, cancelled):
+        def save_session(sid):
+            if record.get("session_id") != sid:
+                record["session_id"] = sid
+                self.s.agent_persist(record)
+
+        previous_progress = -1
+        for attempt in range(AUTO_CONTINUATIONS + 1):
+            policy, cfg, digest = self.policy(record["project"], record["model_pin"])
+            if digest != record["model_pin"]["model_digest"]:
+                raise ValueError("Model pin changed")
+            result = codex_runtime.run(
+                policy, cfg["model"], work, session, prompt, budget.deadline, cancelled,
+                record.get("session_id"), not record["write_paths"], budget=budget, on_session=save_session,
+            )
+            record["runtime_result"] = result
+            if result.get("session_id"):
+                save_session(result["session_id"])
+            self.save_progress(record, budget)
+            reason = result["status"]
+            if (not result.get("safe_retry") or not record.get("session_id")
+                    or attempt == AUTO_CONTINUATIONS or cancelled() or budget.progress <= previous_progress):
+                return result
+            if budget.stop_reason(terminal=True):
+                return result
+            previous_progress = budget.progress
+            checkpoint = {"session_id": record["session_id"], "reason": reason, "log": result["log"],
+                          "candidate_scope_sha256": self.scoped_state(work, record["write_paths"]),
+                          "steps_used": budget.steps, "progress_events": budget.progress}
+            record["checkpoints"] = [*record.get("checkpoints", []), checkpoint][-12:]
+            self.s.agent_persist(record)
+            budget.repeated = False
+            prompt = CONTINUATION_GUIDANCE[reason]
+
+    def save_progress(self, record, budget):
+        record["native_progress"] = budget.report()
+        record["deadline"] = budget.deadline
+        self.s.agent_persist(record)
+
     def worker(self,aid,guidance=""):
         s=self.s;r=s.agent_status(aid);folder=self.root()/aid;w=folder/"work";session=folder/"session"
         try:
@@ -158,9 +226,11 @@ class Controller:
             prompt=gpt_supervisor.render(r["work_order"])
             if guidance:prompt+="\nGPT corrective instruction: "+guidance
             cancelled=lambda:s.agent_status(aid).get("cancel_requested",False)
-            result=codex_runtime.run(policy,cfg["model"],w,session,prompt,r["deadline"],cancelled,r.get("session_id"),not r["write_paths"])
-            r["runtime_result"]=result
-            if result.get("session_id"):r["session_id"]=result["session_id"]
+            budget = codex_runtime.ProgressBudget(
+                r["deadline"], r["timeout_seconds"], r["max_steps"], s.AGENT_MAX_SECONDS,
+                s.AGENT_MAX_STEPS, s.AGENT_STALL_STEPS, lambda: self.scoped_state(w, r["write_paths"]), r["acceptance"],
+            )
+            result = self.native_turn(r, w, session, prompt, budget, cancelled)
             if result["status"]!="succeeded":
                 if result["status"] in ("failed","timeout"):s.model_runtime_result(cfg,False)
                 r.update(status="cancelled" if result["status"]=="cancelled" else "blocked",summary="Codex turn "+result["status"]);return
@@ -178,17 +248,33 @@ class Controller:
             r.update(changes=changes,candidate_sha256=h)
             s.agent_persist(r)
             evidence=[]
+            failed = r.get("failed_candidates", {})
+            if h in failed:
+                r.update(status="blocked", summary="Unchanged candidate already failed independent acceptance",
+                         acceptance_job=failed[h])
+                return
             for argv in r["acceptance"]:
-                if cancelled() or time.time()>=r["deadline"]:raise InterruptedError("Acceptance interrupted")
-                job=s._codex_acceptance_job(r["project"],argv,w,h,aid,min(300,max(1,int(r["deadline"]-time.time()))))
+                reason = budget.stop_reason(acceptance=True)
+                if cancelled() or reason:
+                    raise InterruptedError("Acceptance interrupted: " + (reason or "cancelled"))
+                job = s._codex_acceptance_job(
+                    r["project"], argv, w, h, aid, min(300, max(1, int(budget.deadline - time.time()))),
+                )
                 r["jobs"].append(job["id"]);s.agent_persist(r)
                 while s.get_job_status(job["id"])["status"] not in s.TERMINAL:
-                    if cancelled() or time.time()>=r["deadline"]:s.cancel_job(job["id"])
+                    if cancelled() or budget.stop_reason(acceptance=True):
+                        s.cancel_job(job["id"])
                     time.sleep(.2)
                 state=s.get_job_status(job["id"])
                 if state["status"]!="succeeded" or state.get("candidate_sha256")!=h:
+                    if state["status"] == "failed" and state.get("exit_code") and state.get("candidate_sha256") == h:
+                        r["failed_candidates"] = failed | {h: job["id"]}
                     r.update(status="blocked",summary="Independent acceptance failed",acceptance_job=job["id"]);return
                 evidence.append({"argv":argv,"candidate_sha256":h,"status":"succeeded","exit_code":state["exit_code"],"job_id":job["id"]})
+                budget.advance()
+                self.save_progress(r, budget)
+            if cancelled() or time.time() >= budget.hard_deadline:
+                raise InterruptedError("Acceptance interrupted")
             r.update(status="review_pending",summary="Independent acceptance passed; GPT review required",test_evidence=evidence,acceptance_job=evidence[-1]["job_id"])
         except Exception as exc:
             r.update(status="blocked",summary="Codex controller: "+str(exc)[:400])
@@ -200,8 +286,10 @@ class Controller:
                 # is retained until an explicit no-recovery decision.
                 r["cleanup"]={"state":"retained","reason":"review or recovery required"};s.agent_save(r)
 
-    def resume(self,aid,guidance,timeout_seconds):
-        s=self.s;s.agent_budget(1,timeout_seconds)
+    def resume(self,aid,guidance,timeout_seconds,*,max_steps=None):
+        s=self.s
+        max_steps = s.AGENT_SLICE_STEPS if max_steps is None else max_steps
+        s.agent_budget(max_steps,timeout_seconds)
         if not isinstance(guidance,str) or not guidance.strip() or len(guidance)>8000:raise ValueError("Exact GPT corrective guidance required")
         with s.LOCK,s.deployment_admission():
             r=s.agent_status(aid)
@@ -213,8 +301,16 @@ class Controller:
             self.policy(r["project"],r["model_pin"])
             if r.get("review") is not None:raise ValueError("Interrupted source apply requires reconciliation")
             if r.get("resume_count",0)>=3:raise ValueError("Corrective resume limit; GPT must rescope")
-            r.update(status="running",cancel_requested=False,deadline=time.time()+timeout_seconds,resume_count=r.get("resume_count",0)+1)
-            for key in ("test_evidence","candidate_sha256","acceptance_job","review","cleanup","finished_at"):r.pop(key,None)
+            scope = self.scoped_state(self.root()/aid/"work", r["write_paths"])
+            strategy = gpt_supervisor.fingerprint([scope, " ".join(guidance.casefold().split())])
+            strategies = r.get("resume_strategies", [])
+            if strategy in strategies:
+                raise ValueError("Corrective strategy already attempted on unchanged scoped inputs")
+            r.update(status="running", cancel_requested=False, deadline=time.time()+timeout_seconds,
+                     timeout_seconds=timeout_seconds, max_steps=max_steps,
+                     resume_count=r.get("resume_count",0)+1, resume_strategies=[*strategies, strategy])
+            for key in ("test_evidence","candidate_sha256","acceptance_job","review","cleanup","finished_at",
+                        "runtime_result","native_progress"):r.pop(key,None)
             s.agent_save(r)
             t=threading.Thread(target=self.worker,args=(aid,guidance),daemon=True,name="codex-"+aid[:8])
             s.AGENT_THREADS[aid]=t;t.start();return r

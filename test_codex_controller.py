@@ -126,6 +126,87 @@ class ControllerTests(unittest.TestCase):
         self.controller.cancel(r['id'])
         self.assertEqual(self.controller.cleanup(r['id'],True)['state'],'cleaned')
 
+    def set_launcher(self, body):
+        self.launcher.write_text("#!/usr/bin/python3\n" + body)
+        s.CONFIG["codex_backend"]["launcher_sha256"] = hashlib.sha256(self.launcher.read_bytes()).hexdigest()
+
+    def test_context_checkpoint_resumes_exact_session_and_runs_acceptance(self):
+        self.set_launcher(r"""
+import json
+from pathlib import Path
+import sys
+sid = "12345678-1234-4234-8234-123456789abc"
+work = Path(sys.argv[1])
+print(json.dumps({"type": "thread.started", "thread_id": sid}))
+if "resume" not in sys.argv:
+    (work / "app.py").write_text("value = 2\n")
+    print(json.dumps({"type": "item.completed", "item": {"id": "edit", "type": "file_change"}}))
+    print(json.dumps({"type": "turn.failed", "error": {"message": "Context window exceeded"}}))
+    sys.exit(1)
+assert sys.argv[-3:-1] == ["resume", sid]
+assert "finish only remaining requirements" in sys.stdin.read()
+assert (work / "app.py").read_text() == "value = 2\n"
+print(json.dumps({"type": "turn.completed"}))
+""")
+        r = self.run_order(self.order())
+        self.assertEqual(r["status"], "review_pending", r)
+        self.assertEqual(len(r["checkpoints"]), 1)
+        checkpoint = r["checkpoints"][0]
+        self.assertEqual(checkpoint["session_id"], r["session_id"])
+        self.assertEqual(checkpoint["reason"], "context_exhausted")
+        self.assertEqual(checkpoint["progress_events"], 1)
+        self.assertTrue((self.controller.root()/r["id"]/"session"/checkpoint["log"]).is_file())
+        self.assertEqual(len(r["test_evidence"]), 1)
+        self.assertEqual((self.project/"app.py").read_text(), "value = 1\n")
+
+    def test_terminal_repeated_failure_switches_strategy(self):
+        self.set_launcher(r"""
+import json
+from pathlib import Path
+import sys
+sid = "12345678-1234-4234-8234-123456789abc"
+print(json.dumps({"type": "thread.started", "thread_id": sid}))
+if "resume" not in sys.argv:
+    for i, command in enumerate(("build", "compile", "check")):
+        item = {"id": str(i), "type": "command_execution", "command": command, "exit_code": 1,
+                "status": "failed", "aggregated_output": "Same deterministic failure"}
+        print(json.dumps({"type": "item.completed", "item": item}))
+    print(json.dumps({"type": "turn.failed", "error": {"message": "Worker stopped"}}))
+    sys.exit(1)
+assert "materially different approach" in sys.stdin.read()
+(Path(sys.argv[1]) / "app.py").write_text("value = 2\n")
+print(json.dumps({"type": "turn.completed"}))
+""")
+        r = self.run_order(self.order())
+        self.assertEqual(r["status"], "review_pending", r)
+        self.assertEqual([x["reason"] for x in r["checkpoints"]], ["repeated_failure"])
+        self.assertEqual(len(r["jobs"]), 1)
+
+    def test_context_failure_without_further_progress_stops_after_one_resume(self):
+        self.set_launcher("""
+import json
+import sys
+print(json.dumps({"type": "thread.started", "thread_id": "12345678-1234-4234-8234-123456789abc"}))
+print(json.dumps({"type": "turn.failed", "error": {"message": "Context length exceeded"}}))
+sys.exit(1)
+""")
+        r = self.run_order(self.order())
+        self.assertEqual(r["status"], "blocked", r)
+        self.assertEqual(r["runtime_result"]["status"], "context_exhausted")
+        self.assertEqual(len(r["checkpoints"]), 1)
+        self.assertEqual(r["jobs"], [])
+
+    def test_deterministic_acceptance_and_corrective_strategy_are_not_repeated(self):
+        r = self.run_order(self.order(3))
+        self.assertEqual(r["status"], "blocked")
+        self.controller.resume(r["id"], "Try the other strategy", 60)
+        self.join()
+        corrected = s.agent_status(r["id"])
+        self.assertEqual(corrected["jobs"], r["jobs"])
+        self.assertIn("Unchanged candidate", corrected["summary"])
+        with self.assertRaisesRegex(ValueError, "strategy already attempted"):
+            self.controller.resume(r["id"], " Try  the other strategy ", 60)
+
     def test_stale_review_denied(self):
         r=self.run_order(self.order())
         self.assertEqual(r['status'],'review_pending',r)

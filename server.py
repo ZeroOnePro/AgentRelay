@@ -222,7 +222,7 @@ def deployment_activity():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.28', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'dependency_automatic_preparation': {'npm_bundle_revision':NPM_BUNDLE_REVISION,'approved_manifest_repair':True,'new_manifests':'local project-directory opt-in','managers':['npm','pip']}, 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'codex_backend': {'configured': CONFIG.get('codex_backend',{}).get('enabled') is True, 'supervised_work_orders':True, 'requires_real_e2e':True,'legacy_runtime_removed':True}, 'agent_provider': CONFIG.get('model_agent',{}).get('provider') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.29', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'dependency_automatic_preparation': {'npm_bundle_revision':NPM_BUNDLE_REVISION,'approved_manifest_repair':True,'new_manifests':'local project-directory opt-in','managers':['npm','pip']}, 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'codex_backend': {'configured': CONFIG.get('codex_backend',{}).get('enabled') is True, 'supervised_work_orders':True, 'requires_real_e2e':True,'legacy_runtime_removed':True}, 'agent_provider': CONFIG.get('model_agent',{}).get('provider') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -622,7 +622,7 @@ def execution_dispatch(task):
     if plan['runner'] == 'workflow':
         workflow_create(project, goal, plan['workflow'], execution=reservation)
     elif plan.get('codex_order') is not None:
-        CODEX.start(project,plan['codex_order'],plan['timeout_seconds'],execution=reservation)
+        CODEX.start(project,plan['codex_order'],plan['timeout_seconds'],execution=reservation,max_steps=plan.get('max_steps'))
     else:
         execution_transition(task,'ESCALATED','Historical legacy agent plan requires a new GPT native work order; no automatic replay')
 
@@ -3758,7 +3758,7 @@ def agent_progress(r):
             'history_compacted':r.get('history_compacted',0),
             'repeated_operations':r.get('repeated_operations',0),
             'auto_advanced_reads':r.get('auto_advanced_reads',0),
-            'recovery_count':r.get('recovery_count',0)}
+            'recovery_count':r.get('recovery_count',0)}|r.get('native_progress',{})
 
 def agent_save(record):
     agent_compact_history(record)
@@ -3853,7 +3853,7 @@ def supervisor_submit(project: str,goal: str,acceptance: list[list[str]],write_p
         if write_paths is not None and (len(write_paths)!=len(paths) or set(write_paths)!=set(paths)):raise ValueError('Write scope differs from GPT work order')
         if required_outputs is not None and required_outputs!=spec['required_outputs']:raise ValueError('Outputs differ from GPT work order')
         route=supervisor_route(project,goal,paths,risks)
-        return {'routing':route,'agent':CODEX.start(project,spec,timeout_seconds)}
+        return {'routing':route,'agent':CODEX.start(project,spec,timeout_seconds,max_steps=max_steps)}
     route=supervisor_route(project,goal,write_paths,risks)
     required_outputs=agent_output_requirements(project,write_paths,required_outputs)
     if not isinstance(acceptance,list) or not 1<=len(acceptance)<=10 or len(json.dumps(acceptance).encode())>4000:raise ValueError('Bounded caller acceptance commands required')
@@ -3882,6 +3882,13 @@ def escalation_reason(r):
     if 'Required outputs missing' in summary:return 'missing_deliverables'
     if 'without source progress' in summary or 'No source progress' in summary:return 'no_progress'
     if 'Repeated identical' in summary or 'Repeated operation' in summary:return 'repeated_operation'
+    if r.get('backend')=='codex_oss':
+        native_reason=r.get('runtime_result',{}).get('status')
+        reasons={'repeated_failure':'repeated_operation','no_progress':'no_progress',
+                 'hard_time_limit':'budget_exhausted','hard_step_limit':'budget_exhausted','timeout':'budget_exhausted',
+                 'permission_denied':'local_authorization_required','log_limit':'resource_limit','resource_limit':'resource_limit',
+                 'context_exhausted':'context_recovery_exhausted'}
+        if native_reason in reasons:return reasons[native_reason]
     if 'budget' in summary.lower():return 'budget_exhausted'
     if 'deployment' in summary.lower() or 'restarted' in summary.lower():return 'runtime_interruption'
     if 'Agent execution stopped' in summary:return 'provider_or_runtime_error'
@@ -4118,7 +4125,7 @@ def agent_resume(agent_id: str,guidance: str,max_steps: int=AGENT_DEFAULT_STEPS,
     previous=agent_status(agent_id)
     if previous.get('backend')=='codex_oss':
         if write_paths is not None or required_outputs is not None:raise ValueError('New scope requires a new GPT work order')
-        return CODEX.resume(agent_id,guidance,timeout_seconds)
+        return CODEX.resume(agent_id,guidance,timeout_seconds,max_steps=max_steps)
     raise ValueError('Historical legacy agent cannot resume; GPT must review current source and issue a new structured Codex work order')
 
 
