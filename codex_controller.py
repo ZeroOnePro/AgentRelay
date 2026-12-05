@@ -98,11 +98,15 @@ class Controller:
         if r["exit_code"]!=0 or not re.fullmatch(r"[a-f0-9]{40,64}",h):raise ValueError("Exact Git revision unavailable")
         return h
 
-    def baseline(self,project):
+    def baseline(self,project,*,include_files=False):
         self.s.project_root(project)
         with tempfile.TemporaryDirectory(dir=self.root(),prefix=".baseline-") as d:
             w=Path(d)/"work";self.copy(project,w)
-            return {"revision":self.revision(project),"source_sha256":tree_hash(w)}
+            if not include_files:
+                return {"revision":self.revision(project),"source_sha256":tree_hash(w)}
+            files = tree(w)
+            return {"revision":self.revision(project),"source_sha256":gpt_supervisor.fingerprint(files),
+                    "files":{path: info["sha256"] for path, info in files.items() if info["kind"] == "file"}}
 
     def readiness(self,project):
         try:
@@ -328,7 +332,7 @@ class Controller:
         if hashlib.sha256(data).hexdigest()!=r["changes"][path]["after"]:raise ValueError("Candidate file changed")
         return {"path":path,"sha256":r["changes"][path]["after"],"text":data.decode("utf-8")}
 
-    def approve(self,aid,reviewed_sha256,review_notes):
+    def approve(self,aid,reviewed_sha256,review_notes,*,actor=None):
         s=self.s
         with s.LOCK,s.deployment_admission():
             r=s.agent_status(aid)
@@ -352,19 +356,22 @@ class Controller:
                 changes.append({"path":p,"expected_sha256":c["before"],"text":data.decode("utf-8")})
             # Persist intent before applying; interruption must be reconciled,
             # never automatically replayed or represented as success.
+            if actor is not None:
+                s.audit("codex_review_authorized", actor=actor, agent_id=aid, candidate_sha256=reviewed_sha256)
             r.update(status="applying",review=approval);s.agent_save(r)
             try:
                 if changes:s.apply_changes(r["project"],changes)
                 for p,c in r["changes"].items():
                     if s.read_file(r["project"],p)["sha256"]!=c["after"]:raise ValueError("Applied source mismatch")
-                r.update(status="succeeded",summary="GPT approved exact candidate and source applied",finished_at=time.time(),cleanup={"state":"cleanup_pending"});s.agent_save(r)
+                r.update(status="succeeded",summary=("Operator" if actor else "GPT")+" approved exact candidate and source applied",finished_at=time.time(),cleanup={"state":"cleanup_pending"});s.agent_save(r)
             except Exception:
                 r.update(status="interrupted",summary="Source application requires reconciliation");s.agent_save(r);raise
             try:
                 r["cleanup"]=task_finalizer.finalize(self.root(),aid,terminal="succeeded",export_verified=True,active_references=[],recovery_required=False,dry_run=False)
             except (OSError,ValueError,RuntimeError) as exc:r["cleanup"]={"state":"cleanup_pending","reason":str(exc)[:300]}
             s.agent_save(r)
-            try:self.record_native_approval(r)
+            try:
+                if actor is None:self.record_native_approval(r)
             except (OSError,ValueError,KeyError) as exc:s.audit("native_model_approval_record_failed",agent_id=aid,error=str(exc)[:120])
             return r
 

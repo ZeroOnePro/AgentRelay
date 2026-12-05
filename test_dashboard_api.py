@@ -84,10 +84,10 @@ class DashboardHTTPTests(unittest.TestCase):
         codes = [self.client.post("/api/v1/login", json={"token": "wrong"}).status_code for _ in range(6)]
         self.assertEqual(codes, [401] * 5 + [429])
 
-    def test_session_and_logout_do_not_expose_command_routes(self):
+    def test_session_and_logout_guard_command_routes(self):
         self.login()
         self.assertTrue(self.client.get("/api/v1/session").json()["csrf_token"])
-        self.assertEqual(self.client.post("/api/v1/tasks", json={}).status_code, 405)
+        self.assertEqual(self.client.post("/api/v1/tasks", json={}).status_code, 403)
         self.assertEqual(self.client.post("/api/v1/logout").status_code, 200)
         self.assertEqual(self.client.get("/api/v1/session").status_code, 401)
 

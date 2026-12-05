@@ -2,6 +2,7 @@
 import concurrent.futures
 import contextlib
 from contextvars import ContextVar
+from functools import wraps
 import logging
 import hashlib
 import errno
@@ -536,6 +537,16 @@ def get_task(task_id: str):
     return task
 
 
+@wraps(get_task)
+def public_task_status(task_id: str):
+    """Read persistent task checklist and job evidence after a reconnect; no commands are replayed."""
+    record = get_task(task_id)
+    execution = record.get('execution', {})
+    if 'web' in execution.get('plan', {}):
+        execution['plan'].pop('web')
+    return record
+
+
 def create_task(project: str, goal: str, steps: list[str]):
     """Persist an explicit acceptance checklist for a multi-step development task."""
     project_root(project)
@@ -660,11 +671,26 @@ def execute_task(project: str, goal: str, idempotency_key: str, runner: str, acc
                  write_paths: list[str]=None, risks: list[str]=None, max_steps: int=24,
                  timeout_seconds: int=900, task_id: str='', wait_for_user: str='', codex_order: dict=None):
     """Persist and schedule an executable task, or explicitly attach execution to a legacy checklist."""
+    return _execute_task(**locals())
+
+
+class TaskIdempotencyConflict(ValueError):
+    """A persisted request already owns the key."""
+
+
+def _execute_task(project: str, goal: str, idempotency_key: str, runner: str, acceptance: list[list[str]]=None,
+                 workflow: list[dict]=None, acceptance_steps: list[str]=None, outputs: list[dict]=None,
+                 write_paths: list[str]=None, risks: list[str]=None, max_steps: int=24,
+                 timeout_seconds: int=900, task_id: str='', wait_for_user: str='', codex_order: dict=None, *, web=None):
     project_root(project)
     if not goal.strip() or len(goal) > 2000 or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,100}', idempotency_key):
         raise ValueError('Invalid goal or idempotency key')
     digest_input = json.dumps([project, idempotency_key], ensure_ascii=False).encode()
-    request_id = hashlib.sha256(b'task-execution\0' + digest_input).hexdigest()
+    namespace = b'task-execution\0'
+    if web is not None:
+        namespace = b'web-task-execution\0'
+        digest_input = idempotency_key.encode()
+    request_id = hashlib.sha256(namespace + digest_input).hexdigest()
     task_id = task_id or request_id[:32]
     payload = [runner, acceptance or [], workflow or [], acceptance_steps or [], outputs or [],
                write_paths or [], risks or [], max_steps, timeout_seconds]
@@ -674,11 +700,13 @@ def execute_task(project: str, goal: str, idempotency_key: str, runner: str, acc
         payload.append(canonical)
     serialized = json.dumps([goal, *payload], ensure_ascii=False, sort_keys=True).encode()
     serialized = json.dumps([serialized.decode(), wait_for_user], ensure_ascii=False).encode()
+    if web is not None:
+        serialized = json.dumps([serialized.decode(), web], sort_keys=True).encode()
     if len(serialized) > 48_000 or len(wait_for_user) > 500:
         raise ValueError('Execution specification too large')
     spec_hash = hashlib.sha256(serialized).hexdigest()
     with LOCK:
-        for current in execution_records(project):
+        for current in (() if web is not None else execution_records(project)):
             current_execution = current['execution']
             if current_execution['request_id'] == request_id:
                 if current['id'] != task_id or current_execution['spec_hash'] != spec_hash:
@@ -686,6 +714,11 @@ def execute_task(project: str, goal: str, idempotency_key: str, runner: str, acc
                 return execution_view(current)
         if task_path(task_id).exists():
             task = get_task(task_id)
+            if web is not None:
+                execution = task.get('execution', {})
+                if execution.get('request_id') == request_id and execution.get('spec_hash') == spec_hash:
+                    return execution_view(task)
+                raise TaskIdempotencyConflict('Idempotency key already bound to another execution specification')
             if task['project'] != project or task['goal'] != goal or 'execution' in task:
                 raise ValueError('Existing task does not match this execution request')
         else:
@@ -695,6 +728,8 @@ def execute_task(project: str, goal: str, idempotency_key: str, runner: str, acc
                     'steps': [{'description': 'Run caller-defined acceptance gates',
                                'status': 'pending', 'job_ids': [], 'note': ''}]}
         plan = execution_plan(project, *payload)
+        if web is not None:
+            plan['web'] = {k: v for k, v in web.items() if k != 'request_hash'}
         now = time.time()
         task['execution'] = {'request_id': request_id, 'spec_hash': spec_hash, 'plan': plan,
                              'attempt': 1, 'history': [], 'state': 'CREATED', 'reason': '',
@@ -981,7 +1016,7 @@ def execution_handoff(task_id):
         raise ValueError('Executable task already resolved')
     return {'task_id': task_id, 'project': task['project'], 'goal': task['goal'], 'state': e['state'],
             'reason': e['reason'], 'job_ids': e.get('job_ids', []), 'agent_id': e.get('agent_id'),
-            'workflow_id': e.get('workflow_id'), 'plan': e['plan'], 'events': e['events'],
+            'workflow_id': e.get('workflow_id'), 'plan': {k:v for k,v in e['plan'].items() if k != 'web'}, 'events': e['events'],
             'automatic_gpt_callback': False}
 
 
@@ -6372,7 +6407,7 @@ def capability_registry():
         'dependency.request':request_dependency_bundle,'dependency.status':get_dependency_bundle_status,
         'dependency.run':run_with_dependencies,
         'workflow.start':workflow_start,'workflow.retry':workflow_retry,'workflow.status':workflow_get,'workflow.list':workflow_list,'workflow.cancel':workflow_cancel,
-        'task.create':create_task,'task.status':get_task,'task.update':update_task,
+        'task.create':create_task,'task.status':public_task_status,'task.update':update_task,
         'task.execute':execute_task,'task.executions':list_task_executions,
         'task.cancel_execution':cancel_task_execution,'task.resume_execution':resume_task_execution,
         'web.check':run_web_check,'web.e2e':web_e2e,'web.runtime_check':runtime_check_browser,'deployment.request':request_deployment,'deployment.status':get_deployment_status,'deployment.auto_status':deployment_auto_status,'deployment.activity':deployment_activity,
@@ -6500,10 +6535,13 @@ if __name__ == '__main__':
     from mcp.server.fastmcp import FastMCP
     mcp = FastMCP('WSL Dev Harness', host='127.0.0.1', port=port, stateless_http=True, json_response=True)
     for tool in (server_info,list_projects,list_files,read_file,write_file,git_inspect,run_command,get_job_status,get_job_logs,cancel_job,delete_file,move_file,inspect_artifact,export_artifact,search_code,apply_changes,run_pipeline,continue_job,list_jobs,read_job_file,apply_job_changes,make_directory,git_commit_branch,run_terminal,terminal_write,terminal_resize,run_batch,wait_jobs,request_docker_build,get_docker_build_status,create_project,project_profile,run_project_action,create_task,get_task,update_task,run_web_check,run_with_dependencies,request_dependency_bundle,get_dependency_bundle_status,request_deployment,get_deployment_status,capability_catalog,invoke_capability):
+        tool_name = tool.__name__
+        if tool is get_task:
+            tool = public_task_status
         if DASHBOARD_EVENTS is not None:
             from dashboard_events import mcp_tool
             tool = mcp_tool(tool)
-        mcp.tool()(tool)
+        mcp.tool(name=tool_name)(tool)
     listener = None
     try:
         if web_port is not None:

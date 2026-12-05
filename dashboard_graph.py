@@ -1,5 +1,8 @@
 """Build dashboard snapshots from existing Harness records."""
 
+import hashlib
+import json
+
 STATE = {
     "CREATED": "queued", "PLANNING": "queued", "QUEUED": "queued",
     "RUNNING": "running", "VERIFYING": "running", "REVIEW_PENDING": "review_pending",
@@ -68,6 +71,7 @@ class Snapshots:
         e = task.get("execution", {})
         plan = e.get("plan", {})
         runner = plan.get("runner")
+        web = plan.get("web", {})
         state = e.get("state")
         if state is None:
             statuses = {step["status"] for step in task["steps"]}
@@ -76,8 +80,9 @@ class Snapshots:
         map_state(state)
         return {
             "id": task["id"], "project": task["project"], "goal": task["goal"], "state": state, "runner": runner,
-            "harness": "codex_oss" if runner == "agent" else None, "model": (child or {}).get("model_pin", {}).get("model"),
-            "route_reason": None, "origin": None, "created_at": task["created_at"],
+            "harness": web.get("harness", "codex_oss" if runner == "agent" else None),
+            "model": (child or {}).get("model_pin", {}).get("model"),
+            "route_reason": web.get("route_reason"), "origin": web.get("origin"), "created_at": task["created_at"],
             "updated_at": task.get("updated_at", task["created_at"]),
         }
 
@@ -117,7 +122,10 @@ class Snapshots:
         status = summary["state"]
         ui_state = "waiting_user" if status == "BLOCKED" and e.get("wait_for_user") else map_state(status)
         runner, model = summary["runner"], summary["model"]
-        items = self.acceptance_items(task, child, plan)
+        workflow_steps = child.get("steps")
+        if runner == "workflow" and workflow_steps is None:
+            workflow_steps = self.h.workflow_plan(task["project"], plan["workflow"])
+        items = self.acceptance_items(task, child, plan, workflow_steps)
         check = {"items": items, "total": len(items), "passed": sum(item["state"] == "succeeded" for item in items)}
         nodes = [node("origin", "origin", "succeeded", 0), node("work_order", "work_order", "succeeded", 1)]
         edges = [edge("origin", "work_order")]
@@ -127,18 +135,19 @@ class Snapshots:
             nodes += extra
             edges += links
         elif runner == "workflow":
-            steps, links = self.workflow_nodes(child.get("steps", plan["workflow"]))
+            steps, links = self.workflow_nodes(workflow_steps)
             nodes += steps
             edges += links
         else:
             nodes += [node("acceptance", "acceptance", ui_state, 2)]
             edges += [edge("work_order", "acceptance")]
         return {
-            "task": summary, "state_version": self.journal.last_state_seq(task_id, last_seq), "last_seq": last_seq,
+            "task": summary, "state_version": state_version(task, child), "last_seq": last_seq,
+            "last_state_seq": self.journal.last_state_seq(task_id, last_seq),
             "acceptance": check, "candidate": candidate, "local_approvals": [], "nodes": nodes, "edges": edges,
         }
 
-    def acceptance_items(self, task, child, plan):
+    def acceptance_items(self, task, child, plan, workflow_steps):
         if plan.get("runner") == "agent":
             by_index = child.get("test_evidence", ())
             result = []
@@ -148,7 +157,7 @@ class Snapshots:
                                "job_id": item.get("job_id"), "exit_code": item.get("exit_code")})
             return result
         if plan.get("runner") == "workflow":
-            by_id = {step["id"]: step for step in child.get("steps", plan["workflow"])}
+            by_id = {step["id"]: step for step in workflow_steps}
             return [
                 {"index": i, "argv": step["commands"], "state": map_state(step["status"]),
                  "job_id": step.get("job_id"), "exit_code": step.get("exit_code")}
@@ -205,3 +214,13 @@ class Snapshots:
                 edges.extend(edge(dep, key) for dep in parents or ["work_order"])
                 del remaining[key]
         return nodes, edges
+
+def state_version(task, child):
+    """Independent of notification delivery and checked under the Harness lock."""
+    execution = task.get("execution", {})
+    worker_fields = ("id", "status", "cancel_requested", "candidate_sha256",
+                     "resume_count", "retry_of", "review", "session_id")
+    version = [task["id"], task["revision"], execution.get("attempt"), execution.get("state"),
+               execution.get("cancel_requested"), {field: child.get(field) for field in worker_fields}]
+    encoded = json.dumps(version, sort_keys=True, ensure_ascii=True).encode()
+    return hashlib.sha256(encoded).hexdigest()

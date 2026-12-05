@@ -1,6 +1,7 @@
 """Loopback-only dashboard auth, snapshots, and event streaming."""
 
 import asyncio
+import hmac
 import json
 from pathlib import Path
 from queue import Empty
@@ -15,6 +16,7 @@ from starlette.staticfiles import StaticFiles
 import uvicorn
 
 from dashboard_auth import COOKIE, Sessions, TTL
+from dashboard_commands import CommandError, Commands
 from dashboard_graph import Snapshots
 
 PING = 15
@@ -42,6 +44,7 @@ def error(status, message):
 def build_app(harness, journal, state, static_dir, port):
     sessions = Sessions(state)
     snapshots = Snapshots(harness, journal)
+    commands = Commands(harness, snapshots)
     allowed_host = f"127.0.0.1:{port}"
 
     async def security(request, call_next):
@@ -49,7 +52,8 @@ def build_app(harness, journal, state, static_dir, port):
             response = error(400, "Invalid dashboard host")
         elif (request.url.path.startswith("/api/") and request.url.path != "/api/v1/login"
               and not (session := await asyncio.to_thread(sessions.get, request.cookies.get(COOKIE)))):
-            response = error(401, "Session required")
+            protected_write = request.method == "POST" and request.url.path.startswith("/api/v1/tasks")
+            response = error(403 if protected_write else 401, "Session required")
         else:
             if request.url.path.startswith("/api/") and request.url.path != "/api/v1/login":
                 request.state.session = session
@@ -137,6 +141,39 @@ def build_app(harness, journal, state, static_dir, port):
     def candidate_file(request):
         return JSONResponse(snapshots.candidate_file(request.path_params["task_id"], request.query_params.get("path", "")))
 
+    def baseline(request):
+        return JSONResponse(commands.baseline(request.path_params["project"]))
+
+    async def mutation_body(request):
+        expected_origin = f"{request.url.scheme}://{allowed_host}"
+        csrf = request.headers.get("x-csrf-token", "")
+        if (request.headers.get("origin") != expected_origin
+                or not hmac.compare_digest(csrf.encode(), request.state.session["csrf_token"].encode())):
+            raise CommandError(403, "Valid Origin and CSRF token required")
+        data = bytearray()
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > 65_536:
+                raise CommandError(413, "Request too large")
+            data.extend(chunk)
+        try:
+            payload = json.loads(data)
+        except (ValueError, UnicodeError) as exc:
+            raise CommandError(400, "Invalid JSON body") from exc
+        if not isinstance(payload, dict):
+            raise CommandError(400, "Expected a JSON object")
+        return payload
+
+    async def create_task(request):
+        payload = await mutation_body(request)
+        key = request.headers.get("idempotency-key")
+        if not key:
+            raise CommandError(400, "Idempotency-Key required")
+        return JSONResponse(await asyncio.to_thread(commands.create, payload, key), status_code=202)
+
+    async def task_command(request):
+        payload = await mutation_body(request)
+        return JSONResponse(await asyncio.to_thread(commands.run, request.path_params["task_id"], payload))
+
     async def events(request):
         task_id = request.query_params.get("task_id")
         if not task_id:
@@ -175,6 +212,12 @@ def build_app(harness, journal, state, static_dir, port):
         return StreamingResponse(stream(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
+    def command_error(_request, exc):
+        detail = {"error": str(exc)}
+        if exc.snapshot is not None:
+            detail["snapshot"] = exc.snapshot
+        return JSONResponse(detail, status_code=exc.status)
+
     def invalid(_request, _error):
         return error(400, "Invalid or unavailable dashboard resource")
 
@@ -185,7 +228,10 @@ def build_app(harness, journal, state, static_dir, port):
         Route("/api/v1/login", login, methods=["POST"]), Route("/api/v1/session", session),
         Route("/api/v1/logout", logout, methods=["POST"]), Route("/api/v1/health", health),
         Route("/api/v1/projects", projects), Route("/api/v1/agents", agents),
-        Route("/api/v1/tasks", tasks), Route("/api/v1/tasks/{task_id}", task),
+        Route("/api/v1/projects/{project}/baseline", baseline),
+        Route("/api/v1/tasks", tasks), Route("/api/v1/tasks", create_task, methods=["POST"]),
+        Route("/api/v1/tasks/{task_id}", task),
+        Route("/api/v1/tasks/{task_id}/commands", task_command, methods=["POST"]),
         Route("/api/v1/tasks/{task_id}/logs", logs),
         Route("/api/v1/tasks/{task_id}/candidate/file", candidate_file),
         Route("/api/v1/events", events),
@@ -194,7 +240,7 @@ def build_app(harness, journal, state, static_dir, port):
     if static_dir.is_dir():
         files = StaticFiles(directory=static_dir, html=True)
         routes += [Mount("/static", app=files), Mount("/", app=files)]
-    app = Starlette(routes=routes, exception_handlers={ValueError: invalid, KeyError: invalid_state})
+    app = Starlette(routes=routes, exception_handlers={CommandError: command_error, ValueError: invalid, KeyError: invalid_state})
     app.add_middleware(BaseHTTPMiddleware, dispatch=security)
     return app
 
