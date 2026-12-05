@@ -129,10 +129,18 @@ export function drawFlow(container, snapshot, selected, select) {
     status.append(stateLabel(node.state));
     if (node.kind === "acceptance") status.append(` · ${acceptance.passed}/${acceptance.total}`);
     const meta = el("div", "flow-meta");
-    const timer = el("span", "", elapsed(node));
-    timer.dataset.elapsed = node.id;
-    meta.append(timer, [node.harness, node.model].filter(Boolean).join(" · "));
-    if (node.job_ids.length > 1) meta.append(` · 작업 ${node.job_ids.length}개`);
+    if (node.started_at) {
+      const timer = el("span", "flow-timer", elapsed(node));
+      timer.dataset.elapsed = node.id;
+      meta.append(timer);
+    }
+    const modelName = [node.harness === "codex_oss" ? "Codex OSS" : node.harness, node.model].filter(Boolean).join(" · ");
+    if (modelName) {
+      const modelLabel = el("span", "flow-model", modelName);
+      modelLabel.title = modelName;
+      meta.append(modelLabel);
+    }
+    if (node.job_ids.length > 1) meta.append(el("span", "", `작업 ${node.job_ids.length}개`));
     const copy = el("button", "copy-id mono", node.id.slice(0, 14));
     copy.type = "button";
     copy.title = node.id;
@@ -146,4 +154,72 @@ export function drawFlow(container, snapshot, selected, select) {
   }
   container.replaceChildren(stage);
   if (focused) buttons.get(focused)?.focus({ preventScroll: true });
+}
+
+
+export function drawTopology(container) {
+  const figure = el("figure", "topology");
+  const diagram = svg("svg", {
+    viewBox: "0 0 324 586", role: "img", "aria-labelledby": "topology-title topology-description",
+  });
+  const title = svg("title", { id: "topology-title" });
+  title.textContent = "WSL Dev Harness MCP 연결 구조";
+  const details = svg("desc", { id: "topology-description" });
+  details.textContent = "ChatGPT에서 Secure MCP Tunnel을 거쳐 로컬 MCP 서버에 연결합니다. " +
+    "Cloudflare와 Tailscale 경로는 참고 구성입니다. 세 경로는 권한, 도구, 프로젝트 정책과 감사를 거칩니다.";
+  const defs = svg("defs", {});
+  for (const [id, color] of [["confirmed", "#74dbcd"], ["reference", "#a9a0cf"], ["shared", "#9fa5d0"]]) {
+    const marker = svg("marker", { id: "topology-" + id, viewBox: "0 0 10 10", refX: 9, refY: 5,
+      markerWidth: 6, markerHeight: 6, orient: "auto" });
+    marker.append(svg("path", { d: "M0 0L10 5L0 10Z", fill: color }));
+    defs.append(marker);
+  }
+  diagram.append(title, details, defs);
+  const routes = [
+    { x: 6, client: ["ChatGPT"], gateway: ["OpenAI", "Secure MCP", "Tunnel"], style: "confirmed" },
+    { x: 115, client: ["Claude /", "Gemini"], gateway: ["Cloudflare", "Access JWT"], style: "reference" },
+    { x: 224, client: ["Muse"], gateway: ["Tailscale", "Serve", "Bearer token"], style: "reference" },
+  ];
+  function line(path, style) {
+    diagram.append(svg("path", { d: path, class: "topology-edge " + style, "marker-end": "url(#topology-" + style + ")" }));
+  }
+  function card(x, y, width, height, labels, style, caption) {
+    const group = svg("g", { class: "topology-node " + style });
+    group.append(svg("rect", { x, y, width, height, rx: 10 }));
+    labels.forEach((label, index) => {
+      const text = svg("text", { x: x + width / 2, y: y + (labels.length === 1 && !caption ? height / 2 + 4 : labels.length === 3 ? 17 + 14 * index : 22 + 15 * index),
+        "text-anchor": "middle" });
+      text.textContent = label;
+      group.append(text);
+    });
+    if (caption) {
+      const text = svg("text", { x: x + width / 2, y: y + height - 9, "text-anchor": "middle", class: "topology-caption" });
+      text.textContent = caption;
+      group.append(text);
+    }
+    diagram.append(group);
+  }
+  const y = 218;
+  const layers = [
+    ["Loopback MCP 서버", "127.0.0.1:8769/mcp"],
+    ["도구 인증과 컨텍스트 확인", "등록된 호출 · 프로젝트 식별"],
+    ["공유 도구와 프로젝트 정책", "권한 검사 · 실행 · 감사 기록"],
+    ["등록된 프로젝트와 기기", "WSL 작업 공간 · 승인된 로컬 기기"],
+  ];
+  routes.forEach(({ x, style }) => {
+    const mid = x + 47;
+    const landing = style === "confirmed" ? 119 : x === 115 ? 162 : 205;
+    line(`M${mid},57 V86`, style);
+    line(`M${mid},145 V170 Q${mid},183 ${(mid + landing) / 2},183 Q${landing},183 ${landing},198 V218`, style);
+  });
+  layers.slice(1).forEach((_, index) => line(`M162,${y + 89 * index + 61} V${y + 89 * (index + 1)}`, "shared"));
+  routes.forEach(({ x, client, gateway, style }) => {
+    card(x, 5, 94, 52, client, style);
+    card(x, 86, 94, 59, gateway, style);
+  });
+  layers.forEach(([label, detail], index) => card(47, y + 89 * index, 230, 61, [label], "shared", detail));
+  const caption = el("figcaption", "topology-legend");
+  caption.append(el("span", "confirmed", "운영 경로"), el("span", "reference", "참고 구성 · 미확인"));
+  figure.append(caption, diagram);
+  container.replaceChildren(figure);
 }

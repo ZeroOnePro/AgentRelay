@@ -95,6 +95,7 @@ class Snapshots:
                if include_steps else {}),
             "harness": web.get("harness", "codex_oss" if runner == "agent" else None),
             "model": (child or {}).get("model_pin", {}).get("model"),
+            "planner": web.get("planner"), "execution_reason": e.get("reason"),
             "route_reason": web.get("route_reason"), "origin": web.get("origin"), "created_at": task["created_at"],
             "updated_at": task.get("updated_at", task["created_at"]),
         }
@@ -149,6 +150,8 @@ class Snapshots:
         items = self.acceptance_items(task, child, plan, workflow_steps)
         check = {"items": items, "total": len(items), "passed": sum(item["state"] == "succeeded" for item in items)}
         nodes = [node("origin", "origin", "succeeded", 0), node("work_order", "work_order", "succeeded", 1)]
+        if summary["planner"] == "gpt":
+            nodes[1].update(title="GPT 작업 지시", harness="GPT")
         edges = [edge("origin", "work_order")]
         candidate = None
         if runner == "agent":

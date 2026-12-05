@@ -70,8 +70,9 @@ export function createInspector(root, command) {
       ["담당 작업", task.goal], ["작업 ID", task.id, true],
       ["노드", currentNode?.title], ["상태", stateLabel(currentNode?.state || task.state)],
       ["시작", date(currentNode?.started_at)], ["종료", date(currentNode?.ended_at)],
-      ["실행기", currentNode?.harness || task.harness], ["모델", currentNode?.model || task.model],
-      ["선정 사유", task.route_reason],
+      ["작업 지시", task.planner === "gpt" ? "GPT" : null],
+      ["실행기", task.harness], ["실행 모델", currentNode?.model || task.model],
+      ["선정 사유", task.route_reason], ["현재 사유", task.execution_reason],
     ]));
     const jobs = currentNode?.job_ids || [];
     if (!jobs.length) return;

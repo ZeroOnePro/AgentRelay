@@ -55,22 +55,17 @@ print(json.dumps({"type": "turn.completed"}), flush=True)
         check_job = "a" * 32
         fixture.jobs[check_job] = {"project": "Demo", "status": "succeeded"}
         server.update_task(checklist["id"], checklist["revision"], 0, "passed", [check_job], "")
-        def classify(path, body, timeout):
-            assert path == "/api/generate" and timeout == 75
-            data = json.loads(body["prompt"])
+        def classify(schema, system, data):
             if "file_candidates" in data:
                 assert "app.py" in data["file_candidates"]
-                return {"response": json.dumps({"paths": ["app.py"]})}
-            message = data["latest"]
-            return {"response": json.dumps({
-                "action": "remaining" if message == "남은 작업 말해봐" else "execute",
-                "instruction": "" if message == "남은 작업 말해봐" else message,
-                "reason": "프로젝트 변경 요청",
-                "difficulty": "small", "intent": "edit",
-            })}
-        model_api = patch.object(server, "model_api", side_effect=classify)
-        model_api.start()
-        fixture.addCleanup(model_api.stop)
+                return {"paths": ["app.py"]}
+            return {
+                "action": "execute", "instruction": data["latest"], "reason": "프로젝트 변경 요청",
+                "difficulty": "small", "intent": "edit", "steps": ["app.py의 value를 2로 바꾼다."],
+            }
+        gpt = patch("dashboard_commands.Chat.gpt_generate", side_effect=classify)
+        gpt.start()
+        fixture.addCleanup(gpt.stop)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]

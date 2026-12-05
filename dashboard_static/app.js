@@ -1,5 +1,5 @@
 import { closeEvents, el, request, session, subscribe, taskPath } from "./api.js";
-import { drawFlow, elapsed, mobile, stateLabel } from "./flow.js";
+import { drawTopology, drawFlow, elapsed, mobile, stateLabel } from "./flow.js";
 import { createInspector } from "./inspector.js";
 
 const $ = id => document.getElementById(id);
@@ -7,6 +7,7 @@ const activeStates = new Set(["created", "planning", "pending", "queued", "runni
 const state = { projects: [], project: null, tasks: [], id: null, snapshot: null, node: null, next: null, messages: [] };
 let listEpoch = 0, taskEpoch = 0, authEpoch = 0, notice, refreshAfter, renderedFlow, renderedMessages;
 let snapshotRequest = 0;
+let flowMode = "run";
 let chatEpoch = 0, chatBusy = false, conversation = [], flowNotice = "", draft = null;
 const inspector = createInspector($("inspector"), command);
 function button(text, action, className) {
@@ -163,8 +164,9 @@ function render() {
   }
   inspector.update(snap, state.node);
   $("flow-chat-status").textContent = flowNotice;
-  $("flow-chat-status").hidden = !flowNotice;
-  $("flow").hidden = !snap && Boolean(flowNotice);
+  $("flow-chat-status").hidden = flowMode !== "run" || !flowNotice;
+  $("flow").hidden = flowMode !== "run" || !snap && Boolean(flowNotice);
+  $("topology").hidden = flowMode !== "topology";
   const messages = conversation.length ? [...conversation]
     : [...(snap ? [{ text: snap.task.goal }] : []), ...state.messages];
   const isEmpty = !messages.length;
@@ -239,11 +241,16 @@ function planCard(plan) {
   const card = el("section", "chat-plan");
   const size = { small: "작은 작업", medium: "중간 작업", large: "큰 작업" }[plan.difficulty];
   card.append(el("h3", "", plan.draft.goal),
-    el("p", "muted", [plan.name, size, plan.reason].filter(Boolean).join(" · ")));
+    el("p", "muted", [plan.planner + " 지시", plan.name + " 실행", size, plan.reason].filter(Boolean).join(" · ")));
   const paths = plan.draft.write_paths.map(item => item.path);
   const scope = el("p", "", paths.length ? "수정 범위 " : "파일 변경 없이 확인합니다.");
   for (const path of paths) scope.append(el("code", "", path));
   card.append(scope);
+  const instructions = el("details", "gpt-plan-steps");
+  const steps = el("ol", "chat-check-plan");
+  for (const step of plan.draft.steps) steps.append(el("li", "", step));
+  instructions.append(el("summary", "", "GPT 작업 지시 보기"), steps);
+  card.append(instructions);
   const checks = el("ul", "chat-check-plan");
   for (const check of plan.verification) checks.append(el("li", "", check));
   card.append(el("h3", "", "자동 검증"), checks);
@@ -291,7 +298,6 @@ async function executeDraft(plan) {
 const proceed = /^(?:(?:응|그래|좋아)[ ,]*|(?:그대로|이어서|계속) )*(?:진행해(?:줘|라|요)?|실행해(?:줘|라|요)?|시작해(?:줘|라|요)?|계속해(?:줘|라|요)?|진행|실행|go ahead|run it)[.!? ]*$/i;
 const abandon = /^(?:이 |현재 )?(?:작업 |계획 )?(?:취소|취소해(?:줘|라|요)?|중지|그만)[.!? ]*$/i;
 const reviewRequest = /^(?:변경 검토|후보 검토|승인해(?:줘|라|요)?|후보 승인)[.!? ]*$/i;
-const correction = /^(?:수정 지시|수정할 내용|이렇게 고쳐)\s*[:：]\s*(.+)$/is;
 
 function openReview() {
   if (mobile.matches) view("inspector");
@@ -354,16 +360,11 @@ async function sendChat(event) {
     render();
     return;
   }
-  const change = message.match(correction);
-  if (change) {
-    await chatCommand("resume", { instruction: change[1].trim() });
-    return;
-  }
   draft = null;
   chatWorking(true);
   flowNotice = "요청을 분류하고 있습니다.";
   openDesktopFlow();
-  const waiting = { system: true, text: "로컬 모델이 지시를 확인하고 있습니다…" };
+  const waiting = { system: true, text: "지시를 확인하고 있습니다…" };
   conversation.push(waiting);
   render();
   try {
@@ -373,6 +374,9 @@ async function sendChat(event) {
       flowNotice = result.clarification ? "추가 설명을 기다리고 있습니다."
         : "조회 완료 · 일치하는 기록은 채팅에 표시됩니다.";
       conversation.push({ answer: true, text: result.text, tasks: result.tasks, activity: result.activity });
+    } else if (result.kind === "correction" && state.id === result.task_id) {
+      conversation.push({ answer: true, text: "GPT가 수정 지시를 정리해 기존 작업으로 보냅니다." });
+      await chatCommand("resume", { instruction: result.instruction });
     } else if (result.ready) {
       draft = { ...result, key: crypto.randomUUID() };
       conversation = conversation.filter(entry => entry !== waiting);
@@ -404,6 +408,12 @@ function applySnapshot(next) {
   if (previous && next.last_seq < previous.last_seq) return;
   state.snapshot = next;
   const outcome = next.task.state.toLowerCase();
+  if ((!previous || previous.task.state !== next.task.state) && outcome === "correction_pending" && next.task.execution_reason) {
+    const reason = next.task.execution_reason.replace(/^GPT corrective agent\.resume required:\s*/, "");
+    const entry = { answer: true, text: "수정 지시 대기 · " + reason };
+    if (conversation.length) conversation.push(entry);
+    else state.messages.push(entry);
+  }
   if (previous && previous.task.state !== next.task.state && ["succeeded", "failed", "cancelled", "interrupted"].includes(outcome)) {
     const result = stateLabel(next.task.state).textContent.trim();
     const counts = next.acceptance.total ? ` · 검증 ${next.acceptance.passed}/${next.acceptance.total} 통과` : "";
@@ -574,7 +584,17 @@ document.addEventListener("keydown", event => {
 });
 $("new-task").addEventListener("click", () => { newTask(); $("chat-input").focus(); });
 $("mobile-nav").addEventListener("click", event => { if (event.target.dataset.view) view(event.target.dataset.view); });
+function selectFlowMode(mode) {
+  flowMode = mode;
+  $("show-run-flow").setAttribute("aria-pressed", String(mode === "run"));
+  $("show-topology").setAttribute("aria-pressed", String(mode === "topology"));
+  render();
+}
+drawTopology($("topology"));
+$("show-run-flow").addEventListener("click", () => selectFlowMode("run"));
+$("show-topology").addEventListener("click", () => selectFlowMode("topology"));
 function openDesktopFlow() {
+  if (flowMode !== "run") selectFlowMode("run");
   if (!mobile.matches && $("view-flow").getAttribute("aria-pressed") !== "true") $("view-flow").click();
 }
 $("flow-toggle").addEventListener("click", () => $("view-flow").click());

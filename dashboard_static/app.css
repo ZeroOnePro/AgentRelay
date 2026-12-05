@@ -283,3 +283,29 @@ pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px; b
   .chat-composer, .composer { margin-bottom: max(8px, env(safe-area-inset-bottom)); }
   .chat-submit { min-height: 44px; }
 }
+
+.flow-node { grid-template-rows: auto auto minmax(0, 1fr) auto; min-width: 0; }
+.flow-node > button:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.flow-meta { display: flex; align-items: center; flex-wrap: nowrap; white-space: nowrap; min-width: 0; overflow: hidden; }
+.flow-model { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.flow-timer { flex-shrink: 0; }
+.gpt-plan-steps { margin-block: 6px 9px; }
+
+.flow-view-switch { display: flex; gap: 4px; margin: 0 12px 11px; padding: 3px; background: #171a27; border: 1px solid var(--line); border-radius: 9px; }
+.flow-view-switch button { flex: 1; border: 1px solid transparent; background: transparent; color: var(--muted); font-size: 12px; }
+.flow-view-switch button[aria-pressed=true] { border-color: #494260; background: #302a44; color: #f0eaff; }
+.topology-scroll { padding: 5px 10px 13px; }
+.topology { margin: 0 auto; max-width: 350px; }
+.topology svg { display: block; width: 100%; height: auto; font-family: system-ui, sans-serif; }
+.topology-node rect { fill: #242739; stroke: #474d68; stroke-width: 1.3; }
+.topology-node.confirmed rect { fill: #203534; stroke: #63bfae; }
+.topology-node.reference rect { fill: #29263a; stroke: #787093; }
+.topology-node text { fill: #eeebfa; font-size: 11.5px; font-weight: 650; }
+.topology-node.shared text { font-size: 13px; }
+.topology-node .topology-caption { fill: #b8bdd5; font-size: 10.5px; font-weight: 400; }
+.topology-edge { fill: none; stroke: #9fa5d0; stroke-width: 1.7; }
+.topology-edge.confirmed { stroke: #74dbcd; }
+.topology-edge.reference { stroke: #a9a0cf; stroke-dasharray: 4 3; }
+.topology-legend { display: flex; justify-content: center; flex-wrap: wrap; gap: 6px 12px; padding: 0 4px 10px; color: var(--muted); font-size: 11px; }
+.topology-legend span::before { display: inline-block; width: 15px; border-top: 2px solid #74dbcd; margin-right: 5px; vertical-align: middle; content: ""; }
+.topology-legend .reference::before { border-top: 2px dashed #a9a0cf; }

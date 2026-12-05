@@ -76,6 +76,8 @@ for (const [name, viewport] of cases) {
     }
     const body = (await submitted).postDataJSON();
     assert.equal(body.goal, "Set value to 2");
+    assert.match(body.plan_id, /^[A-Za-z0-9_-]{32}$/);
+    assert.deepEqual(body.steps, ["app.py의 value를 2로 바꾼다."]);
     assert.equal(body.write_paths[0].path, "app.py");
     assert.equal(Object.hasOwn(body, "acceptance"), false);
     await page.locator("#connection[data-state=online]").waitFor();
@@ -87,7 +89,21 @@ for (const [name, viewport] of cases) {
     await page.locator(".flow-node[data-state=running]").getByRole("button", { name: "Codex", exact: true }).waitFor();
     await page.locator("#top-task [data-state=review_pending]").waitFor();
     assert.equal(await page.locator(".flow-node[data-state=review_pending]").count() >= 1, true);
+    await page.getByRole("button", { name: "GPT 작업 지시", exact: true }).waitFor();
+    await page.getByRole("button", { name: "연결 구조", exact: true }).click();
+    const topology = page.getByRole("img", { name: "WSL Dev Harness MCP 연결 구조" });
+    await topology.waitFor();
+    assert.equal(await topology.locator(".topology-edge.reference").count(), 4);
+    if (process.env.DASHBOARD_VISUAL_DIR) {
+      await page.screenshot({ path: path.join(process.env.DASHBOARD_VISUAL_DIR, name + "-topology.png") });
+    }
+    await page.getByRole("button", { name: "작업 흐름", exact: true }).click();
     const agent = page.getByRole("button", { name: "Codex", exact: true });
+    const card = agent.locator("..");
+    await card.locator(".flow-model").evaluate(node => { node.textContent = "Codex OSS · qwen3.6:codex-ctx32k-6f7983cafbe272cb"; });
+    const outer = await card.boundingBox();
+    const copy = await card.locator(".copy-id").boundingBox();
+    assert.ok(copy.y + copy.height <= outer.y + outer.height, "the copy button stays inside a card with a long model name");
     await agent.focus();
     await agent.press("ArrowDown");
     assert.notEqual(await page.evaluate(() => document.activeElement.textContent), "Codex");

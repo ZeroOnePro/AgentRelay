@@ -76,6 +76,24 @@ class DashboardCommandTests(unittest.TestCase):
         self.assertEqual(snapshot["acceptance"]["passed"], 1)
         self.assertEqual(snapshot["acceptance"]["items"][0]["argv"][0], "python3")
 
+    def test_gpt_provenance_requires_the_unchanged_registered_plan(self):
+        def generate(_schema, _system, _prompt):
+            return {"action": "execute", "intent": "edit", "difficulty": "small",
+                    "instruction": "Set app.py to 2", "reason": "Single-file edit", "steps": ["Set the value in app.py."]}
+        with patch("dashboard_commands.Chat.gpt_generate", side_effect=generate):
+            chat = self.client.post("/api/v1/chat", headers=self.headers,
+                                    json={"project": "Demo", "message": "Set app.py to 2"})
+        self.assertEqual(chat.status_code, 200, chat.text)
+        draft = chat.json()["draft"]
+        self.assertEqual(self.create(draft | {"goal": "changed"}).status_code, 409)
+        created = self.create(draft)
+        self.assertEqual(created.status_code, 202, created.text)
+        task = self.snapshot(created.json()["task_id"])
+        self.assertEqual(task["task"]["planner"], "gpt")
+        self.assertIn("GPT 작업 지시", [node["title"] for node in task["nodes"]])
+        self.assertEqual(self.create(draft, self.headers | {"Idempotency-Key": "other-key"}).status_code, 409)
+        self.assertEqual(self.create(draft).status_code, 202)
+
     def test_no_known_verification_returns_a_clear_error(self):
         body = self.body()
         del body["acceptance"]

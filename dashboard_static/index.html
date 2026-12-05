@@ -60,8 +60,13 @@
       <aside class="right-panel" aria-label="작업 플로우와 상세">
         <section class="flow-panel" id="flow-panel" aria-labelledby="flow-title">
           <header class="panel-head"><h2 id="flow-title">실행 플로우</h2><button id="flow-toggle" type="button" aria-label="플로우 닫기">닫기</button></header>
+          <div class="flow-view-switch" aria-label="그래프 종류">
+            <button type="button" id="show-run-flow" aria-pressed="true">작업 흐름</button>
+            <button type="button" id="show-topology" aria-pressed="false">연결 구조</button>
+          </div>
           <p id="flow-chat-status" class="flow-chat-status" role="status" hidden></p>
           <div id="flow" class="flow-scroll" tabindex="0" aria-label="플로우 그래프"></div>
+          <div id="topology" class="flow-scroll topology-scroll" tabindex="0" aria-label="MCP 연결 구조" hidden></div>
         </section>
         <section id="inspector" class="inspector" aria-label="상세"></section>
       </aside>
