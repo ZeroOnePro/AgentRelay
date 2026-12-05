@@ -56,7 +56,7 @@ print(json.dumps({"type": "turn.completed"}), flush=True)
         fixture.jobs[check_job] = {"project": "Demo", "status": "succeeded"}
         server.update_task(checklist["id"], checklist["revision"], 0, "passed", [check_job], "")
         def classify(path, body, timeout):
-            assert path == "/api/generate" and timeout == 45
+            assert path == "/api/generate" and timeout == 75
             data = json.loads(body["prompt"])
             if "file_candidates" in data:
                 assert "app.py" in data["file_candidates"]
