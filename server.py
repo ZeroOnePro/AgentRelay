@@ -359,7 +359,7 @@ def deployment_activity():
 
 def server_info():
     """Return actual local harness capabilities and sandbox availability."""
-    return {'name': 'wsl-dev-harness', 'version': '0.11.29', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'dependency_automatic_preparation': {'npm_bundle_revision':NPM_BUNDLE_REVISION,'approved_manifest_repair':True,'new_manifests':'local project-directory opt-in','managers':['npm','pip']}, 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'codex_backend': {'configured': CONFIG.get('codex_backend',{}).get('enabled') is True, 'supervised_work_orders':True, 'requires_real_e2e':True,'legacy_runtime_removed':True}, 'agent_provider': CONFIG.get('model_agent',{}).get('provider') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
+    return {'name': 'wsl-dev-harness', 'version': '0.11.30', 'projects': list(project_names()), 'max_parallel_jobs': WORKERS, 'queue_limit': WORKERS * 4, 'sandbox_binary_present': bool(shutil.which('bwrap')), 'artifact_export_configured': bool(CONFIG.get('export_directory')), 'java_runtime_projects':[p for p in project_names() if PROJECT_CONFIG.get(p,{}).get('java_runtime',False)], 'job_mode': 'isolated disposable snapshot; no network; no host shell', 'persistent_job_index': True, 'interactive_sandbox_terminal': True, 'dynamic_admission': True, 'approved_input_hashes': True, 'reviewed_java_source_policy': 'local opt-in; exact hash; snapshot only', 'dynamic_projects': True, 'stack_detection': True, 'dependency_bundles': ['pip','npm'], 'dependency_automatic_preparation': {'npm_bundle_revision':NPM_BUNDLE_REVISION,'approved_manifest_repair':True,'new_manifests':'local project-directory opt-in','managers':['npm','pip']}, 'persistent_tasks': True, 'executable_tasks': True, 'isolated_web_check': True, 'deployment_drain': True, 'deployment_draining': (STATE/'deployment-drain.json').exists(), 'deployment_policy': 'trusted main auto-deploy (local opt-in)' if deployment_auto_status()['enabled'] else 'exact locally approved release only', 'deployment_activity': True, 'capability_contract': 1, 'durable_workflows': True, 'runtime_profiles': True, 'independent_model_agent': agent_available(), 'agent_implementation': True, 'agent_limits': {'max_steps':AGENT_MAX_STEPS,'max_seconds':AGENT_MAX_SECONDS,'slice_steps':AGENT_SLICE_STEPS,'default_steps':AGENT_DEFAULT_STEPS,'default_seconds':AGENT_DEFAULT_SECONDS,'stall_steps':AGENT_STALL_STEPS}, 'supervisor_escalation': True, 'host_operation_broker':True,'host_broker': True, 'ios_device_broker': True, 'ios_document_diagnostics': True, 'ios_install_broker': True, 'ios_apple_session_provider': True, 'gradle_cache_refresh': True, 'git_remote_broker': True, 'host_input_broker': True, 'attachment_upload': {'enabled': True, 'max_bytes':UPLOAD_MAX, 'chunk_bytes':UPLOAD_CHUNK, 'location':'private state inbox'}, 'context_retrieval': True, 'automatic_model_management': model_update_policy() is not None, 'codex_backend': {'configured': CONFIG.get('codex_backend',{}).get('enabled') is True, 'supervised_work_orders':True, 'requires_real_e2e':True,'legacy_runtime_removed':True}, 'agent_provider': CONFIG.get('model_agent',{}).get('provider') if isinstance(CONFIG.get('model_agent',{}),dict) else None}
 
 
 def list_projects():
@@ -1936,6 +1936,194 @@ def write_file(project: str, path: str, text: str, expected_sha256: str):
             with p.open('xb') as f: f.write(data)
         audit('write_file', project=project, path=path, sha256=digest(data))
     return {'path': path, 'sha256': digest(data), 'bytes': len(data)}
+
+
+
+# Attachment inbox: data-only, outside source repositories and job snapshots.
+UPLOAD_MAX = 32 * 1024 * 1024
+UPLOAD_CHUNK = 192 * 1024
+UPLOAD_QUOTA = 256 * 1024 * 1024
+UPLOAD_SESSIONS = 64
+UPLOAD_TTL = 24 * 3600
+UPLOAD_SUFFIXES = {'.jpeg','.jpg','.png','.webp','.heic','.heif','.gif','.avif','.pdf','.zip','.tar','.gz','.json','.txt','.csv','.xlsx','.docx','.pptx','.mp4','.mov','.wav','.mp3','.bin'}
+UPLOAD_LOCK = threading.RLock()
+
+
+def upload_private_dir(p):
+    p.mkdir(mode=0o700, exist_ok=True)
+    info=p.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode & 0o077:
+        raise ValueError('Unsafe attachment inbox directory')
+    return p
+
+
+def upload_root():
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return upload_private_dir(STATE/'attachments')
+
+
+def upload_name(name):
+    if not isinstance(name,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}',name) or '..' in name or 'secret' in name.lower() or not allowed(name) or Path(name).suffix.lower() not in UPLOAD_SUFFIXES:
+        raise ValueError('Invalid attachment filename or extension')
+    return name
+
+
+def upload_regular(p):
+    info=p.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_nlink!=1 or info.st_mode & 0o077:
+        raise ValueError('Unsafe attachment file')
+    return info
+
+
+def upload_record(d):
+    p=d/'manifest.json'
+    info=upload_regular(p)
+    if info.st_size>4096:raise ValueError('Invalid upload manifest')
+    r=json.loads(p.read_text(encoding='utf-8'))
+    upload_name(r['filename'])
+    if r['id']!=d.name or r['project']!=d.parent.name or not 1<=r['size']<=UPLOAD_MAX or not re.fullmatch(r'[a-f0-9]{64}',r['sha256']):
+        raise ValueError('Invalid upload manifest')
+    return r
+
+
+def upload_save(d,r):
+    fd,tmp=tempfile.mkstemp(prefix='.manifest-',dir=d)
+    try:
+        with os.fdopen(fd,'w',encoding='utf-8') as f:
+            json.dump(r,f,separators=(',',':'));f.flush();os.fsync(f.fileno())
+        os.replace(tmp,d/'manifest.json')
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+
+
+def upload_lookup(project, upload_id):
+    project_root(project)
+    if not isinstance(upload_id,str) or not re.fullmatch(r'[a-f0-9]{32}',upload_id):
+        raise ValueError('Invalid upload ID')
+    root=upload_root()
+    d=root/project/upload_id
+    for path in (d.parent,d):
+        if not path.exists() or path.is_symlink():
+            raise ValueError('Upload not found')
+        upload_private_dir(path)
+    return d,upload_record(d)
+
+
+def upload_progress(d,r):
+    final=d/('file-'+r['filename'])
+    partial=d/'payload.part'
+    if final.exists() or final.is_symlink():
+        info=upload_regular(final)
+        if partial.exists() or partial.is_symlink() or info.st_size!=r['size']:
+            raise ValueError('Inconsistent completed upload')
+        return {'upload_id':r['id'],'project':r['project'],'filename':r['filename'],'size':r['size'],'received':info.st_size,'sha256':r['sha256'],'status':'complete','path':str(final)}
+    size=upload_regular(partial).st_size
+    if size>r['size']:raise ValueError('Invalid partial upload size')
+    return {'upload_id':r['id'],'project':r['project'],'filename':r['filename'],'size':r['size'],'received':size,'sha256':r['sha256'],'status':'receiving','chunk_bytes':UPLOAD_CHUNK}
+
+
+def upload_budget(root):
+    count=total=0
+    for project in root.iterdir():
+        if project.is_symlink() or not project.is_dir():raise ValueError('Unsafe attachment inbox')
+        upload_private_dir(project)
+        for d in project.iterdir():
+            if d.is_symlink() or not d.is_dir() or not re.fullmatch(r'[a-f0-9]{32}',d.name):
+                raise ValueError('Unsafe attachment session')
+            upload_private_dir(d)
+            r=upload_record(d)
+            status=upload_progress(d,r)
+            if status['status']=='receiving' and time.time()-r['created']>UPLOAD_TTL:
+                shutil.rmtree(d);continue
+            count+=1;total+=r['size']
+    return count,total
+
+
+def upload_begin(project: str, filename: str, size: int, sha256: str):
+    """Reserve a data-only upload outside the project repository; no execution."""
+    project_root(project);upload_name(filename)
+    if type(size) is not int or not 1<=size<=UPLOAD_MAX or not re.fullmatch(r'[a-f0-9]{64}',sha256):
+        raise ValueError('Invalid size or SHA256')
+    with UPLOAD_LOCK:
+        root=upload_root()
+        count,total=upload_budget(root)
+        if count>=UPLOAD_SESSIONS or total+size>UPLOAD_QUOTA:raise ValueError('Attachment inbox quota exceeded')
+        parent=upload_private_dir(root/project)
+        uid=uuid.uuid4().hex
+        d=upload_private_dir(parent/uid)
+        r={'id':uid,'project':project,'filename':filename,'size':size,'sha256':sha256,'created':time.time()}
+        try:
+            fd=os.open(d/'payload.part',os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+            os.close(fd);upload_save(d,r)
+        except BaseException:
+            shutil.rmtree(d);raise
+        audit('upload.begin',project=project,upload_id=uid,bytes=size,sha256=sha256)
+        return upload_progress(d,r)
+
+
+def upload_chunk(project: str, upload_id: str, offset: int, data_base64: str):
+    """Append a strict Base64 chunk; identical retries at prior offsets are safe."""
+    import base64
+    import binascii
+    if type(offset) is not int or offset<0 or not data_base64 or len(data_base64)>4*((UPLOAD_CHUNK+2)//3):
+        raise ValueError('Invalid attachment chunk')
+    try:
+        data=base64.b64decode(data_base64,validate=True)
+    except (ValueError,binascii.Error):
+        raise ValueError('Invalid Base64 attachment chunk') from None
+    if not 1<=len(data)<=UPLOAD_CHUNK:raise ValueError('Attachment chunk too large')
+    with UPLOAD_LOCK:
+        d,r=upload_lookup(project,upload_id)
+        progress=upload_progress(d,r)
+        if progress['status']!='receiving':raise ValueError('Upload already complete')
+        received=progress['received']
+        if offset>received or offset+len(data)>r['size'] or (offset<received and offset+len(data)>received):
+            raise ValueError('Unexpected chunk offset or length')
+        fd=os.open(d/'payload.part',os.O_RDWR|os.O_NOFOLLOW)
+        with os.fdopen(fd,'r+b') as f:
+            if os.fstat(f.fileno()).st_size!=received:raise ValueError('Partial upload changed')
+            f.seek(offset)
+            if offset<received:
+                if f.read(len(data))!=data:raise ValueError('Conflicting chunk retry')
+            else:
+                f.write(data);f.flush();os.fsync(f.fileno())
+        return upload_progress(d,r)
+
+
+def upload_status(project: str, upload_id: str):
+    """Read upload receipt and committed byte offset, without returning file data."""
+    with UPLOAD_LOCK:
+        d,r=upload_lookup(project,upload_id)
+        return upload_progress(d,r)
+
+
+def upload_complete(project: str, upload_id: str):
+    """Verify exact length and SHA256, then publish a private non-executable file."""
+    with UPLOAD_LOCK:
+        d,r=upload_lookup(project,upload_id)
+        progress=upload_progress(d,r)
+        if progress['received']!=r['size']:raise ValueError('Incomplete attachment')
+        path=d/('file-'+r['filename']) if progress['status']=='complete' else d/'payload.part'
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+        with os.fdopen(fd,'rb') as f:
+            h=hashlib.file_digest(f,'sha256').hexdigest()
+        if h!=r['sha256']:raise ValueError('Attachment SHA256 mismatch')
+        if progress['status']=='receiving':
+            # Unique session directory, no caller-controlled destination or overwrite.
+            os.rename(path,d/('file-'+r['filename']))
+            audit('upload.complete',project=project,upload_id=upload_id,bytes=r['size'],sha256=h)
+        return upload_progress(d,r)
+
+
+def upload_abort(project: str, upload_id: str):
+    """Discard one incomplete upload. Completed files require local removal."""
+    with UPLOAD_LOCK:
+        d,r=upload_lookup(project,upload_id)
+        if upload_progress(d,r)['status']!='receiving':raise ValueError('Cannot abort completed attachment')
+        shutil.rmtree(d)
+        audit('upload.abort',project=project,upload_id=upload_id)
+        return {'upload_id':upload_id,'status':'aborted'}
+
 
 
 def git_inspect(project: str, mode: str = 'status'):
@@ -6414,6 +6602,7 @@ def capability_registry():
         'job.run':run_command,'job.pipeline':run_pipeline,'job.batch':run_batch,'job.status':get_job_status,'job.logs':get_job_logs,
         'job.wait':wait_jobs,'job.cancel':cancel_job,'job.continue':continue_job,
         'file.list':list_files,'file.read':read_file,'file.write':write_file,'file.search':search_code,
+        'file.upload.begin':upload_begin,'file.upload.chunk':upload_chunk,'file.upload.status':upload_status,'file.upload.complete':upload_complete,'file.upload.abort':upload_abort,
         'file.apply':apply_changes,'file.mkdir':make_directory,'file.delete':delete_file,'file.move':move_file,
         'job.file':read_job_file,'job.apply':apply_job_changes,'git.inspect':git_inspect,'git.commit':git_commit_branch,
         'artifact.inspect':inspect_artifact,'artifact.export':export_artifact,

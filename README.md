@@ -249,3 +249,35 @@ Dependency preparation runs from the deployed server.py runtime, not a separate 
 
 ### Dependency retry (v0.11.22)
 Identical failed or interrupted requests create a new request ID with retry lineage; active and ready requests remain deduplicated. Three failures per exact manifest and current bundle revision require local review. Automatic preparation still requires a configured local scope or an older ready npm bundle with identical manifest hashes. No failed record is deleted.
+
+
+## Private binary attachment inbox (0.11.30)
+
+The existing authenticated MCP connection exposes five typed capabilities through
+`invoke_capability`; no extra listener, host shell, credential, or tool-catalog
+refresh is needed.
+
+| Capability | Arguments |
+|---|---|
+| `file.upload.begin` | project, filename, size (bytes), sha256 (lowercase hex) |
+| `file.upload.chunk` | project, upload_id, offset (decoded byte offset), data_base64 |
+| `file.upload.status` | project, upload_id |
+| `file.upload.complete` | project, upload_id |
+| `file.upload.abort` | project, upload_id (incomplete sessions only) |
+
+A client that can read the original file bytes hashes them, reserves a session,
+sends up to 192 KiB of decoded data per chunk in order, and verifies the complete
+receipt. A lost chunk response can be retried at the same offset with identical
+data; status gives the committed offset. Each file is limited to 32 MiB, the
+inbox to 256 MiB reserved bytes and 64 sessions across projects. Incomplete
+sessions older than 24 hours are reclaimed at the next reservation. Completed
+files remain until removed locally. Filenames must be ASCII safe basenames with
+a permitted data-file extension. The inbox is under
+`$DEV_HARNESS_STATE/attachments/<project>/<upload_id>/file-<filename>`
+(default state: `~/.local/state/wsl-dev-harness`). Directories are private,
+files mode 0600, and completion checks length and SHA-256 before publishing.
+Files are not placed in source trees, Git commits, or sandbox snapshots, and
+the receiver never interprets or executes the uploaded data. Application-specific
+import requires a separately scoped consumer. The sender must supply actual
+bytes: an opaque attachment ID or file path from a different machine is not
+sufficient. This receiver does not add a ChatGPT-side attachment-byte exporter.

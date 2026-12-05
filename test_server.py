@@ -743,4 +743,86 @@ class HostOperationTests(unittest.TestCase):
         original=self.trusted/'policy-copy.json';policy.rename(original);policy.symlink_to(original)
         with self.assertRaises(OSError):s.host_operation_list('demo')
 
+
+class AttachmentUploadTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        root=Path(self.tmp.name)
+        self.workspace=root/'workspace';self.workspace.mkdir()
+        for name in ('demo','other'):(self.workspace/name).mkdir()
+        self.state=root/'state'
+        self.patches=[patch.object(s,'ROOT',self.workspace),patch.object(s,'STATE',self.state),patch.object(s,'PROJECTS',('demo','other')),patch.object(s,'DYNAMIC_PROJECTS',{})]
+        for p in self.patches:p.start()
+    def tearDown(self):
+        for p in reversed(self.patches):p.stop()
+        self.tmp.cleanup()
+    def begin(self,data=b'\x00\xff\x89PNG\r\n',name='photo.png',sha=None):
+        import hashlib
+        return s.invoke_capability('file.upload.begin',{'project':'demo','filename':name,'size':len(data),'sha256':sha or hashlib.sha256(data).hexdigest()})['upload_id']
+    def chunk(self,uid,data,offset=0,project='demo'):
+        import base64
+        return s.invoke_capability('file.upload.chunk',{'project':project,'upload_id':uid,'offset':offset,'data_base64':base64.b64encode(data).decode('ascii')})
+    def test_binary_roundtrip_resume_and_private_destination(self):
+        data=b'\x00\xff\x89PNG\r\n';uid=self.begin(data)
+        self.assertEqual(self.chunk(uid,data[:4])['received'],4)
+        self.assertEqual(self.chunk(uid,data[:4])['received'],4)
+        self.assertEqual(s.upload_status('demo',uid)['received'],4)
+        self.chunk(uid,data[4:],4)
+        r=s.invoke_capability('file.upload.complete',{'project':'demo','upload_id':uid})
+        self.assertEqual(r['status'],'complete')
+        path=Path(r['path'])
+        self.assertEqual(path.read_bytes(),data)
+        self.assertEqual(path.stat().st_mode&0o777,0o600)
+        self.assertTrue(path.is_relative_to(self.state/'attachments'/'demo'))
+        self.assertFalse(path.is_relative_to(self.workspace))
+        self.assertEqual(s.upload_complete('demo',uid),r)
+        with self.assertRaises(ValueError):s.upload_abort('demo',uid)
+        self.assertNotIn('data_base64',(self.state/'audit.jsonl').read_text())
+    def test_wrong_offset_retry_and_cross_project(self):
+        uid=self.begin(b'abcdef')
+        with self.assertRaises(ValueError):self.chunk(uid,b'abc',1)
+        self.chunk(uid,b'abc')
+        with self.assertRaises(ValueError):self.chunk(uid,b'xxx')
+        with self.assertRaises(ValueError):self.chunk(uid,b'def',3,project='other')
+        with self.assertRaises(ValueError):s.upload_complete('demo',uid)
+        with self.assertRaises(ValueError):s.upload_chunk('demo',uid,3,'!!!!')
+        self.assertEqual(s.upload_status('demo',uid)['received'],3)
+        self.assertEqual(s.upload_abort('demo',uid)['status'],'aborted')
+        with self.assertRaises(ValueError):s.upload_status('demo',uid)
+    def test_invalid_paths_sizes_hash_and_quota(self):
+        for name in ('../photo.png','/tmp/p.png','photo.exe','.env','secret.png','a..png'):
+            with self.assertRaises(ValueError):self.begin(name=name)
+        with self.assertRaises(ValueError):s.upload_begin('demo','photo.png',s.UPLOAD_MAX+1,'a'*64)
+        with self.assertRaises(ValueError):s.upload_begin('demo','photo.png',0,'a'*64)
+        uid=self.begin(b'abc',sha='0'*64);self.chunk(uid,b'abc')
+        with self.assertRaises(ValueError):s.upload_complete('demo',uid)
+        self.assertEqual(s.upload_status('demo',uid)['status'],'receiving')
+        with patch.object(s,'UPLOAD_QUOTA',4):
+            with self.assertRaises(ValueError):self.begin(b'xx')
+    def test_symlink_and_hardlink_rejected(self):
+        uid=self.begin(b'abc');d=self.state/'attachments'/'demo'/uid
+        outside=Path(self.tmp.name)/'outside';outside.write_bytes(b'abc');outside.chmod(0o600)
+        part=d/'payload.part';part.unlink();part.symlink_to(outside)
+        with self.assertRaises(ValueError):self.chunk(uid,b'abc')
+        part.unlink();os.link(outside,part)
+        with self.assertRaises(ValueError):s.upload_status('demo',uid)
+        self.assertEqual(outside.read_bytes(),b'abc')
+    def test_multiple_chunks_and_maximum_chunk_size(self):
+        data=bytes(range(256))*2048
+        uid=self.begin(data)
+        with self.assertRaises(ValueError):self.chunk(uid,data[:s.UPLOAD_CHUNK+1])
+        for offset in range(0,len(data),s.UPLOAD_CHUNK):
+            part=data[offset:offset+s.UPLOAD_CHUNK]
+            self.assertEqual(self.chunk(uid,part,offset)['received'],offset+len(part))
+        self.assertEqual(Path(s.upload_complete('demo',uid)['path']).read_bytes(),data)
+    def test_session_limit_and_expiry(self):
+        uid=self.begin(b'abc')
+        with patch.object(s,'UPLOAD_SESSIONS',1):
+            with self.assertRaises(ValueError):self.begin(b'def')
+            d=self.state/'attachments'/'demo'/uid
+            r=s.upload_record(d);r['created']-=s.UPLOAD_TTL+1;s.upload_save(d,r)
+            new=self.begin(b'def')
+            self.assertNotEqual(new,uid)
+            self.assertFalse(d.exists())
+
 if __name__=='__main__':unittest.main()
