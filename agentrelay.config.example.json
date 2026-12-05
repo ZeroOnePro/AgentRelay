@@ -1,0 +1,16 @@
+{
+  "workspace": "~/workspace/.agentrelay",
+  "state": "~/.local/state/agentrelay",
+  "source_projects": {},
+  "read_only_projects": [],
+  "npm_registry": false,
+  "auth": {
+    "mode": "oauth",
+    "issuer": "https://auth.example.org",
+    "resource": "https://relay.example.org/mcp",
+    "introspection_url": "https://auth.example.org/oauth/introspect",
+    "introspection_client_id": "",
+    "introspection_client_secret": "",
+    "subject": ""
+  }
+}

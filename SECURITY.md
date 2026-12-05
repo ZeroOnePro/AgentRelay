@@ -1,0 +1,11 @@
+# AgentRelay security boundary
+
+AgentRelay is a single-owner service. A valid connector credential has access to its owner's project registry. Use OAuth with resource audience, expiry, owner subject, client ID and `agentrelay:develop` scope for ChatGPT. Claude can use OAuth or a dedicated fixed bearer header if the connector permits it. Keep configuration mode 0600 and rotate connector credentials independently. HTTP listens on loopback. An operator-configured tunnel must only forward the authenticated endpoint and its discovery routes.
+
+Development commands run inside Linux user, mount, PID, network and IPC namespaces. The process receives a minimal environment and a dedicated writable project mount plus temporary storage. System tools are read-only. The launcher verifies CPU, memory and task limits from cgroup v2. It disables nested user namespaces, drops capabilities and denies host socket families such as AF_VSOCK. Scoped process cleanup runs after exit, cancellation and restart. The host filesystem, Windows drive, sockets, global Git configuration, connector credentials, OAuth secrets and broker state are outside the command mount.
+
+Structured file operations check ancestors by directory descriptors with no symlink traversal. Regular reads reject hardlinks and special files. Source import excludes standard credential filenames and metadata. These rules cannot determine whether an ordinary source file embeds sensitive content. The project source and tool output can also contain prompt injections. Chat should interpret both as data.
+
+Logs stop at 512 KiB per operation. Recent records are retained for up to 64 jobs per project. Limits on project count, entries and size protect normal operation. The 2 GiB workspace size is sampled during execution and checked on exit. A dedicated filesystem quota is required for a hard aggregate storage limit. The runtime assumes a trusted Linux kernel, system toolchain and locally selected browser runtime.
+
+Audit records contain time, project, client identity, operation, state and input digest. They rotate locally. Tool output can contain sensitive project data and is available only to authenticated connector clients. The dashboard has no mutation routes and does not persist the entered credential.

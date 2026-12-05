@@ -1,3 +1,13 @@
+# AgentRelay
+
+AgentRelay lets ChatGPT and Claude Chat operate the same private WSL development workspace through MCP. Chat makes the development decisions and the local service runs project-scoped commands, edits and verification without a model CLI or LLM API.
+
+- [Architecture](ARCHITECTURE.md), [permissions](PERMISSIONS.md) and [security](SECURITY.md)
+- [Tool reference](MCP_TOOLS.md) and [install, update and rollback](MIGRATION.md)
+- [Verification and benchmark](BENCHMARK.md)
+
+The reference below applies to the existing WSL Dev Harness compatibility service and its automation.
+
 # WSL Dev Harness
 
 **GPT Supervisor + Upstream Codex OSS + Local Ollama Inference**

@@ -1,0 +1,15 @@
+[Unit]
+Description=AgentRelay Chat MCP
+After=network-online.target
+
+[Service]
+Type=simple
+UMask=0077
+ExecStart=%h/.local/share/agentrelay/current/venv/bin/python %h/.local/share/agentrelay/current/agentrelay_mcp.py --config %h/.config/agentrelay/config.json
+Restart=on-failure
+RestartSec=4
+TimeoutStopSec=30
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

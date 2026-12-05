@@ -1,0 +1,45 @@
+# AgentRelay architecture
+
+## Decision
+
+ChatGPT or Claude Chat plans, calls tools, interprets test evidence and decides what to edit next. AgentRelay runs local, deterministic operations and persists the results. It makes zero model calls. The existing WSL Dev Harness remains an independent compatibility service for operator workflows and optional CLI adapters.
+
+```text
+ChatGPT via Secure MCP Tunnel    Claude Chat via authenticated HTTPS
+                    \           /
+                     AgentRelay MCP
+                    /       |       \
+          private workspace |      read-only dashboard
+               bwrap + cgroup       audit and job records
+                         scoped npm registry broker
+```
+
+One owner can use both connectors against the same endpoint, project registry and checkpoint. The worker pool has two slots and a four-operation admission cap. A project admits one queued or running operation at a time. Operations continue after an MCP client disconnects. After a service crash, the next server stops any old operation scope and records interruption. It never replays a command. Request IDs identify retries inside each project's retained history.
+
+The gateway provides SHA-guarded text edits, Git patches, arbitrary argv, ordered pipelines, candidate verification and an offline Playwright runtime when configured. Code inventory and Python AST ranges are deterministic. Unsupported symbols can still be searched using normal text commands in the project. Job results carry exit code, wall time, bounded log pagination, and detected TAP or source diagnostic lines. The current checkpoint is client-written and revisioned.
+
+## Reference review
+
+| Source | Decision |
+| --- | --- |
+| [ch0udry fork](https://github.com/ch0udry/chatgpt-local-coder) | Cached documentation describes command, edit, Git and context tools. Direct source currently returned HTTP 404. The documented full-machine access and URL token were excluded from this integration. |
+| [hoangcoderr server factory](https://github.com/hoangcoderr/chatgpt-local-coder/blob/main/src/server-factory.ts) | Direct registration of filesystem, shell and Git tools, slim discovery and structured results. |
+| [Ooonana server factory](https://github.com/Ooonana/chatgpt-local-coder/blob/main/src/server-factory.ts) | Scoped session defaults, result size limits, audit instrumentation and context checkpoints. |
+| [localmcpcoder server](https://github.com/JuanseGZZ/localmcpcoder/blob/main/server.js) | Tool-only Chat execution and bearer-protected Streamable HTTP. Its process launch uses a host shell with a chosen working directory. AgentRelay uses a kernel-enforced workspace mount and isolated network namespace. |
+| [OpenAI Codex sandbox types](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/sandboxing.rs) | Separate approval and sandbox policy. The Chat endpoint runs no Codex process. |
+| [Claude Code repository](https://github.com/anthropics/claude-code) and [Agent Remote Control](https://github.com/whzxc/agent-remote-control) | Terminal workflow and remote-session references. CLI orchestration remains optional on the legacy side. |
+
+AgentRelay includes no code copied from those projects. It uses the repository's pinned MCP SDK and the existing WSL kernel, systemd and bubblewrap stack.
+
+## Phase status
+
+| Phase | Status |
+| --- | --- |
+| 0. Inventory | Live legacy release and deployment contract checked. Public source review completed where accessible. Comparative performance baseline pending. |
+| 1. Permissions and execution | Private persistent workspaces, namespace, seccomp, cgroup, npm, Git, read-only policy and cancellation implemented. Raw interactive PTY remains in the legacy service. |
+| 2. Development and recovery | Durable jobs, idempotent requests, restart recovery and checkpoint implemented. Separate acceptance-criteria records with automatic evidence linkage remain legacy functionality. |
+| 3. Verification | Pipelines, multi-file patches, bounded logs and TAP/diagnostic summaries implemented. Universal test format adapters and response compression are pending. |
+| 4. Code intelligence | Inventory and Python AST definition ranges implemented. Tree-sitter, LSP, reference/call graphs and incremental indexing are pending. |
+| 5. Platforms | Shared authenticated HTTP endpoint implemented. A live ChatGPT or Claude connector must authenticate to it for product-level E2E. |
+| 6. Product and packaging | New display name, read-only dashboard, side-by-side installer, rollback, and configuration example implemented. Public repository and legacy service aliases are retained. |
+| 7. Release | See [benchmark and results](BENCHMARK.md) and [migration](MIGRATION.md) for verification boundaries. |
