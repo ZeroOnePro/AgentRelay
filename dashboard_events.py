@@ -107,6 +107,14 @@ class EventJournal:
         with self._connect() as db:
             return db.execute("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='events'), 0)").fetchone()[0]
 
+    def last_state_seq(self, task_id, through):
+        with self._connect() as db:
+            return db.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM events "
+                "WHERE task_id=? AND seq<=? AND type='task.state_changed'",
+                (task_id, through),
+            ).fetchone()[0]
+
     def min_seq(self):
         with self._connect() as db:
             return db.execute("SELECT COALESCE(MIN(seq), 0) FROM events").fetchone()[0]

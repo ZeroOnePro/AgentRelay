@@ -6468,7 +6468,25 @@ if __name__ == '__main__':
         print(json.dumps(set_dependency_auto_scope(*sys.argv[2:],enabled=sys.argv[1]=='--enable-auto-dependencies')));sys.exit(0)
     if any(x in sys.argv for x in ('--host-ops-approve','--host-ops-install-policy','--host-ops-enable-diagnostics','--host-ops-enable-fifa-lan','--host-ops-review-fifa-lan','--host-ops-diagnostic')):
         host_ops_local_cli();sys.exit(0)
+    if len(sys.argv) == 2 and sys.argv[1] in ('--create-dashboard-token', '--revoke-dashboard-token'):
+        from dashboard_auth import create_token, revoke_token
+        if sys.argv[1] == '--create-dashboard-token':
+            print(create_token(STATE))
+        else:
+            revoke_token(STATE)
+        sys.exit(0)
+    port=int(os.environ.get('DEV_HARNESS_PORT','8769'))
+    if not 1024<=port<=65535:raise ValueError('Invalid local MCP port')
+    web_port = None
+    dashboard = CONFIG.get('dashboard', {})
+    if not isinstance(dashboard, dict) or type(dashboard.get('enabled', False)) is not bool:
+        raise ValueError('Invalid dashboard configuration')
+    if dashboard.get('enabled'):
+        from dashboard_api import Listener, build_app, dashboard_port
+        web_port = dashboard_port(CONFIG, port)
     DASHBOARD_EVENTS = start_dashboard_events()
+    if web_port is not None and DASHBOARD_EVENTS is None:
+        raise RuntimeError('Enabled dashboard requires an available event journal')
     recover_projects()
     recover_jobs()
     recover_workflows()
@@ -6480,16 +6498,21 @@ if __name__ == '__main__':
     if model_update_policy() is not None:
         threading.Thread(target=model_update_worker,daemon=True,name='model-updater').start()
     from mcp.server.fastmcp import FastMCP
-    port=int(os.environ.get('DEV_HARNESS_PORT','8769'))
-    if not 1024<=port<=65535:raise ValueError('Invalid local MCP port')
     mcp = FastMCP('WSL Dev Harness', host='127.0.0.1', port=port, stateless_http=True, json_response=True)
     for tool in (server_info,list_projects,list_files,read_file,write_file,git_inspect,run_command,get_job_status,get_job_logs,cancel_job,delete_file,move_file,inspect_artifact,export_artifact,search_code,apply_changes,run_pipeline,continue_job,list_jobs,read_job_file,apply_job_changes,make_directory,git_commit_branch,run_terminal,terminal_write,terminal_resize,run_batch,wait_jobs,request_docker_build,get_docker_build_status,create_project,project_profile,run_project_action,create_task,get_task,update_task,run_web_check,run_with_dependencies,request_dependency_bundle,get_dependency_bundle_status,request_deployment,get_deployment_status,capability_catalog,invoke_capability):
         if DASHBOARD_EVENTS is not None:
             from dashboard_events import mcp_tool
             tool = mcp_tool(tool)
         mcp.tool()(tool)
+    listener = None
     try:
+        if web_port is not None:
+            app = build_app(sys.modules[__name__], DASHBOARD_EVENTS.journal, STATE,
+                            Path(__file__).with_name('dashboard_static'), web_port)
+            listener = Listener(app, web_port)
         mcp.run(transport='streamable-http')
     finally:
+        if listener is not None:
+            listener.close()
         if DASHBOARD_EVENTS is not None:
             DASHBOARD_EVENTS.close()

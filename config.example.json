@@ -39,5 +39,10 @@
     "enabled": false,
     "launcher": "/absolute/path/to/reviewed-codex-launcher",
     "launcher_sha256": ""
+  },
+  "dashboard": {
+    "enabled": false,
+    "bind": "127.0.0.1",
+    "port": 8770
   }
 }
