@@ -113,7 +113,9 @@ def build_app(harness, journal, state, static_dir, port):
         return n
 
     def health(_request):
-        return JSONResponse(harness.server_info())
+        jobs = harness.list_jobs(limit=1)
+        usage = {field: jobs[field] for field in ("active_weight", "worker_slots")}
+        return JSONResponse(harness.server_info() | {"worker_usage": usage})
 
     def projects(_request):
         return JSONResponse({"projects": harness.list_projects()})

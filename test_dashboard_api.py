@@ -107,7 +107,15 @@ class DashboardHTTPTests(unittest.TestCase):
         agents = self.client.get("/api/v1/agents?project=Demo").json()["agents"]
         self.assertEqual([a["id"] for a in agents if a["registered"]], ["codex_oss"])
         self.assertEqual(self.client.get(url + "/candidate/file", params={"path": "../app.py"}).status_code, 400)
-        self.assertEqual(self.client.get(url + "/candidate/file", params={"path": "app.py"}).json()["text"], "value = 2\n")
+        candidate = self.client.get(url + "/candidate/file", params={"path": "app.py"}).json()
+        self.assertEqual(candidate["text"], "value = 2\n")
+        self.assertEqual(candidate["before_text"], "value = 1\n")
+        (self.fixture.project / "app.py").write_text("value = 3\n")
+        changed = self.client.get(url + "/candidate/file", params={"path": "app.py"}).json()
+        self.assertIsNone(changed["before_text"])
+        with patch.object(harness, "ACTIVE_WEIGHT", 1):
+            usage = self.client.get("/api/v1/health").json()["worker_usage"]
+        self.assertEqual(usage, {"active_weight": 1, "worker_slots": harness.WORKERS})
         self.assertEqual(self.client.get(url + "/logs", params={"job_id": "outside"}).status_code, 400)
 
     def event_lines(self, after, n):

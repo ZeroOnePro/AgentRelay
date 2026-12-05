@@ -106,10 +106,18 @@ class Snapshots:
 
     def candidate_file(self, task_id, path):
         with self.h.LOCK:
-            _, child = self.related(task_id)
+            task, child = self.related(task_id)
             if not child or child.get("backend") != "codex_oss":
                 raise ValueError("No available candidate")
-            return self.h.codex_candidate_file(child["id"], path)
+            file = self.h.codex_candidate_file(child["id"], path)
+            expected = child["changes"][path]["before"]
+            if expected == "NEW":
+                return file | {"before_text": ""}
+            try:
+                source = self.h.read_file(task["project"], path)
+            except (OSError, ValueError):
+                source = {}
+            return file | {"before_text": source["text"] if source.get("sha256") == expected else None}
 
     def build_snapshot(self, task_id):
         last_seq = self.journal.last_seq()

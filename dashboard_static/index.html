@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>WSL Dev Harness</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <main id="login" class="login">
+    <form id="login-form" class="login-card">
+      <div class="brand"><span aria-hidden="true">›_</span> WSL Dev Harness</div>
+      <h1>대시보드 로그인</h1>
+      <label>로컬 액세스 토큰<input name="token" type="password" required maxlength="256" autocomplete="off"></label>
+      <p class="error" id="login-error" role="alert"></p>
+      <button class="primary">로그인</button>
+    </form>
+  </main>
+  <div id="workspace" class="workspace" hidden data-view="chat">
+    <header class="topbar">
+      <button class="menu-toggle" id="menu-toggle" aria-controls="sidebar" aria-expanded="false" aria-label="프로젝트 메뉴">☰</button>
+      <span class="brand"><span aria-hidden="true">›_</span> WSL Dev Harness</span>
+      <span id="connection" class="connection" role="status" data-state="connecting">재연결 중</span>
+      <div class="top-status"><span id="top-project"></span><span id="top-task"></span><span id="workers"></span></div>
+      <button id="logout">로그아웃</button>
+    </header>
+    <div class="layout">
+      <p id="workspace-error" class="error workspace-error" role="alert" hidden></p>
+      <button id="backdrop" aria-label="프로젝트 메뉴 닫기" hidden></button>
+      <aside class="sidebar" id="sidebar" aria-label="프로젝트 메뉴">
+        <button id="new-task" class="primary">＋ 새 작업</button>
+        <div id="task-list"></div>
+      </aside>
+      <main class="center">
+        <section class="flow-panel" id="flow-panel" aria-labelledby="flow-title">
+          <header class="panel-head"><h1 id="flow-title">실행 플로우</h1><button id="flow-toggle" aria-controls="flow" aria-expanded="true">접기</button></header>
+          <div id="flow" class="flow-scroll" tabindex="0" aria-label="플로우 그래프"></div>
+        </section>
+        <section class="chat" id="chat-panel" aria-labelledby="chat-title">
+          <header class="panel-head"><h2 id="chat-title">작업 기록</h2><span id="checks"></span></header>
+          <div id="messages" class="messages" role="log" aria-live="polite"></div>
+          <div class="task-actions"><div id="task-actions"></div></div>
+          <form id="order" class="composer" hidden>
+            <label>목표<textarea name="goal" required rows="2" maxlength="8000" placeholder="수행할 작업 목표를 입력하세요"></textarea></label>
+            <details id="order-details">
+              <summary>작업 지시 상세</summary>
+              <div class="order-fields">
+                <button type="button" id="baseline">기준 소스 불러오기</button>
+                <label>Revision<input name="revision" class="mono" readonly></label>
+                <label>Source SHA-256<input name="source_sha256" class="mono" readonly></label>
+                <fieldset><legend>수정 허용 경로</legend><div id="write-paths"></div><button id="add-path" type="button">경로 추가</button></fieldset>
+                <fieldset><legend>검증 조건</legend><div id="acceptance"></div><button id="add-check" type="button">검증 추가</button></fieldset>
+                <div id="instructions"></div>
+                <label>실행 제한(초)<input name="timeout_seconds" type="number" min="1" value="900" required></label>
+              </div>
+            </details>
+            <div class="dispatch">
+              <label><span id="runner-label">실행기</span><select name="harness" aria-labelledby="runner-label" required></select></label>
+              <label>선정 사유<input name="route_reason" required maxlength="500"></label>
+              <button class="primary" id="send">작업 전송</button>
+            </div>
+            <p id="order-error" class="error" role="alert" hidden></p>
+          </form>
+        </section>
+      </main>
+      <aside id="inspector" class="inspector" aria-label="상세"></aside>
+    </div>
+    <nav id="mobile-nav" class="mobile-nav" aria-label="보기">
+      <button data-view="chat" aria-current="page">채팅</button><button data-view="flow">플로우</button><button data-view="inspector">상세</button>
+    </nav>
+  </div>
+</body>
+</html>
