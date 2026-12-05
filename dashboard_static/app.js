@@ -3,31 +3,17 @@ import { drawFlow, elapsed, mobile, stateLabel } from "./flow.js";
 import { createInspector } from "./inspector.js";
 
 const $ = id => document.getElementById(id);
-const form = $("order");
-const fields = form.elements;
 const activeStates = new Set(["created", "planning", "pending", "queued", "running", "verifying", "review_pending", "correction_pending"]);
 const state = { projects: [], project: null, tasks: [], id: null, snapshot: null, node: null, next: null, messages: [] };
-let baseline, baselineRequest = 0, listEpoch = 0, taskEpoch = 0, authEpoch = 0, notice, refreshAfter, renderedFlow, renderedMessages;
-let draftKey, draftBody, snapshotRequest = 0;
-let chatEpoch = 0, chatBusy = false, conversation = [], flowNotice = "";
+let listEpoch = 0, taskEpoch = 0, authEpoch = 0, notice, refreshAfter, renderedFlow, renderedMessages;
+let snapshotRequest = 0;
+let chatEpoch = 0, chatBusy = false, conversation = [], flowNotice = "", draft = null;
 const inspector = createInspector($("inspector"), command);
-const instructionFields = [
-  ["steps", "수행 단계"], ["interfaces", "인터페이스"], ["prohibited", "금지 사항"],
-  ["edge_cases", "예외 상황"], ["required_outputs", "필수 산출물"],
-  ["escalation", "중단·상신 조건"], ["evidence", "제출 증거"],
-];
-
 function button(text, action, className) {
   const control = el("button", className, text);
   control.type = "button";
   control.addEventListener("click", action);
   return control;
-}
-
-function field(label, input) {
-  const wrapper = el("label", "", label);
-  wrapper.append(input);
-  return wrapper;
 }
 
 function savePreference(key, value) {
@@ -151,12 +137,7 @@ function newTask() {
   flowNotice = "";
   $("chat-input").value = "";
   $("chat-send").disabled = false;
-  form.reset();
-  $("order-details").open = false;
-  $("write-paths").replaceChildren();
-  baseline = draftKey = draftBody = null;
-  clearErrors();
-  form.hidden = true;
+  draft = null;
   $("chat-form").hidden = !state.project;
   view("chat");
   drawer(false);
@@ -184,9 +165,8 @@ function render() {
   $("flow-chat-status").textContent = flowNotice;
   $("flow-chat-status").hidden = !flowNotice;
   $("flow").hidden = !snap && Boolean(flowNotice);
-  const messages = [
-    ...(snap ? [{ text: snap.task.goal, time: snap.task.created_at }] : []), ...state.messages, ...conversation,
-  ];
+  const messages = conversation.length ? [...conversation]
+    : [...(snap ? [{ text: snap.task.goal }] : []), ...state.messages];
   const isEmpty = !messages.length;
   $("chat-panel").dataset.empty = String(isEmpty && !state.id);
   $("starter-prompts").hidden = !isEmpty || !state.project || Boolean(state.id);
@@ -194,7 +174,7 @@ function render() {
     messages.push({ welcome: true, project: state.id ? null : state.project, text: state.id
       ? "작업 기록을 읽는 중…" : state.project ? "무엇을 할까요?" : "프로젝트를 선택하세요." });
   }
-  const messageKey = JSON.stringify(messages);
+  const messageKey = JSON.stringify([messages, draft?.key, chatBusy]);
   if (messageKey !== renderedMessages) {
     renderedMessages = messageKey;
     const area = $("messages");
@@ -210,6 +190,7 @@ function render() {
       actions.push(button("다시 실행", () => command("retry")));
     }
   }
+  if (snap?.candidate) actions.push(button("변경 검토", openReview));
   const controls = $("task-actions");
   if (JSON.stringify(actions.map(item => item.textContent)) !== JSON.stringify([...controls.children].map(item => item.textContent))) {
     controls.replaceChildren(...actions);
@@ -225,6 +206,8 @@ function messageView(entry) {
     return welcome;
   }
   const block = el("article", "message " + (entry.answer ? "answer" : entry.system ? "system" : "user"), entry.text);
+  if (entry.plan) block.append(planCard(entry.plan));
+  if (entry.review && state.id === entry.review) block.append(button("변경 검토", openReview));
   if (entry.activity) {
     block.append(el("p", "answer-activity", `이 프로젝트 실행 중 ${entry.activity.running} · 대기 ${entry.activity.queued}`));
   }
@@ -252,27 +235,84 @@ function messageView(entry) {
   return block;
 }
 
-function showExecution(route) {
-  form.reset();
-  baseline = draftBody = draftKey = null;
-  $("write-paths").replaceChildren();
-  clearErrors();
-  $("order-details").open = false;
-  fields.goal.value = route.instruction;
-  fields.harness.value = route.harness;
-  fields.route_reason.value = route.reason;
-  fields.steps.value = "현재 프로젝트 상태와 요청 범위를 확인한다.\n승인된 경로 안에서 요청한 작업을 수행한다.\n검증 결과와 변경 내용을 보고한다.";
-  fields.interfaces.value = "요청에서 변경을 요구한 동작 외에는 기존 인터페이스를 유지한다.";
-  fields.prohibited.value = "승인되지 않은 파일, 자격 증명, 배포 설정과 외부 서비스는 변경하지 않는다.";
-  fields.edge_cases.value = "기준 소스가 바뀌거나 검증이 실패하면 근거를 남긴다.";
-  fields.escalation.value = "권한이나 작업 범위가 더 필요하면 멈추고 확인을 요청한다.";
-  fields.evidence.value = "변경 파일과 독립 검증의 결과를 남긴다.";
-  const size = { small: "작은 작업", medium: "중간 작업", large: "큰 작업" }[route.difficulty];
-  const label = [route.name, route.worker_model, size].filter(Boolean).join(" · ");
-  $("route-choice").replaceChildren(el("strong", "", label), el("p", "muted", route.reason));
-  form.hidden = false;
-  renderVerification();
-  loadBaseline();
+function planCard(plan) {
+  const card = el("section", "chat-plan");
+  const size = { small: "작은 작업", medium: "중간 작업", large: "큰 작업" }[plan.difficulty];
+  card.append(el("h3", "", plan.draft.goal),
+    el("p", "muted", [plan.name, size, plan.reason].filter(Boolean).join(" · ")));
+  const paths = plan.draft.write_paths.map(item => item.path);
+  const scope = el("p", "", paths.length ? "수정 범위 " : "파일 변경 없이 확인합니다.");
+  for (const path of paths) scope.append(el("code", "", path));
+  card.append(scope);
+  const checks = el("ul", "chat-check-plan");
+  for (const check of plan.verification) checks.append(el("li", "", check));
+  card.append(el("h3", "", "자동 검증"), checks);
+  if (draft === plan) {
+    const action = button("다시 접수", () => executeDraft(plan), "primary");
+    action.hidden = chatBusy;
+    card.append(action);
+  }
+  return card;
+}
+
+function chatWorking(busy) {
+  chatBusy = busy;
+  $("chat-send").disabled = busy;
+}
+
+async function executeDraft(plan) {
+  if (chatBusy || draft !== plan || plan.draft.project !== state.project) return;
+  const epoch = chatEpoch;
+  chatWorking(true);
+  flowNotice = "작업을 접수하고 있습니다.";
+  openDesktopFlow();
+  render();
+  try {
+    const result = await request("/tasks", { body: plan.draft, headers: { "Idempotency-Key": plan.key } });
+    if (epoch !== chatEpoch) return;
+    draft = null;
+    conversation.push({ answer: true, text: mobile.matches
+      ? "작업을 접수했습니다. 플로우 탭에서 진행 상황을 볼 수 있습니다."
+      : "작업을 접수했습니다. 오른쪽 플로우에서 진행 상황을 볼 수 있습니다." });
+    await selectTask(result.task_id);
+  } catch (error) {
+    if (epoch === chatEpoch) {
+      flowNotice = "작업을 접수하지 못했습니다.";
+      conversation.push({ answer: true, text: error.message });
+    }
+  } finally {
+    if (epoch === chatEpoch) {
+      chatWorking(false);
+      render();
+    }
+  }
+}
+
+const proceed = /^(?:(?:응|그래|좋아)[ ,]*|(?:그대로|이어서|계속) )*(?:진행해(?:줘|라|요)?|실행해(?:줘|라|요)?|시작해(?:줘|라|요)?|계속해(?:줘|라|요)?|진행|실행|go ahead|run it)[.!? ]*$/i;
+const abandon = /^(?:이 |현재 )?(?:작업 |계획 )?(?:취소|취소해(?:줘|라|요)?|중지|그만)[.!? ]*$/i;
+const reviewRequest = /^(?:변경 검토|후보 검토|승인해(?:줘|라|요)?|후보 승인)[.!? ]*$/i;
+const correction = /^(?:수정 지시|수정할 내용|이렇게 고쳐)\s*[:：]\s*(.+)$/is;
+
+function openReview() {
+  if (mobile.matches) view("inspector");
+  else if ($("view-detail").getAttribute("aria-pressed") !== "true") $("view-detail").click();
+  inspector.open("files");
+}
+
+async function chatCommand(type, args = {}) {
+  if (!state.snapshot) {
+    conversation.push({ answer: true, text: "먼저 대상 작업을 선택해 주세요." });
+    render();
+    return;
+  }
+  const epoch = chatEpoch;
+  chatWorking(true);
+  render();
+  const failure = await command(type, args);
+  if (epoch !== chatEpoch) return;
+  conversation.push({ answer: true, text: failure || (type === "cancel" ? "작업 취소를 요청했습니다." : "수정 지시를 보냈습니다.") });
+  chatWorking(false);
+  render();
 }
 
 async function sendChat(event) {
@@ -283,13 +323,46 @@ async function sendChat(event) {
   const context = conversation.filter(entry => entry.user).slice(-4).map(entry => entry.text.slice(0, 1000));
   const epoch = chatEpoch;
   const project = state.project;
-  chatBusy = true;
-  flowNotice = "요청을 분류하고 있습니다.";
-  openDesktopFlow();
-  $("chat-send").disabled = true;
   input.value = "";
   tell("");
   conversation.push({ user: true, text: message });
+  if (proceed.test(message)) {
+    if (draft) await executeDraft(draft);
+    else {
+      const text = state.snapshot
+        ? "선택한 작업은 " + stateLabel(state.snapshot.task.state).textContent.trim() + " 상태입니다."
+        : "어떤 작업을 시작할지 말씀해 주세요.";
+      conversation.push({ answer: true, text });
+      render();
+    }
+    return;
+  }
+  if (abandon.test(message)) {
+    if (draft && !state.id) {
+      draft = null;
+      flowNotice = "실행 계획을 취소했습니다.";
+      conversation.push({ answer: true, text: "이 계획을 취소했습니다." });
+      render();
+    } else await chatCommand("cancel");
+    return;
+  }
+  if (reviewRequest.test(message)) {
+    if (state.snapshot?.candidate) {
+      openReview();
+      conversation.push({ answer: true, text: "후보의 변경 파일을 열었습니다. 변경을 확인한 뒤 반영을 승인할 수 있습니다." });
+    } else conversation.push({ answer: true, text: "아직 검토할 변경 후보가 없습니다." });
+    render();
+    return;
+  }
+  const change = message.match(correction);
+  if (change) {
+    await chatCommand("resume", { instruction: change[1].trim() });
+    return;
+  }
+  draft = null;
+  chatWorking(true);
+  flowNotice = "요청을 분류하고 있습니다.";
+  openDesktopFlow();
   const waiting = { system: true, text: "로컬 모델이 지시를 확인하고 있습니다…" };
   conversation.push(waiting);
   render();
@@ -297,12 +370,15 @@ async function sendChat(event) {
     const result = await request("/chat", { body: { project, message, context, ...(state.id && { task_id: state.id }) } });
     if (epoch !== chatEpoch) return;
     if (result.kind === "answer") {
-      flowNotice = "조회 완료 · 일치하는 기록은 채팅에 표시됩니다.";
+      flowNotice = result.clarification ? "추가 설명을 기다리고 있습니다."
+        : "조회 완료 · 일치하는 기록은 채팅에 표시됩니다.";
       conversation.push({ answer: true, text: result.text, tasks: result.tasks, activity: result.activity });
     } else if (result.ready) {
-      flowNotice = "실행 요청 분류 완료 · 작업 실행을 기다리고 있습니다.";
-      conversation.push({ answer: true, text: result.name + "에 실행할 지시를 준비했습니다. 검증 조건을 확인하면 시작할 수 있습니다." });
-      showExecution(result);
+      draft = { ...result, key: crypto.randomUUID() };
+      conversation = conversation.filter(entry => entry !== waiting);
+      conversation.push({ answer: true, text: "이 범위에서 작업을 시작하겠습니다.", plan: draft });
+      chatWorking(false);
+      await executeDraft(draft);
     } else {
       flowNotice = "실행 준비 차단 · 채팅에서 사유를 확인하세요.";
       conversation.push({ answer: true, text: "실행 요청으로 판단했지만 이 프로젝트에서 Codex를 실행할 수 없습니다. " + (result.blocked_reason || "") });
@@ -316,8 +392,7 @@ async function sendChat(event) {
   } finally {
     if (epoch === chatEpoch) {
       conversation = conversation.filter(entry => entry !== waiting).slice(-60);
-      chatBusy = false;
-      $("chat-send").disabled = false;
+      chatWorking(false);
       render();
     }
   }
@@ -328,6 +403,14 @@ function applySnapshot(next) {
   const previous = state.snapshot;
   if (previous && next.last_seq < previous.last_seq) return;
   state.snapshot = next;
+  const outcome = next.task.state.toLowerCase();
+  if (previous && previous.task.state !== next.task.state && ["succeeded", "failed", "cancelled", "interrupted"].includes(outcome)) {
+    const result = stateLabel(next.task.state).textContent.trim();
+    const counts = next.acceptance.total ? ` · 검증 ${next.acceptance.passed}/${next.acceptance.total} 통과` : "";
+    const entry = { answer: true, text: result + counts };
+    if (conversation.length) conversation.push(entry);
+    else state.messages.push(entry);
+  }
   if (!state.node || !next.nodes.some(node => node.id === state.node)) state.node = next.nodes.at(-1)?.id;
   const index = state.tasks.findIndex(task => task.id === next.task.id);
   if (index === -1) state.tasks.unshift(next.task);
@@ -374,7 +457,10 @@ function connectTask(id, epoch, seq) {
       if (type === "log.appended") { inspector.logEvent(event); return; }
       const message = activity(type, event);
       if (message) {
-        state.messages = [...state.messages.slice(-99), { system: true, text: message }];
+        const entry = { system: type !== "candidate.ready", answer: type === "candidate.ready", text: message,
+          ...(type === "candidate.ready" && { review: id }) };
+        if (conversation.length) conversation = [...conversation.slice(-99), entry];
+        else state.messages = [...state.messages.slice(-99), entry];
         render();
       }
       // Journal sequences are global and the persisted task version is opaque.
@@ -394,7 +480,6 @@ async function selectTask(id) {
   state.id = id;
   savePreference("dashboard-task", id);
   const epoch = taskEpoch;
-  form.hidden = true;
   view("chat");
   drawer(false);
   connection("connecting");
@@ -443,128 +528,6 @@ async function command(type, argumentsByType = {}, version = state.snapshot.stat
   }
 }
 
-function addPath() {
-  const row = el("div", "path-row");
-  const input = el("input", "mono");
-  input.name = "write_path";
-  input.required = true;
-  const digest = el("input", "mono");
-  digest.readOnly = true;
-  digest.tabIndex = -1;
-  digest.name = "write_sha";
-  input.addEventListener("input", () => updatePath(row));
-  row.append(field("프로젝트 상대 경로", input), field("SHA-256", digest), button("삭제", () => {
-    row.remove();
-    renderVerification();
-  }));
-  $("write-paths").append(row);
-  return input;
-}
-
-function updatePath(row) {
-  const input = row.querySelector("[name=write_path]");
-  const digest = row.querySelector("[name=write_sha]");
-  const path = input.value.trim();
-  digest.value = baseline && path ? (Object.hasOwn(baseline.files, path) ? baseline.files[path] : "NEW") : "";
-  renderVerification();
-}
-
-function renderVerification() {
-  const paths = [...$("write-paths").querySelectorAll("[name=write_path]")].map(input => input.value.trim()).filter(Boolean);
-  const docsOnly = paths.length && paths.every(path => /\.(md|rst|adoc|txt)$/i.test(path));
-  const checks = [...(docsOnly ? [] : baseline?.verification || [])];
-  if (paths.length) checks.unshift("실제 파일 변경, 빈 파일 여부와 지원 파일 형식의 구문을 확인합니다.");
-  $("verification-note").textContent = !baseline ? "프로젝트 검증을 준비하고 있습니다."
-    : checks.length ? "실행 후 검증 결과를 표시합니다."
-      : "실행 가능한 프로젝트 검증을 찾지 못했습니다. 변경 작업이라면 수정할 파일을 지정하세요.";
-  const list = $("verification-list");
-  list.replaceChildren(...checks.map(check => el("li", "", check)));
-  list.hidden = !checks.length;
-  $("send").disabled = !baseline || !checks.length;
-}
-
-function clearErrors() {
-  for (const error of form.querySelectorAll(".field-error")) error.remove();
-  for (const input of form.querySelectorAll("[aria-invalid]")) input.removeAttribute("aria-invalid");
-  $("order-error").hidden = true;
-}
-
-function fieldError(message, name, control) {
-  const input = control || form.querySelector('[name="' + name + '"]');
-  if (!input || input.type === "hidden") {
-    $("order-error").textContent = message;
-    $("order-error").hidden = false;
-    return;
-  }
-  input.setAttribute("aria-invalid", "true");
-  const note = el("span", "error field-error", message);
-  note.setAttribute("role", "alert");
-  input.closest("label").append(note);
-  for (let parent = input.parentElement; parent; parent = parent.parentElement) {
-    if (parent.tagName === "DETAILS") parent.open = true;
-  }
-}
-
-function serverField(message) {
-  const rules = [
-    [/routing reason/i, "route_reason"], [/revision/i, "revision"],
-    [/source precondition/i, "write_path"], [/source digest|source sha/i, "source_sha256"],
-    [/required output/i, "required_outputs"],
-    [/write|path|sha256/i, "write_path"], [/harness|runner/i, "harness"], [/timeout|budget/i, "timeout_seconds"],
-    [/project and goal/i, "goal"],
-  ];
-  return rules.find(([regex]) => regex.test(message))?.[1];
-}
-
-async function loadBaseline() {
-  const project = state.project;
-  const epoch = taskEpoch;
-  clearErrors();
-  const requestId = ++baselineRequest;
-  $("baseline").disabled = true;
-  try {
-    const data = await request("/projects/" + encodeURIComponent(project) + "/baseline");
-    if (epoch !== taskEpoch) return;
-    baseline = data;
-    fields.revision.value = data.revision;
-    fields.source_sha256.value = data.source_sha256;
-    for (const row of $("write-paths").children) updatePath(row);
-    renderVerification();
-  } catch (error) { if (epoch === taskEpoch) fieldError(error.message, "revision"); }
-  finally { if (requestId === baselineRequest) $("baseline").disabled = false; }
-}
-
-const lines = value => value.split("\n").map(line => line.trim()).filter(Boolean);
-form.addEventListener("invalid", event => {
-  for (let parent = event.target.parentElement; parent; parent = parent.parentElement) {
-    if (parent.tagName === "DETAILS") parent.open = true;
-  }
-}, true);
-form.addEventListener("submit", async event => {
-  event.preventDefault();
-  clearErrors();
-  if (!baseline) { fieldError("기준 소스를 불러오세요.", "revision"); return; }
-  const data = new FormData(form);
-  const values = Object.fromEntries(instructionFields.map(([name]) => [name, lines(data.get(name))]));
-  const payload = {
-    project: state.project, goal: data.get("goal").trim(), runner: "agent",
-    harness: data.get("harness"), route_reason: data.get("route_reason").trim(),
-    timeout_seconds: Number(data.get("timeout_seconds")), revision: baseline.revision, source_sha256: baseline.source_sha256,
-    write_paths: data.getAll("write_path").map((path, index) => ({ path: path.trim(), sha256: data.getAll("write_sha")[index] })),
-    ...values,
-  };
-  const serialized = JSON.stringify(payload);
-  if (draftBody !== serialized) { draftBody = serialized; draftKey = crypto.randomUUID(); }
-  const epoch = taskEpoch;
-  $("send").disabled = true;
-  try {
-    const result = await request("/tasks", { body: payload, headers: { "Idempotency-Key": draftKey } });
-    if (epoch === taskEpoch) await selectTask(result.task_id);
-  } catch (error) {
-    if (epoch === taskEpoch) fieldError(error.message, error.status === 422 ? serverField(error.message) : null);
-  } finally { if (epoch === taskEpoch) renderVerification(); }
-});
-
 async function signedIn() {
   const epoch = ++authEpoch;
   await session();
@@ -591,20 +554,12 @@ function signedOut() {
   const project = state.project;
   resetTask();
   savePreference("dashboard-project", project);
-  form.reset();
+  draft = null;
   $("workspace").hidden = true;
   $("login").hidden = false;
   $("login-help").textContent = "바탕화면의 WSL Dev Harness 바로가기로 열면 자동 로그인됩니다.";
 }
 
-for (const [name, label] of instructionFields) {
-  const control = el("textarea");
-  control.name = name;
-  control.rows = 2;
-  control.required = name !== "required_outputs";
-  control.placeholder = "한 줄에 한 항목";
-  $("instructions").append(field(label, control));
-}
 $("logout").addEventListener("click", async () => {
   try { await request("/logout", { method: "POST" }); signedOut(); }
   catch (error) { if (error.status !== 401) tell(error.message); }
@@ -636,7 +591,6 @@ $("chat-input").addEventListener("keydown", event => {
     $("chat-form").requestSubmit();
   }
 });
-$("close-order").addEventListener("click", () => { form.hidden = true; $("chat-input").focus(); });
 for (const [control, panel] of [["view-flow", "desktopFlow"], ["view-detail", "desktopDetail"]]) {
   $(control).addEventListener("click", () => {
     const visible = $(control).getAttribute("aria-pressed") !== "true";
@@ -644,8 +598,6 @@ for (const [control, panel] of [["view-flow", "desktopFlow"], ["view-detail", "d
     $("workspace").dataset[panel] = String(visible);
   });
 }
-$("baseline").addEventListener("click", loadBaseline);
-$("add-path").addEventListener("click", () => addPath().focus());
 mobile.addEventListener("change", render);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && !$("workspace").hidden) {

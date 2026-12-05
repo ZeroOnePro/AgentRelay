@@ -45,7 +45,7 @@ def build_app(harness, journal, state, static_dir, port):
     sessions = Sessions(state)
     snapshots = Snapshots(harness, journal)
     commands = Commands(harness, snapshots)
-    chat = Chat(harness, snapshots)
+    chat = Chat(harness, snapshots, commands)
     allowed_host = f"127.0.0.1:{port}"
 
     async def security(request, call_next):

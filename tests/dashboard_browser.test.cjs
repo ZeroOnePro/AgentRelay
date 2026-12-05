@@ -62,30 +62,22 @@ for (const [name, viewport] of cases) {
     if (process.env.DASHBOARD_VISUAL_DIR) {
       await page.screenshot({ path: path.join(process.env.DASHBOARD_VISUAL_DIR, name + "-answer.png") });
     }
-    assert.equal(await page.locator("#order").isHidden(), true);
+    assert.equal(await page.locator("#order").count(), 0);
+    const submitted = page.waitForRequest(request => request.url().endsWith("/api/v1/tasks") && request.method() === "POST");
     await chat.fill("Set value to 2");
-    await page.getByRole("button", { name: "지시 보내기" }).click();
-    await page.getByText("프로젝트 변경 요청", { exact: true }).waitFor();
-    assert.equal(await page.locator("input[name=harness]").inputValue(), "codex_oss");
-    assert.equal(await page.getByLabel("실행할 지시", { exact: true }).inputValue(), "Set value to 2");
-    await page.locator("#verification-list").getByText(/python 프로젝트/).waitFor();
+    await chat.press("Enter");
+    await page.locator(".chat-plan").getByText("app.py", { exact: true }).waitFor();
+    await page.locator(".chat-check-plan").getByText(/python 프로젝트/).waitFor();
     if (name === "desktop") {
       const flow = await page.locator("#flow-panel").boundingBox();
       const chatPanel = await page.locator("#chat-panel").boundingBox();
       assert.ok(flow.x >= chatPanel.x + chatPanel.width - 1 && Math.abs(flow.y - chatPanel.y) < 3,
         "the automatically opened flow belongs beside the chat");
-      await page.locator("#flow-chat-status").getByText(/작업 실행을 기다리고/).waitFor();
     }
-    await page.getByText("작업 지시 상세", { exact: true }).click();
-    await page.waitForFunction(() => document.querySelector('[name="revision"]').value.length >= 40);
-    await page.getByRole("button", { name: "경로 추가" }).click();
-    await page.getByLabel("프로젝트 상대 경로").fill("app.py");
-    assert.match(await page.getByLabel("SHA-256", { exact: true }).inputValue(), /^[a-f0-9]{64}$/);
-    assert.equal(await page.getByLabel("명령 인자(JSON 배열)").count(), 0);
-    await page.getByText("실행 기준과 보고 방식 수정", { exact: true }).click();
-    assert.match(await page.getByLabel("수행 단계", { exact: true }).inputValue(), /요청 범위/);
-    await page.getByLabel("필수 산출물").fill("app.py");
-    await page.getByRole("button", { name: "작업 실행", exact: true }).click();
+    const body = (await submitted).postDataJSON();
+    assert.equal(body.goal, "Set value to 2");
+    assert.equal(body.write_paths[0].path, "app.py");
+    assert.equal(Object.hasOwn(body, "acceptance"), false);
     await page.locator("#connection[data-state=online]").waitFor();
     await page.locator("#top-task [data-state=queued]").waitFor();
     await page.getByRole("button", { name: "작업 취소" }).waitFor();
@@ -111,7 +103,10 @@ for (const [name, viewport] of cases) {
     await page.getByRole("button", { name: "최신 로그 보기" }).click();
     child.stdin.write("append\n");
     await page.locator(".log-page pre").getByText(/streamed log/).waitFor();
-    await page.getByRole("tab", { name: "변경 파일" }).click();
+    if (name === "mobile") await page.getByRole("button", { name: "채팅", exact: true }).click();
+    await chat.fill("변경 검토");
+    await chat.press("Enter");
+    await page.getByRole("tab", { name: "변경 파일" }).waitFor();
     await page.getByRole("combobox", { name: "변경 파일", exact: true }).selectOption("app.py");
     await page.locator(".diff-remove").getByText("- value = 1").waitFor();
     await page.locator(".diff-add").getByText("+ value = 2").waitFor();

@@ -197,9 +197,12 @@ pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px; b
 [data-desktop-detail=true] .inspector { display: block; border-left: 0; }
 .flow-scroll { flex: 1 1 auto; max-height: none; min-height: 0; }
 .flow-chat-status { padding: 8px 14px 12px; color: var(--muted); overflow-wrap: anywhere; }
-.verification-plan { border-left: 2px solid var(--run); padding: 3px 0 3px 10px; }
-.verification-plan p, .verification-plan ul { color: var(--muted); margin: 3px 0; }
-.verification-plan ul { padding-left: 20px; }
+.chat-plan { margin-top: 10px; padding: 12px 14px; background: var(--card); border: 1px solid var(--line); border-radius: 11px; }
+.chat-plan h3 { font-size: 14px; }
+.chat-plan p { margin: 4px 0 7px; font-size: 13px; }
+.chat-plan code { display: inline-block; padding: 2px 5px; margin: 2px 4px 3px 0; border-radius: 5px; background: var(--bg); overflow-wrap: anywhere; }
+.chat-check-plan { color: var(--muted); font-size: 13px; margin: 4px 0 10px; padding-left: 20px; }
+.message.answer > button { margin-top: 8px; }
 .chat { align-items: center; background: var(--bg); }
 .chat[data-empty=true] { justify-content: center; padding-bottom: clamp(0px, 10vh, 110px); }
 .chat-checks, .task-actions { width: min(calc(100% - 40px), var(--column)); color: var(--muted); font-size: 13px; }
