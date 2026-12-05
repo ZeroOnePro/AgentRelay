@@ -2,6 +2,60 @@
 
 ChatGPT calls a custom MCP plugin over the OpenAI Secure MCP Tunnel. The local tunnel client forwards to Streamable HTTP on 127.0.0.1:8769/mcp. The Python FastMCP service exposes guarded file operations, read-only Git inspection, and an asynchronous job queue. Jobs copy a project snapshot and run with bubblewrap. Job IDs enable polling, bounded log retrieval and cancellation. Local config selects projects, snapshot exclusions and resource policy; tunnel credentials are separate from the MCP process.
 
-The worker pool is calculated once at startup as the minimum of CPU affinity minus reserve, available RAM minus reserve divided by the estimated per-worker memory, available disk divided by snapshot limit, and configured upper bound. It cannot prevent CPU/memory exhaustion and does not dynamically scale during a session. For heavy builds reduce the cap or increase the estimate.
+The worker pool is calculated once at startup as the minimum of CPU affinity minus reserve, available RAM minus reserve divided by the estimated per-worker memory, available disk divided by snapshot limit, and configured upper bound. It cannot prevent CPU/memory exhaustion and sets a startup concurrency ceiling; live admission checks can now reduce concurrent admission within this ceiling. For heavy builds reduce the cap or increase the estimate.
 
 Optional read-only input files are exposed inside jobs at `/inputs/<label>`. Successful jobs can hash and export selected outputs to a locally configured directory, without mounting the destination in the sandbox.
+
+## v0.3.0 development loop
+
+Use `search_code` for bounded literal search, `apply_changes` for SHA256-guarded batches, `run_pipeline` for sequential commands in the same snapshot, `continue_job` to fork an executed job's sandbox, and `list_jobs` for occupancy. The weighted scheduler admits a job only if its requested slots fit the current startup capacity. Weights are scheduling estimates, not CPU or memory enforcement. A failed command stops a pipeline; a completed snapshot may be forked for diagnosis. Changes do not propagate back automatically.
+
+A local operator may stage a JDK and Gradle distribution with `prepare-java.sh`; the sandbox mounts only that prepared runtime and optional read-only `modules-2` dependency cache. Systemd user services are optional. The GitHub connector may publish a separate remote commit, with local checkout reconciliation handled explicitly.
+
+## v0.4.0 state and source reconciliation
+
+A protected job index stores metadata atomically at queue, start, and completion boundaries. At restart, completed jobs and their logs remain accessible, while queued/running jobs are marked interrupted (not automatically replayed). `read_job_file` reads bounded text from an executed snapshot; `apply_job_changes` copies selected text files only from successful jobs after verifying both output and current-source SHA256. `make_directory` creates one directory at a time. `git_commit_branch` creates a commit on a new `harness/*` ref using a temporary index, explicit selected paths, the expected base HEAD and content hashes. It never checks out the branch, stages files in the user's index, or pushes. GitHub publication or locally approved push is separate.
+
+## v0.5.0 execution and orchestration
+
+`run_batch` validates independent requests and capacity before submitting jobs; a storage failure during submission can leave a partial batch, whose accepted IDs are returned. `wait_jobs` polls a group for up to 15 seconds. Dependent commands use `run_pipeline` or a successful job continuation. `cwd` is snapshot-relative and rejects traversal and symlinks. `run_terminal` allocates PTY-backed stdio in the existing isolated sandbox; input, resize, bounded output and cancellation operate by job ID. PTY jobs do not survive a server restart, do not grant host access, and do not promise full controlling-terminal job control. Dynamic admission uses live memory and free disk, bounded by the startup worker ceiling; it does not forcibly stop jobs when pressure increases.
+
+Docker integration uses a separate local approval path. The remote request contains the project, context, exact Dockerfile hash and requested RUN network mode. The local operator stages and fingerprints the context, approves the build, then the CLI invokes the daemon and records status/logs. There is no socket mount into sandbox jobs or unattended execution. The deployment script performs rollback and probes the restored release on upgrade failure.
+
+## v0.6.0 universal development layer
+
+Dynamic project registry: only fresh direct workspace children created by the server are admitted automatically. The persisted registry records root and directory identity; a replacement directory fails closed. Existing directory registration is local-only. Project profiles are manifest-derived and non-executing. Suggested commands run through the existing offline pipeline/worker, not a host executor.
+
+Dependency request records bind a project, manager, manifest directory and exact content hashes. The local CLI reviews/rechecks the manifest hashes, fetches pip wheels or npm registry packages with lifecycle scripts disabled, and stores a bounded ZIP plus its SHA256. The server reads ready records without reloading configuration and mounts only the selected verified bundle read-only for the dependency job. Installation and user-selected commands occur in the same disposable snapshot. Reuse is bound to the project and manifest bytes, not a global writable cache. Other ecosystems retain explicit staging/provisioning.
+
+Task records persist checklist descriptions, revisions, status and job IDs. Passed steps require successful jobs from the same project. This is an evidence ledger, not an autonomous background agent. Web checks run the application and loopback HTTP/optional headless browser together inside a job; no host port forwarding or browser sandbox disabling. GitHub creation/clone/push are explicitly local operations, not new remote credential capabilities.
+
+## v0.8.0–v0.9.0 model worker and lifecycle
+
+The opt-in agent loop selects an explicitly configured OpenAI or local Ollama provider; it does not automatically fall back to the cloud. Each new Ollama agent pins its model name and manifest digest, and verifies the pin on inference. The supervisor provides acceptance commands and exact writable paths; model completion alone does not establish success.
+
+A locally enabled periodic maintenance worker discovers official Ollama coding/agentic model tags, checks registry manifests and resource budgets, and compares one eligible candidate with the current model on the same isolated eight-case coding suite. A candidate must preserve every baseline success, pass at least seven cases, and improve quality or reduce latency/tokens by the specified margin. Promotion atomically writes the active and previous model pins to the local model registry. Unknown candidates, failures and insufficient resources leave the active model unchanged. The scheduler defers while development work is active; new agent starts are temporarily unavailable during maintenance. A rollback is armed after promotion and triggers on three consecutive inference failures if the previous pin is still available. This is a bounded synthetic benchmark rather than a comprehensive real-project evaluation. The model.status and model.rollback capabilities expose the lifecycle without new MCP tools.
+
+## v0.9.1 structured worker protocol
+
+Actual v0.9.0 model trials found mismatched read tool naming and malformed action envelopes. Internal file.read now uses the stable file naming convention and validates the same typed arguments advertised to the worker. Ollama receives a constrained response JSON Schema; all providers are validated before dispatch. Compact signatures reduce repeated prompt size, while the server retains full argument schemas. Timing separates load, prefill and decode where the Ollama response provides durations. The benchmark gate is versioned because the response protocol has changed. See EXPERIMENTS.md for deployed v0.9.0 evidence and unverified v0.9.1 integration boundaries.
+
+## v0.10.0 supervisor handoff and retrieval
+
+The advisory router uses explicit risks, goal patterns and bounded write scope. supervisor.submit launches local work only on the local route. Blocked agents remain durable, and the inbox suppresses superseded or resolved records. Handoff contains bounded current source excerpts, hashes, original acceptance, historical attempts and owned logs. GPT can use scoped primitives and verify the original acceptance via supervisor.verify, then close the item using that successful job ID. No automatic ChatGPT callback or new paid API integration is assumed. Context search ranks bounded source excerpts and can optionally rerank using an explicitly configured installed local embedding model; no remote embedding provider. Historical task memory is evidence, not authoritative current source. Read-only subagent batches execute serially to respect one local inference device. Browser E2E uses bounded Playwright interactions in the existing isolated loopback job environment. Actual availability depends on local runtime installation.
+
+## v0.11.0 reliability controller
+
+Required outputs are an optional subset of the supervisor-approved write paths; the controller refuses premature finish when an output is missing or unreadable. Independent acceptance commands remain authoritative. Invalid model protocol responses are rejected and corrected within the same step budget (three consecutive failures escalate). Provider outages remain distinct from protocol errors. The controller uses exact approved source hashes to block unchanged-source repeated acceptance failures. It keeps typed failure evidence and bounded read-only delegation results. Context packs combine ranked current source and previous evidence; semantic reranking remains explicitly local and opt-in. Metrics count local usage, not GPT billing. GPU-size preference changes discovery ordering only; benchmark correctness and timing gates remain unchanged.
+
+## v0.11.0 supervisor-only host and remote brokers
+
+Host file operations use explicitly registered project-scoped Desktop/Downloads roots, pinned directory identity, descriptor traversal with no-follow, bounded file types, regular single-link file checks, and exclusive new output creation. Destructive operations are persisted exact requests and executed only by the local preflight approval CLI. Git read operations target an exact locally registered GitHub repository via an isolated protected bare cache, a fixed transport and approved auth mode. Writes require exact commit and local approval; pull transfers cached objects and fast-forwards a clean matching branch, push transfers reviewed local objects into the protected cache and performs non-force push plus remote ref verification. Conflict staging is explicit and hash guarded. No Local Worker or sandbox authority is expanded.
+
+## v0.11.1 host input data plane
+
+Host Broker -> SHA256-verified job-private staging -> individual read-only /inputs mounts -> offline build pipeline -> existing successful artifact export. The input data plane is distinct from the project snapshot and excludes generated directories exactly as before.
+
+## v0.11.2 trusted-main release discovery
+
+Independent local timer -> fixed GitHub main -> descendant check and pinned deployment-authority hashes -> immutable release manifest -> existing deployment queue -> idle/drain/preflight/rollback/readiness. Operator opt-in is separate from editable workspace and MCP. Agent/workflow/model activity is included in the idle gate; ordinary runtime releases are automatic after the grant. Supervisor and installation authority changes still require local review.
