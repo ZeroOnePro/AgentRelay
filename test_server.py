@@ -607,6 +607,57 @@ class HostOperationTests(unittest.TestCase):
         self.assertEqual('SYNTHETIC_RESULT\n',s.host_operation_logs('demo',job['id'])['text'])
         self.assertEqual(0,s.host_operation_status('demo',job['id'])['exit_code'])
 
+    def test_host_request_key_reconnects_without_replaying_even_after_revocation(self):
+        self.install()
+        ready=s.host_operation_readiness('demo',['diagnostic'])
+        self.assertTrue(ready['ready'])
+        fingerprint=ready['operations'][0]['fingerprint']
+        job=s.host_operation_submit('demo','diagnostic','task:step:1',fingerprint)
+        self.assertEqual(job,s.host_operation_submit('demo','diagnostic','task:step:1',fingerprint))
+        done=self.execute(job)
+        self.assertEqual('succeeded',done['status'])
+        self.assertEqual(done,s.host_operation_submit('demo','diagnostic','task:step:1',fingerprint))
+        s.host_ops_save(s.host_ops_root()/'policy.json',{'version':1,'operations':{}})
+        self.assertEqual(done,s.host_operation_submit('demo','diagnostic','task:step:1',fingerprint))
+        with self.assertRaises(ValueError):
+            s.host_operation_submit('demo','diagnostic','new-attempt',fingerprint)
+        self.assertEqual([job['id']],[x['id'] for x in s.host_operation_history('demo')['jobs']])
+        self.assertEqual([],s.host_operation_history('other')['jobs'])
+
+    def test_host_checklist_readiness_and_pinned_request_reject_changes(self):
+        self.install()
+        ready=s.invoke_capability('host.operation.readiness',{'project':'demo','operations':['diagnostic','missing']})
+        self.assertFalse(ready['ready'])
+        self.assertEqual(['ready','not_enabled'],[x['status'] for x in ready['operations']])
+        self.assertEqual([],s.host_operation_history('demo')['jobs'])
+        fingerprint=ready['operations'][0]['fingerprint']
+        self.install(output='status')
+        with self.assertRaises(ValueError):
+            s.host_operation_submit('demo','diagnostic','attempt',fingerprint)
+        self.assertEqual([],s.host_operation_history('demo')['jobs'])
+        self.install(approval='each')
+        ready=s.host_operation_readiness('demo',['diagnostic'])
+        self.assertEqual('local_approval_required',ready['operations'][0]['status'])
+        job=s.host_operation_submit('demo','diagnostic','attempt')
+        self.assertEqual('awaiting_local_approval',job['status'])
+        self.assertEqual(job,s.host_operation_submit('demo','diagnostic','attempt'))
+        with self.assertRaises(ValueError):s.host_operation_submit('demo','different','attempt')
+        with self.assertRaises(ValueError):s.host_operation_submit('demo','diagnostic','attempt','0'*64)
+        self.assertEqual('not_enabled',s.host_operation_readiness('other',['diagnostic'])['operations'][0]['status'])
+
+    def test_host_failed_receipt_requires_explicit_new_key_for_retry(self):
+        self.install()
+        job=s.host_operation_submit('demo','diagnostic','attempt:1')
+        directory,record=s.host_ops_record(job['id'])
+        record.update(status='failed',exit_code=1,diagnostic_code='HOST_PROCESS_EXIT_NONZERO')
+        s.host_ops_save(directory/'status.json',record)
+        self.assertEqual('failed',s.host_operation_submit('demo','diagnostic','attempt:1')['status'])
+        retry=s.host_operation_submit('demo','diagnostic','attempt:2')
+        self.assertNotEqual(job['id'],retry['id'])
+        self.assertEqual('queued',retry['status'])
+        self.assertTrue(s.host_operation_history('demo','diagnostic',1)['truncated'])
+        self.assertEqual(retry['id'],s.host_operation_history('demo','diagnostic',1)['jobs'][0]['id'])
+
     def test_failed_recipe_exposes_only_fixed_diagnostic(self):
         import hashlib, json
         for payload,expected,mode in [

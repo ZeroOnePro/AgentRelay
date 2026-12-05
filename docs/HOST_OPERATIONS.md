@@ -33,3 +33,7 @@ The broker runs a single local worker under the harness UID, with bounded output
 ## Verification
 
 Offline tests cover disabled defaults, no remote approval or argv, exact file pins, project scoping, private policy files, durable result, local approval, cancellation, timeout/output limit, and fixed diagnostic response validation. Real Windows, live Docker and production operations are not validated by the isolated test runner.
+
+## Reconnect to a host operation
+
+Use `host.operation.readiness` to check an approved recipe and obtain its fingerprint. Pass that fingerprint and a stable `request_key` to `host.operation.submit`. A repeated key returns the existing receipt for the same recipe. Use `host.operation.history` to recover recent receipts after reconnecting. These calls retain local approval requirements.
