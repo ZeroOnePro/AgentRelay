@@ -1,0 +1,67 @@
+"""Test the deploy/rollback state machine with fake services in a temporary home."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+class DeployTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root=Path(self.tmp.name)
+        self.home=root/'home';self.home.mkdir()
+        self.src=root/'source';self.src.mkdir()
+        self.dest=self.home/'.local/share/wsl-dev-harness'
+        (self.dest/'.venv/bin').mkdir(parents=True)
+        self.bin=root/'bin';self.bin.mkdir()
+        self.files=('server.py','probe.py','test_server.py','configure.py','requirements.txt','start-server.sh','start-tunnel.sh')
+        for name in self.files:
+            (self.dest/name).write_text('old '+name)
+        self.script(self.dest/'.venv/bin/python',"""#!/bin/bash
+if [[ "$1" == "-" ]]; then cat >/dev/null; exit 0; fi
+if [[ "$1" == "-m" ]]; then exit 0; fi
+if [[ "$FAIL_NEW_PROBE" == 1 ]] && grep -q '^new ' "$1"; then exit 1; fi
+exit 0
+""")
+        self.script(self.bin/'systemctl','#!/bin/bash\nexit 0\n')
+        self.script(self.bin/'sleep','#!/bin/bash\nexit 0\n')
+        self.script(self.bin/'curl','#!/bin/bash\nprintf ready\n')
+        health=self.home/'.local/share/openai-tunnel/health.url'
+        health.parent.mkdir(parents=True)
+        health.write_text('http://127.0.0.1:12345')
+        shutil.copy2(Path(__file__).with_name('deploy.sh'),self.src/'deploy.sh')
+        self.script(self.src/'upgrade.sh',"""#!/bin/bash
+set -e
+d="$HOME/.local/share/wsl-dev-harness"
+for f in server.py probe.py test_server.py configure.py requirements.txt start-server.sh start-tunnel.sh; do
+  echo "new $f" > "$d/$f"
+done
+if [[ "$FAIL_UPGRADE" == 1 ]]; then exit 1; fi
+""")
+    def script(self,path,content):
+        path.write_text(content);path.chmod(0o700)
+    def deploy(self,**extra):
+        env=dict(os.environ,HOME=str(self.home),PATH=str(self.bin)+':/usr/bin:/bin',**extra)
+        return subprocess.run(['bash',str(self.src/'deploy.sh')],env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=20)
+    def assert_release(self,version):
+        for name in self.files:
+            self.assertEqual((self.dest/name).read_text().strip(),version+' '+name)
+    def test_deploy_success(self):
+        r=self.deploy()
+        self.assertEqual(r.returncode,0,r.stdout)
+        self.assert_release('new')
+        self.assertIn('Deployment complete',r.stdout)
+    def test_rollback_on_failed_probe(self):
+        r=self.deploy(FAIL_NEW_PROBE='1')
+        self.assertNotEqual(r.returncode,0,r.stdout)
+        self.assert_release('old')
+        self.assertIn('ROLLBACK_OK',r.stdout)
+    def test_rollback_on_partial_upgrade(self):
+        r=self.deploy(FAIL_UPGRADE='1')
+        self.assertNotEqual(r.returncode,0,r.stdout)
+        self.assert_release('old')
+        self.assertIn('ROLLBACK_OK',r.stdout)
+
+if __name__=='__main__':unittest.main()

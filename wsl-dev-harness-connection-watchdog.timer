@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic WSL Dev Harness MCP connection check
+
+[Timer]
+OnBootSec=90s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

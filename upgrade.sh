@@ -5,6 +5,9 @@ SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 DEST="$HOME/.local/share/wsl-dev-harness"
 STATE="$HOME/.local/state/wsl-dev-harness"
 [[ -d "$DEST/.venv" ]] || { echo 'No old installation; use install.sh'; exit 1; }
+if systemctl --user is-active --quiet wsl-dev-harness.service 2>/dev/null; then
+  echo 'STOP: stop the systemd MCP service after all jobs finish.' >&2; exit 1
+fi
 if [[ -f "$STATE/server.pid" ]] && kill -0 "$(cat "$STATE/server.pid")" 2>/dev/null; then
   echo 'STOP: stop the existing server after all jobs finish (see docs/SETUP.md).' >&2; exit 1
 fi
