@@ -22,7 +22,7 @@ def map_state(status):
     return STATE[status]
 
 
-def node(id, kind, state, rank, *, model=None, jobs=(), record=None):
+def node(id, kind, state, rank, *, model=None, jobs=(), record=None, provider=None, provider_name=None):
     record = record or {}
     titles = {
         "origin": "요청", "work_order": "작업 지시", "router": "실행기 선택",
@@ -30,8 +30,8 @@ def node(id, kind, state, rank, *, model=None, jobs=(), record=None):
         "review": "검토", "apply": "반영", "cleanup": "정리",
     }
     return {
-        "id": id, "kind": kind, "title": titles.get(kind, id),
-        "state": state, "rank": rank, "lane": 0, "harness": "codex_oss" if kind == "agent" else None,
+        "id": id, "kind": kind, "title": provider_name if kind == "agent" and provider_name else titles.get(kind, id),
+        "state": state, "rank": rank, "lane": 0, "harness": (provider or "codex_oss") if kind == "agent" else None,
         "model": model, "started_at": record.get("started_at", record.get("created_at")),
         "ended_at": record.get("finished_at"), "job_ids": list(jobs),
     }
@@ -48,12 +48,13 @@ class Snapshots:
 
     def agents(self, project=None):
         projects = self.h.list_projects() if project is None else [project]
-        readiness = {name: self.h.codex_readiness(name) for name in projects}
-        return [
-            {"id": "codex_oss", "name": "Codex", "registered": True, "readiness": readiness},
-            {"id": "claude_code", "name": "Claude Code", "registered": False, "readiness": {}},
-            {"id": "local_llm", "name": "Local LLM", "registered": False, "readiness": {}},
-        ]
+        rows = []
+        for adapter in self.h.CODEX.adapters.values():
+            readiness = {name: self.h.CODEX.provider_readiness(name, adapter.id) for name in projects}
+            rows.append({"id": adapter.id, "name": adapter.name,
+                         "registered": adapter.id == "codex_oss" or any(r.get("ready") for r in readiness.values()),
+                         "capabilities": sorted(adapter.capabilities), "readiness": readiness})
+        return rows
 
     def tasks(self, project, limit, before, *, unfinished=False, include_steps=False):
         if project is not None:
@@ -93,7 +94,7 @@ class Snapshots:
             **({"remaining_steps": [{"text": step["description"], "state": step["status"]}
                                     for step in task["steps"] if step["status"] != "passed"]}
                if include_steps else {}),
-            "harness": web.get("harness", "codex_oss" if runner == "agent" else None),
+            "harness": (child or {}).get("backend", web.get("harness", "codex_oss" if runner == "agent" else None)),
             "model": (child or {}).get("model_pin", {}).get("model"),
             "planner": web.get("planner"), "execution_reason": e.get("reason"),
             "route_reason": web.get("route_reason"), "origin": web.get("origin"), "created_at": task["created_at"],
@@ -121,7 +122,7 @@ class Snapshots:
     def candidate_file(self, task_id, path):
         with self.h.LOCK:
             task, child = self.related(task_id)
-            if not child or child.get("backend") != "codex_oss":
+            if not child or not self.h.CODEX.supports(child.get("backend")):
                 raise ValueError("No available candidate")
             file = self.h.codex_candidate_file(child["id"], path)
             expected = child["changes"][path]["before"]
@@ -204,8 +205,11 @@ class Snapshots:
         accept = "succeeded" if check["total"] and check["passed"] == check["total"] else (
             "failed" if child.get("acceptance_job") else ("running" if child.get("candidate_sha256") and child.get("status") == "running" else "queued"))
         reviewed = bool(child.get("review"))
+        provider = summary.get("harness") or "codex_oss"
+        provider_name = self.h.CODEX.adapter(provider).name if self.h.CODEX.supports(provider) else provider
+        agent_node = "agent:" + provider
         states = [
-            ("router", "router", "succeeded"), ("agent:codex_oss", "agent", worker),
+            ("router", "router", "succeeded"), (agent_node, "agent", worker),
             ("scope_check", "scope_check", "succeeded" if child.get("candidate_sha256") else "queued"),
             ("acceptance", "acceptance", accept),
             ("review", "review", "succeeded" if reviewed else ("review_pending" if has_candidate else "queued")),
@@ -214,10 +218,10 @@ class Snapshots:
         ]
         nodes = [node(id, kind, state, rank, model=summary["model"] if kind == "agent" else None,
                       jobs=child.get("jobs", ()) if kind in ("agent", "acceptance") else (),
-                      record=child if kind == "agent" else None)
+                      record=child if kind == "agent" else None, provider=provider, provider_name=provider_name)
                  for rank, (id, kind, state) in enumerate(states, 2)]
         ids = ["work_order", *(n["id"] for n in nodes)]
-        return candidate, nodes, [edge(a, b) for a, b in zip(ids, ids[1:])] + [edge("review", "agent:codex_oss", "correction")]
+        return candidate, nodes, [edge(a, b) for a, b in zip(ids, ids[1:])] + [edge("review", agent_node, "correction")]
 
     def workflow_nodes(self, steps):
         remaining = {step["id"]: step for step in steps}

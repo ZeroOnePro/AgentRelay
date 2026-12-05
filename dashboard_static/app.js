@@ -4,11 +4,11 @@ import { createInspector } from "./inspector.js";
 
 const $ = id => document.getElementById(id);
 const activeStates = new Set(["created", "planning", "pending", "queued", "running", "verifying", "review_pending", "correction_pending"]);
-const state = { projects: [], project: null, tasks: [], id: null, snapshot: null, node: null, next: null, messages: [] };
+const state = { projects: [], project: null, providers: [], tasks: [], id: null, snapshot: null, node: null, next: null, messages: [] };
 let listEpoch = 0, taskEpoch = 0, authEpoch = 0, notice, refreshAfter, renderedFlow, renderedMessages;
 let snapshotRequest = 0;
 let flowMode = "run";
-let chatEpoch = 0, chatBusy = false, conversation = [], flowNotice = "", draft = null;
+let chatEpoch = 0, chatBusy = false, conversation = [], flowNotice = "", draft = null, conversationId = null;
 const inspector = createInspector($("inspector"), command);
 function button(text, action, className) {
   const control = el("button", className, text);
@@ -68,6 +68,15 @@ function sidebar() {
     projects.append(item);
   }
   if (!state.projects.length) projects.append(el("p", "muted", "등록된 프로젝트가 없습니다."));
+  const providers = heading("AI 실행기");
+  providers.classList.add("project-list");
+  for (const provider of state.providers) {
+    const row = el("div", "project-row");
+    row.append(el("span", "project-mark", provider.name.slice(0, 1).toUpperCase()),
+      el("span", "", provider.name), el("span", "muted", provider.ready ? "준비" : "미연결"));
+    row.title = (provider.capabilities || []).join(", ");
+    providers.append(row);
+  }
   const ongoing = heading("열린 작업"), history = heading("작업 이력");
   ongoing.classList.add("task-list");
   history.classList.add("task-list");
@@ -79,7 +88,19 @@ function sidebar() {
     (finished ? history : ongoing).append(item);
   }
   if (state.next) history.append(button("이전 작업 더 보기", () => loadTasks(state.next)));
-  $("task-list").replaceChildren(projects, ...[ongoing, history].filter(section => section.children.length > 1));
+  $("task-list").replaceChildren(projects, ...[providers, ongoing, history].filter(section => section.children.length > 1));
+}
+
+async function loadProviders() {
+  const project = state.project;
+  state.providers = [];
+  if (!project) return;
+  try {
+    const data = await request("/providers?" + new URLSearchParams({project}));
+    if (state.project !== project || $("workspace").hidden) return;
+    state.providers = data.providers;
+    sidebar();
+  } catch { /* Older server or unavailable provider discovery: do not invent readiness. */ }
 }
 
 async function loadTasks(before) {
@@ -114,8 +135,9 @@ function chooseProject(project) {
   savePreference("dashboard-project", project);
   state.tasks = [];
   state.next = null;
-  newTask();
+  newTask(true);
   loadTasks();
+  loadProviders();
 }
 
 function resetTask() {
@@ -130,11 +152,15 @@ function resetTask() {
   tell("");
 }
 
-function newTask() {
+function newTask(restore = false) {
   resetTask();
   chatEpoch++;
   chatBusy = false;
   conversation = [];
+  const key = "dashboard-conversation:" + state.project;
+  const saved = restore && state.project ? sessionStorage.getItem(key) : null;
+  conversationId = saved && /^[a-f0-9]{32}$/.test(saved) ? saved : crypto.randomUUID().replaceAll("-", "");
+  if (state.project) savePreference(key, conversationId);
   flowNotice = "";
   $("chat-input").value = "";
   $("chat-send").disabled = false;
@@ -144,6 +170,21 @@ function newTask() {
   drawer(false);
   render();
   health();
+  if (saved) return restoreConversation(state.project, conversationId, chatEpoch);
+}
+
+async function restoreConversation(project, id, epoch) {
+  chatWorking(true);
+  try {
+    const data = await request("/conversations/" + encodeURIComponent(id) + "?" + new URLSearchParams({ project }));
+    if (epoch !== chatEpoch || id !== conversationId) return;
+    conversation = data.messages.map(m => m.role === "user" ? { user: true, text: m.text }
+      : { answer: true, text: m.text });
+  } catch (error) {
+    if (epoch === chatEpoch) tell(error.message);
+  } finally {
+    if (epoch === chatEpoch) { chatWorking(false); render(); }
+  }
 }
 
 function render() {
@@ -295,7 +336,6 @@ async function executeDraft(plan) {
   }
 }
 
-const proceed = /^(?:(?:응|그래|좋아)[ ,]*|(?:그대로|이어서|계속) )*(?:진행해(?:줘|라|요)?|실행해(?:줘|라|요)?|시작해(?:줘|라|요)?|계속해(?:줘|라|요)?|진행|실행|go ahead|run it)[.!? ]*$/i;
 const abandon = /^(?:이 |현재 )?(?:작업 |계획 )?(?:취소|취소해(?:줘|라|요)?|중지|그만)[.!? ]*$/i;
 const reviewRequest = /^(?:변경 검토|후보 검토|승인해(?:줘|라|요)?|후보 승인)[.!? ]*$/i;
 
@@ -326,23 +366,12 @@ async function sendChat(event) {
   const input = $("chat-input");
   const message = input.value.trim();
   if (!message || !state.project || chatBusy) return;
-  const context = conversation.filter(entry => entry.user).slice(-4).map(entry => entry.text.slice(0, 1000));
+  const id = conversationId;
   const epoch = chatEpoch;
   const project = state.project;
   input.value = "";
   tell("");
   conversation.push({ user: true, text: message });
-  if (proceed.test(message)) {
-    if (draft) await executeDraft(draft);
-    else {
-      const text = state.snapshot
-        ? "선택한 작업은 " + stateLabel(state.snapshot.task.state).textContent.trim() + " 상태입니다."
-        : "어떤 작업을 시작할지 말씀해 주세요.";
-      conversation.push({ answer: true, text });
-      render();
-    }
-    return;
-  }
   if (abandon.test(message)) {
     if (draft && !state.id) {
       draft = null;
@@ -362,17 +391,17 @@ async function sendChat(event) {
   }
   draft = null;
   chatWorking(true);
-  flowNotice = "요청을 분류하고 있습니다.";
+  flowNotice = "AI가 요청을 분석하고 있습니다.";
   openDesktopFlow();
   const waiting = { system: true, text: "지시를 확인하고 있습니다…" };
   conversation.push(waiting);
   render();
   try {
-    const result = await request("/chat", { body: { project, message, context, ...(state.id && { task_id: state.id }) } });
+    const result = await request("/chat", { body: { project, message, conversation_id: id, ...(state.id && { task_id: state.id }) } });
     if (epoch !== chatEpoch) return;
     if (result.kind === "answer") {
       flowNotice = result.clarification ? "추가 설명을 기다리고 있습니다."
-        : "조회 완료 · 일치하는 기록은 채팅에 표시됩니다.";
+        : "AI 응답 완료";
       conversation.push({ answer: true, text: result.text, tasks: result.tasks, activity: result.activity });
     } else if (result.kind === "correction" && state.id === result.task_id) {
       conversation.push({ answer: true, text: "GPT가 수정 지시를 정리해 기존 작업으로 보냅니다." });
@@ -385,7 +414,7 @@ async function sendChat(event) {
       await executeDraft(draft);
     } else {
       flowNotice = "실행 준비 차단 · 채팅에서 사유를 확인하세요.";
-      conversation.push({ answer: true, text: "실행 요청으로 판단했지만 이 프로젝트에서 Codex를 실행할 수 없습니다. " + (result.blocked_reason || "") });
+      conversation.push({ answer: true, text: "실행 요청으로 판단했지만 이 프로젝트에서 승인된 실행기를 사용할 수 없습니다. " + (result.blocked_reason || "") });
     }
   } catch (error) {
     if (epoch === chatEpoch) {
@@ -550,9 +579,11 @@ async function signedIn() {
   const task = sessionStorage.getItem("dashboard-task");
   state.project = state.projects.includes(previous) ? previous : state.projects[0];
   savePreference("dashboard-project", state.project);
-  newTask();
+  await newTask(true);
+  if (epoch !== authEpoch) return;
   if (previous === state.project && task) selectTask(task);
   loadTasks();
+  loadProviders();
 }
 
 function signedOut() {
@@ -560,6 +591,8 @@ function signedOut() {
   authEpoch++;
   chatEpoch++;
   conversation = [];
+  conversationId = null;
+  state.providers = [];
   listEpoch++;
   const project = state.project;
   resetTask();
