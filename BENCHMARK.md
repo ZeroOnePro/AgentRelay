@@ -16,8 +16,13 @@ The WSL fixture checks unauthenticated rejection, read-only policy, source impor
 | Fixture dependency installation | Real npm download under registry policy, followed by offline install |
 | Real browser | Playwright and locally staged Chromium, inside the offline namespace |
 | Successful MCP replies in the WSL fixture | 45 replies and 62,366 UTF-8 bytes in one recorded run, measured from serialized MCP results. Negative transport checks and rejected tool calls are outside this count. |
-| Regression tests | 314 passed in the WSL source checkout |
+| Regression tests | 317 passed after incorporating the concurrent host-automation changes in current main |
+| Side-by-side local service | Installed in a separate venv. Local MCP rejected anonymous requests and discovered 14 tools with authentication. The existing Harness service and tunnel remained active. |
 | Existing deployment | WSL Dev Harness 0.11.30 before the parallel AgentRelay release |
 | Comparative ChatGPT, Claude, Codex and Claude Code latency/tokens | Unmeasured |
 
 The HTTP fixture measures executable behavior and transport in WSL. It does not measure either commercial Chat client's tool UI, confirmation policy, model token use or external tunnel latency.
+
+## Chat plan usage
+
+Anthropic documents shared limits across Claude Chat and Claude Code on Pro, Max and Ultra. OpenAI documents a December transition to shared ChatGPT and Codex allowances on Plus, Pro and Business and says Instant chat does not draw on that allowance. The WSL tests do not establish whether a particular exhausted account can still invoke write-capable MCP tools in its available Chat mode. [Anthropic plan usage](https://support.claude.com/en/articles/11145838-use-claude-code-with-your-pro-max-or-ultra-plan) · [OpenAI shared allowances](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-usage-limits)
