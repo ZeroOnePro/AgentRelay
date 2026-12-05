@@ -253,7 +253,7 @@ class Controller:
                 r.update(status="blocked", summary="Unchanged candidate already failed independent acceptance",
                          acceptance_job=failed[h])
                 return
-            for argv in r["acceptance"]:
+            for index, argv in enumerate(r["acceptance"], 1):
                 reason = budget.stop_reason(acceptance=True)
                 if cancelled() or reason:
                     raise InterruptedError("Acceptance interrupted: " + (reason or "cancelled"))
@@ -266,7 +266,9 @@ class Controller:
                         s.cancel_job(job["id"])
                     time.sleep(.2)
                 state=s.get_job_status(job["id"])
-                if state["status"]!="succeeded" or state.get("candidate_sha256")!=h:
+                passed = state["status"] == "succeeded" and state.get("candidate_sha256") == h
+                s.dashboard_acceptance(r, index, len(r["acceptance"]), passed, state)
+                if not passed:
                     if state["status"] == "failed" and state.get("exit_code") and state.get("candidate_sha256") == h:
                         r["failed_candidates"] = failed | {h: job["id"]}
                     r.update(status="blocked",summary="Independent acceptance failed",acceptance_job=job["id"]);return

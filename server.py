@@ -1,6 +1,8 @@
 """Local MCP development harness; no tunnel credentials are required by this process."""
 import concurrent.futures
 import contextlib
+from contextvars import ContextVar
+import logging
 import hashlib
 import errno
 import fcntl
@@ -154,6 +156,138 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+
+DASHBOARD_EVENTS = None
+DASHBOARD_JOB_OWNER = ContextVar('dashboard_job_owner', default=None)
+
+
+def start_dashboard_events():
+    dashboard = CONFIG.get('dashboard', {})
+    if isinstance(dashboard, dict) and dashboard.get('enabled') is True:
+        try:
+            from dashboard_events import EventJournal, EventPublisher
+            return EventPublisher(EventJournal(STATE))
+        except Exception:
+            logging.getLogger(__name__).warning('Dashboard event journal unavailable')
+    return None
+
+
+def dashboard_previous(path):
+    if DASHBOARD_EVENTS is None:
+        return None
+    try:
+        with path.open('rb') as record:
+            data = record.read(2_000_001)
+        if len(data) > 2_000_000:
+            return None
+        return json.loads(data)
+    except FileNotFoundError:
+        return {}
+    except Exception:
+        logging.getLogger(__name__).warning('Dashboard previous state unavailable')
+        return None
+
+
+def dashboard_observe(resource, previous, record):
+    if previous is None or DASHBOARD_EVENTS is None:
+        return
+    try:
+        owner = DASHBOARD_EVENTS.job_owners.get(record['id']) if resource == 'job' else None
+        gates = ()
+        if resource == 'workflow' and record.get('execution_task_id'):
+            gates = get_task(record['execution_task_id'])['execution']['plan']['gates']
+        DASHBOARD_EVENTS.observe(resource, previous, record, linked_task=owner, workflow_gates=gates)
+    except Exception:
+        logging.getLogger(__name__).warning('Dashboard state notification failed')
+
+
+def dashboard_publish(record, kind, node, payload):
+    if DASHBOARD_EVENTS is None:
+        return
+    try:
+        owner = DASHBOARD_EVENTS.job_owners.get(record['id'])
+        task_id = record.get('execution_task_id') or owner or record['id']
+        DASHBOARD_EVENTS.publish(task_id, record['project'], kind, node, payload)
+    except Exception:
+        logging.getLogger(__name__).warning('Dashboard notification failed')
+
+
+def dashboard_acceptance(record, index, total, passed, state):
+    dashboard_publish(record, 'acceptance.result', 'acceptance', {
+        'index': index, 'total': total, 'passed': passed,
+        'job_id': state['id'], 'exit_code': state.get('exit_code'),
+    })
+
+
+def dashboard_register_job(job, candidate):
+    if DASHBOARD_EVENTS is None:
+        return
+    try:
+        owner = DASHBOARD_JOB_OWNER.get()
+        if candidate is not None:
+            agent = agent_status(candidate[0])
+            owner = agent.get('execution_task_id') or agent['id']
+        if owner:
+            DASHBOARD_EVENTS.job_owners[job['id']] = owner
+    except Exception:
+        logging.getLogger(__name__).warning('Dashboard job relationship unavailable')
+
+
+@contextlib.contextmanager
+def dashboard_workflow_owner(record):
+    token = DASHBOARD_JOB_OWNER.set(record.get('execution_task_id') or record['id'])
+    try:
+        yield
+    finally:
+        DASHBOARD_JOB_OWNER.reset(token)
+
+
+def dashboard_log_extent(job, log, offset):
+    if DASHBOARD_EVENTS is None:
+        return offset
+    try:
+        end = log.stat().st_size
+        if end > offset:
+            dashboard_publish(job, 'log.appended', 'job:' + job['id'], {
+                'job_id': job['id'], 'offset': offset, 'length': end - offset,
+            })
+            return end
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logging.getLogger(__name__).warning('Dashboard log size unavailable')
+    return offset
+
+
+DASHBOARD_COMMANDS = {
+    'task.execute', 'task.cancel_execution', 'task.resume_execution',
+    'codex.start', 'codex.approve', 'agent.resume', 'agent.cancel',
+    'workflow.start', 'workflow.retry', 'workflow.cancel',
+}
+
+
+def dashboard_command(name, args, result=None, error=None):
+    if DASHBOARD_EVENTS is None or name not in DASHBOARD_COMMANDS:
+        return
+    try:
+        record = result
+        if record is None:
+            for parameter, reader in (
+                ('task_id', get_task), ('agent_id', agent_status), ('workflow_id', workflow_get),
+            ):
+                if args.get(parameter):
+                    record = reader(args[parameter])
+                    break
+        if record is None:
+            return
+        payload = {'command': name}
+        if error is not None:
+            payload['reason'] = type(error).__name__
+        dashboard_publish(record, 'command.rejected' if error is not None else 'command.accepted', None, payload)
+    except Exception:
+        logging.getLogger(__name__).warning('Dashboard command notification unavailable')
+
+
 def valid_job_id(jid):
     return isinstance(jid,str) and re.fullmatch(r'[a-f0-9]{32}',jid) is not None
 
@@ -165,11 +299,13 @@ def persist_job(job):
     directory.mkdir(mode=0o700,parents=True,exist_ok=True)
     data={k:job[k] for k in ('id','project','status','created_at','started_at','finished_at','exit_code','weight','parent_job','cwd','interactive','host_input_labels','candidate_owner','candidate_sha256') if k in job}
     if 'error' in job: data['error']=str(job['error'])[:1000]
+    previous = dashboard_previous(directory/(job['id']+'.json'))
     fd,tmp=tempfile.mkstemp(dir=directory,prefix='.job-')
     try:
         with os.fdopen(fd,'w',encoding='utf-8') as out:
             json.dump(data,out,ensure_ascii=False);out.flush();os.fsync(out.fileno())
         os.replace(tmp,directory/(job['id']+'.json'))
+        dashboard_observe('job', previous, job)
     finally:
         if os.path.exists(tmp): os.unlink(tmp)
 
@@ -379,11 +515,13 @@ def save_task(record):
     path=task_path(record['id'])
     path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
     if path.parent.is_symlink() or path.is_symlink():raise ValueError('Unsafe task path')
+    previous = dashboard_previous(path)
     fd,tmp=tempfile.mkstemp(dir=path.parent,prefix='.task-')
     try:
         with os.fdopen(fd,'w') as out:
             json.dump(record,out,ensure_ascii=False);out.flush();os.fsync(out.fileno())
         os.replace(tmp,path)
+        dashboard_observe('task', previous, record)
     finally:
         if os.path.exists(tmp):os.unlink(tmp)
 
@@ -2072,7 +2210,7 @@ def resource_scope_stop(unit,env):
         except OSError:pass
 
 
-def run_pty(job_id,cmd,timeout,log,rows,columns,env=None):
+def run_pty(job_id,cmd,timeout,log,rows,columns,env=None,on_log=None):
     """PTY-backed stdio for an isolated process, without granting a host terminal."""
     master,slave=pty.openpty()
     proc=None
@@ -2100,6 +2238,8 @@ def run_pty(job_id,cmd,timeout,log,rows,columns,env=None):
                         raise
                     if not data: break
                     out.write(data);out.flush()
+                    if on_log is not None:
+                        on_log(out.tell())
                 elif proc.poll() is not None: break
             if out.tell()>=MAX_LOG and reason is None: reason='log_limit'
         try: rc=proc.wait(timeout=2)
@@ -2123,6 +2263,7 @@ def job_worker(job, base, argv, timeout, previous=None, cwd='.', interactive=Fal
     folder = STATE / 'jobs' / jid
     log = folder / 'output.log'
     input_stage=folder/'host-inputs'
+    dashboard_offset = 0
     owns_input_stage=False
     resource_unit=None
     process_env=ENV
@@ -2181,13 +2322,18 @@ def job_worker(job, base, argv, timeout, previous=None, cwd='.', interactive=Fal
             cmd[-len(argv)-1:-len(argv)-1] = ['--setenv','TERM','xterm']
         cmd,process_env,resource_unit=resource_wrap(jid,cmd,timeout,weight)
         if interactive:
-            rc,reason=run_pty(jid,cmd,timeout,log,rows,columns,env=process_env)
+            def notify_pty_log(_end):
+                nonlocal dashboard_offset
+                dashboard_offset = dashboard_log_extent(job, log, dashboard_offset)
+            rc,reason=run_pty(jid,cmd,timeout,log,rows,columns,env=process_env,
+                              on_log=notify_pty_log if DASHBOARD_EVENTS is not None else None)
         else:
             with log.open('wb') as out:
                 proc = subprocess.Popen(cmd, env=process_env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
                 deadline = time.monotonic() + timeout
                 reason = None
                 while proc.poll() is None:
+                    dashboard_offset = dashboard_log_extent(job, log, dashboard_offset)
                     if CANCEL[jid].is_set(): reason='cancelled'
                     elif time.monotonic() >= deadline: reason='timeout'
                     elif log.stat().st_size > MAX_LOG: reason='log_limit'
@@ -2196,6 +2342,7 @@ def job_worker(job, base, argv, timeout, previous=None, cwd='.', interactive=Fal
                         break
                     time.sleep(0.2)
                 rc = proc.wait()
+        dashboard_log_extent(job, log, dashboard_offset)
         with LOCK: job.update(status=reason or ('succeeded' if rc == 0 else 'failed'), exit_code=rc)
     except Exception as exc:
         with LOCK: job.update(status='cancelled' if CANCEL[jid].is_set() else 'failed', error=str(exc))
@@ -2209,6 +2356,8 @@ def job_worker(job, base, argv, timeout, previous=None, cwd='.', interactive=Fal
             if acquired: ACTIVE_WEIGHT -= weight
             SCHEDULE.notify_all()
             persist_job(job)
+            if DASHBOARD_EVENTS is not None:
+                DASHBOARD_EVENTS.job_owners.pop(jid, None)
         audit('job_finished', id=jid, status=job['status'])
 
 
@@ -2242,6 +2391,7 @@ def _enqueue(project, argv, timeout_seconds, weight=1, previous=None, cwd='.', i
         job = {'id': jid, 'project':project, 'status':'queued', 'created_at':time.time(), 'weight':weight, 'parent_job':previous,'cwd':cwd,'interactive':interactive}
         if host_inputs:job['host_input_labels']=[x['label'] for x in host_inputs]
         if candidate is not None:job.update(candidate_owner=owner,candidate_sha256=expected)
+        dashboard_register_job(job, candidate)
         persist_job(job)
         JOBS[jid]=job
         CANCEL[jid]=threading.Event()
@@ -2930,11 +3080,13 @@ def workflow_path(workflow_id):
 def workflow_save(record):
     p=workflow_path(record['id']);p.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
     if p.is_symlink():raise ValueError('Unsafe workflow record')
+    previous = dashboard_previous(p)
     fd,tmp=tempfile.mkstemp(prefix='.workflow-',dir=p.parent)
     try:
         with os.fdopen(fd,'w') as out:
             json.dump(record,out,ensure_ascii=False);out.flush();os.fsync(out.fileno())
         os.replace(tmp,p)
+        dashboard_observe('workflow', previous, record)
     finally:
         if os.path.exists(tmp):os.unlink(tmp)
 
@@ -3019,7 +3171,8 @@ def workflow_tick(workflow_id):
             if sum(j['status'] in ('queued','running') for j in JOBS.values())>=WORKERS*4:break
             step['status']='submitting';workflow_save(record)
             try:
-                job=run_pipeline(record['project'],step['commands'],step['timeout_seconds'],step['weight'],step['cwd'])
+                with dashboard_workflow_owner(record):
+                    job=run_pipeline(record['project'],step['commands'],step['timeout_seconds'],step['weight'],step['cwd'])
             except ValueError as exc:
                 # Admission can close between checks. This is safe only when no job was accepted.
                 if str(exc) in ('Queue full','Deployment draining; new jobs temporarily paused'):
@@ -3765,10 +3918,12 @@ def agent_save(record):
     path=agent_path(record['id']);path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
     data=json.dumps(record,ensure_ascii=False)
     if len(data.encode())>2_000_000:raise ValueError('Agent state limit')
+    previous = dashboard_previous(path)
     fd,tmp=tempfile.mkstemp(prefix='.agent-',dir=path.parent)
     try:
         with os.fdopen(fd,'w') as f:f.write(data);f.flush();os.fsync(f.fileno())
         os.replace(tmp,path)
+        dashboard_observe('agent', previous, record)
     finally:
         if os.path.exists(tmp):os.unlink(tmp)
 
@@ -6296,7 +6451,13 @@ def invoke_capability(name: str, arguments: dict):
     validate_capability_value(arguments,capability_input_schema(fn),'arguments')
     try:bound=inspect.signature(fn).bind(**arguments)
     except TypeError as exc:raise ValueError('Capability argument mismatch: '+str(exc)) from exc
-    return fn(*bound.args,**bound.kwargs)
+    try:
+        result = fn(*bound.args, **bound.kwargs)
+    except Exception as exc:
+        dashboard_command(name, arguments, error=exc)
+        raise
+    dashboard_command(name, arguments, result=result)
+    return result
 
 
 if __name__ == '__main__':
@@ -6307,6 +6468,7 @@ if __name__ == '__main__':
         print(json.dumps(set_dependency_auto_scope(*sys.argv[2:],enabled=sys.argv[1]=='--enable-auto-dependencies')));sys.exit(0)
     if any(x in sys.argv for x in ('--host-ops-approve','--host-ops-install-policy','--host-ops-enable-diagnostics','--host-ops-enable-fifa-lan','--host-ops-review-fifa-lan','--host-ops-diagnostic')):
         host_ops_local_cli();sys.exit(0)
+    DASHBOARD_EVENTS = start_dashboard_events()
     recover_projects()
     recover_jobs()
     recover_workflows()
@@ -6322,5 +6484,12 @@ if __name__ == '__main__':
     if not 1024<=port<=65535:raise ValueError('Invalid local MCP port')
     mcp = FastMCP('WSL Dev Harness', host='127.0.0.1', port=port, stateless_http=True, json_response=True)
     for tool in (server_info,list_projects,list_files,read_file,write_file,git_inspect,run_command,get_job_status,get_job_logs,cancel_job,delete_file,move_file,inspect_artifact,export_artifact,search_code,apply_changes,run_pipeline,continue_job,list_jobs,read_job_file,apply_job_changes,make_directory,git_commit_branch,run_terminal,terminal_write,terminal_resize,run_batch,wait_jobs,request_docker_build,get_docker_build_status,create_project,project_profile,run_project_action,create_task,get_task,update_task,run_web_check,run_with_dependencies,request_dependency_bundle,get_dependency_bundle_status,request_deployment,get_deployment_status,capability_catalog,invoke_capability):
+        if DASHBOARD_EVENTS is not None:
+            from dashboard_events import mcp_tool
+            tool = mcp_tool(tool)
         mcp.tool()(tool)
-    mcp.run(transport='streamable-http')
+    try:
+        mcp.run(transport='streamable-http')
+    finally:
+        if DASHBOARD_EVENTS is not None:
+            DASHBOARD_EVENTS.close()
