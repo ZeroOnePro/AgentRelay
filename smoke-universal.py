@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run a second temporary loopback MCP server; never touch real workspace or services."""
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -36,7 +37,7 @@ async def integration(port,root):
                             return result
                     raise TimeoutError(job)
                 info=await call('server_info')
-                assert info['version']=='0.11.29' and info['executable_tasks'] and info['host_operation_broker'],info
+                assert info['version']=='0.11.30' and info['executable_tasks'] and info['host_operation_broker'] and info['attachment_upload']['enabled'],info
                 assert info['agent_limits']=={'max_steps':1000,'max_seconds':86400,'slice_steps':60,'default_steps':240,'default_seconds':7200,'stall_steps':120},info
                 assert len((await session.list_tools()).tools)==44
                 catalog=await call('capability_catalog')
@@ -46,6 +47,24 @@ async def integration(port,root):
                 name='UniversalSmoke'
                 created=await invoke('workspace.create',name=name,description='Disposable integration project')
                 assert created['created'] and (root/name).is_dir()
+                # Verify the binary receiver over real MCP, in this disposable state only.
+                fixture=bytes(range(256))*2048
+                expected=hashlib.sha256(fixture).hexdigest()
+                upload=await invoke('file.upload.begin',project=name,filename='fixture.bin',size=len(fixture),sha256=expected)
+                uid=upload['upload_id']
+                chunk=info['attachment_upload']['chunk_bytes']
+                for offset in range(0,len(fixture),chunk):
+                    encoded=base64.b64encode(fixture[offset:offset+chunk]).decode('ascii')
+                    result=await invoke('file.upload.chunk',project=name,upload_id=uid,offset=offset,data_base64=encoded)
+                    assert result['received']==min(offset+chunk,len(fixture)),result
+                    if offset==0:
+                        retry=await invoke('file.upload.chunk',project=name,upload_id=uid,offset=offset,data_base64=encoded)
+                        assert retry==result,retry
+                receipt=await invoke('file.upload.complete',project=name,upload_id=uid)
+                assert receipt['status']=='complete' and receipt['sha256']==expected,receipt
+                assert Path(receipt['path']).read_bytes()==fixture
+                assert (await invoke('file.upload.status',project=name,upload_id=uid))==receipt
+                print('PASS binary attachment via MCP -> resumable chunks -> byte-exact SHA256 verified private file',flush=True)
                 for cap in ('device.ios.status','device.ios.install.lan_readiness','gradle.cache.status'):
                     denied=await session.call_tool('invoke_capability',{'name':cap,'arguments':{'project':name}})
                     assert denied.isError, (cap,denied)
