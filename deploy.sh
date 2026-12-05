@@ -50,9 +50,11 @@ if ! (
   exit 1
 fi
 # Preserve the exact installed release independently of upgrade.sh's backup.
-FILES=(server.py probe.py test_server.py configure.py requirements.txt start-server.sh start-tunnel.sh codex_runtime.py gpt_supervisor.py task_finalizer.py codex_controller.py test_codex_runtime.py test_gpt_supervisor.py test_task_finalizer.py test_codex_controller.py codex_launcher.py test_codex_launcher.py dashboard_events.py test_dashboard_events.py)
-NEW_FILES=(codex_runtime.py gpt_supervisor.py task_finalizer.py codex_controller.py test_codex_runtime.py test_gpt_supervisor.py test_task_finalizer.py test_codex_controller.py codex_launcher.py test_codex_launcher.py dashboard_events.py test_dashboard_events.py)
+FILES=(server.py probe.py test_server.py configure.py requirements.txt start-server.sh start-tunnel.sh codex_runtime.py gpt_supervisor.py task_finalizer.py codex_controller.py test_codex_runtime.py test_gpt_supervisor.py test_task_finalizer.py test_codex_controller.py codex_launcher.py test_codex_launcher.py dashboard_events.py test_dashboard_events.py dashboard_auth.py dashboard_api.py dashboard_graph.py dashboard_commands.py test_dashboard_api.py test_dashboard_commands.py dashboard_static/index.html dashboard_static/app.css dashboard_static/app.js dashboard_static/api.js dashboard_static/flow.js dashboard_static/inspector.js)
+NEW_FILES=(codex_runtime.py gpt_supervisor.py task_finalizer.py codex_controller.py test_codex_runtime.py test_gpt_supervisor.py test_task_finalizer.py test_codex_controller.py codex_launcher.py test_codex_launcher.py dashboard_events.py test_dashboard_events.py dashboard_auth.py dashboard_api.py dashboard_graph.py dashboard_commands.py test_dashboard_api.py test_dashboard_commands.py dashboard_static/index.html dashboard_static/app.css dashboard_static/app.js dashboard_static/api.js dashboard_static/flow.js dashboard_static/inspector.js)
+[[ ! -L "$DEST/dashboard_static" ]] || { echo 'Unsafe installed dashboard asset directory'; exit 1; }
 BACKUP=$(mktemp -d "$DEST.rollback.XXXXXXXX")
+mkdir -m 700 "$BACKUP/dashboard_static"
 for f in "${FILES[@]}"; do
   if [[ ! -e "$DEST/$f" && ! -L "$DEST/$f" && " ${NEW_FILES[*]} " == *" $f "* ]]; then
     touch "$BACKUP/$f.absent"; continue
@@ -125,6 +127,8 @@ restore_release() {
       rm -f -- "$DEST/$f" || return 1
       continue
     fi
+    [[ ! -L "$DEST/dashboard_static" ]] || return 1
+    mkdir -p -- "$(dirname -- "$DEST/$f")" || return 1
     temp=$(mktemp "$DEST/.rollback.XXXXXXXX") || return 1
     cp -p -- "$BACKUP/$f" "$temp" || return 1
     mv -T -- "$temp" "$DEST/$f" || return 1

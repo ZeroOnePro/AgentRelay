@@ -21,15 +21,19 @@ INSTALL=HOME/'.local/share/wsl-dev-harness'
 SUPERVISOR=HOME/'.local/share/wsl-dev-harness-supervisor'
 SOURCE=Path(__file__).resolve().parent
 # The approval binds all runtime code, deployment scripts, and test imports.
+DASHBOARD=('dashboard_events.py','test_dashboard_events.py','dashboard_auth.py','dashboard_api.py',
+           'dashboard_graph.py','dashboard_commands.py','test_dashboard_api.py','test_dashboard_commands.py',
+           'dashboard_static/index.html','dashboard_static/app.css','dashboard_static/app.js',
+           'dashboard_static/api.js','dashboard_static/flow.js','dashboard_static/inspector.js')
 FILES=('server.py','probe.py','test_server.py','configure.py','requirements.txt',
        'start-server.sh','start-tunnel.sh','deploy.sh','upgrade.sh','test_deploy.py',
        'test_probe.py','test_verify_local_ops.py','test_local_preflight.py','test_universal.py',
        'test_deployment_supervisor.py','verify-local-ops.py','local-docker-build.py',
        'local-preflight.py','smoke-mcp.py','smoke-universal.py','deployment-supervisor.py',
        'codex_runtime.py','gpt_supervisor.py','task_finalizer.py','codex_controller.py','test_codex_runtime.py','test_gpt_supervisor.py','test_task_finalizer.py','test_codex_controller.py','codex_launcher.py','test_codex_launcher.py',
-       'dashboard_events.py','test_dashboard_events.py')
+       )+DASHBOARD
 RUNTIME=FILES[:7]+('codex_runtime.py','gpt_supervisor.py','task_finalizer.py','codex_controller.py','test_codex_runtime.py','test_gpt_supervisor.py','test_task_finalizer.py','test_codex_controller.py','codex_launcher.py','test_codex_launcher.py',
-                    'dashboard_events.py','test_dashboard_events.py')
+                    )+DASHBOARD
 HEX=re.compile(r'[a-f0-9]{64}')
 ACTIVE={'queued','waiting_for_idle','running'}
 
@@ -49,6 +53,7 @@ def bytes_for(path):
 
 def release_bytes(source):
     if source.is_symlink() or not source.is_dir():raise ValueError('Invalid release directory')
+    if (source/'dashboard_static').is_symlink():raise ValueError('Unsafe dashboard asset directory')
     return {name:bytes_for(source/name) for name in FILES}
 
 
@@ -90,7 +95,9 @@ def verify_release(state,rid):
     approved=record(path/'manifest.json')
     actual=manifest_for(release_bytes(path))
     if actual['id']!=rid or actual!=approved:raise ValueError('Approved release bytes changed')
-    if set(p.name for p in path.iterdir())!=set(FILES)|{'manifest.json'}:
+    files={p.relative_to(path).as_posix() for p in path.iterdir() if p.name!='dashboard_static'}
+    files.update(p.relative_to(path).as_posix() for p in (path/'dashboard_static').iterdir())
+    if files!=set(FILES)|{'manifest.json'}:
         raise ValueError('Unexpected release file')
     return path,approved
 
@@ -103,6 +110,7 @@ def approve_release(state,source,expected):
     if dest.exists():verify_release(state,expected);return manifest
     with tempfile.TemporaryDirectory(prefix='.approval-',dir=dest.parent) as tmp:
         staged=Path(tmp)/'release';staged.mkdir(mode=0o700)
+        (staged/'dashboard_static').mkdir(mode=0o700)
         for name,content in data.items():
             p=staged/name
             with p.open('xb') as out:out.write(content)
@@ -225,6 +233,7 @@ def auto_discover(state,now=time.time,fetch=None):
                 # the existing immutable release queue.
                 with tempfile.TemporaryDirectory(prefix='trusted-main-',dir=state) as tmp:
                     stage=Path(tmp)
+                    (stage/'dashboard_static').mkdir(mode=0o700)
                     for name,content in data.items():(stage/name).write_bytes(content)
                     approve_release(state,stage,rid)
                 request=enqueue_local(state,rid)
@@ -337,6 +346,7 @@ def run_deploy(path,log):
         raise ValueError('Release changed before staging')
     with tempfile.TemporaryDirectory(prefix='harness-deployment-') as temp:
         stage=Path(temp)
+        (stage/'dashboard_static').mkdir(mode=0o700)
         for name,content in data.items():
             (stage/name).write_bytes(content)
         with log.open('xb') as out:

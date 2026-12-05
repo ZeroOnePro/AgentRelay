@@ -17,7 +17,8 @@ class DeployTest(unittest.TestCase):
         (self.dest/'.venv/bin').mkdir(parents=True)
         self.bin=root/'bin';self.bin.mkdir()
         self.files=('server.py','probe.py','test_server.py','configure.py','requirements.txt','start-server.sh','start-tunnel.sh','codex_runtime.py','gpt_supervisor.py','task_finalizer.py','codex_controller.py','test_codex_runtime.py','test_gpt_supervisor.py','test_task_finalizer.py','test_codex_controller.py','codex_launcher.py','test_codex_launcher.py',
-                    'dashboard_events.py','test_dashboard_events.py')
+                    'dashboard_events.py','test_dashboard_events.py','dashboard_auth.py','dashboard_api.py','dashboard_graph.py','dashboard_commands.py','test_dashboard_api.py','test_dashboard_commands.py','dashboard_static/index.html','dashboard_static/app.css','dashboard_static/app.js','dashboard_static/api.js','dashboard_static/flow.js','dashboard_static/inspector.js')
+        (self.dest/'dashboard_static').mkdir()
         for name in self.files:
             (self.dest/name).write_text('old '+name)
         self.script(self.dest/'.venv/bin/python',"""#!/bin/bash
@@ -41,7 +42,8 @@ exit 0
         self.script(self.src/'upgrade.sh',"""#!/bin/bash
 set -e
 d="$HOME/.local/share/wsl-dev-harness"
-for f in server.py probe.py test_server.py configure.py requirements.txt start-server.sh start-tunnel.sh codex_runtime.py gpt_supervisor.py task_finalizer.py codex_controller.py test_codex_runtime.py test_gpt_supervisor.py test_task_finalizer.py test_codex_controller.py codex_launcher.py test_codex_launcher.py dashboard_events.py test_dashboard_events.py; do
+mkdir -p "$d/dashboard_static"
+for f in server.py probe.py test_server.py configure.py requirements.txt start-server.sh start-tunnel.sh codex_runtime.py gpt_supervisor.py task_finalizer.py codex_controller.py test_codex_runtime.py test_gpt_supervisor.py test_task_finalizer.py test_codex_controller.py codex_launcher.py test_codex_launcher.py dashboard_events.py test_dashboard_events.py dashboard_auth.py dashboard_api.py dashboard_graph.py dashboard_commands.py test_dashboard_api.py test_dashboard_commands.py dashboard_static/index.html dashboard_static/app.css dashboard_static/app.js dashboard_static/api.js dashboard_static/flow.js dashboard_static/inspector.js; do
   echo "new $f" > "$d/$f"
 done
 if [[ "$FAIL_UPGRADE" == 1 ]]; then exit 1; fi
@@ -60,9 +62,10 @@ if [[ "$FAIL_UPGRADE" == 1 ]]; then exit 1; fi
         self.assert_release('new')
         self.assertIn('Deployment complete',r.stdout)
     def test_first_upgrade_installs_dashboard_files_from_real_upgrade_script(self):
-        names = ("dashboard_events.py", "test_dashboard_events.py")
+        names = self.files[self.files.index("dashboard_auth.py"):]
         for name in names:
             (self.dest / name).unlink()
+        (self.src / "dashboard_static").mkdir()
         for name in self.files:
             (self.src / name).write_text("new " + name)
         shutil.copy2(Path(__file__).with_name("upgrade.sh"), self.src / "upgrade.sh")

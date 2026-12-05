@@ -16,6 +16,7 @@ class SupervisorTest(unittest.TestCase):
         self.root=Path(self.tmp.name)
         self.state=self.root/'state'
         self.source=self.root/'source';self.source.mkdir()
+        (self.source/'dashboard_static').mkdir()
         for name in ops['FILES']:(self.source/name).write_text('fixture '+name)
         self.manifest=ops['manifest_for'](ops['release_bytes'](self.source))
         self.rid=self.manifest['id']
@@ -42,6 +43,14 @@ class SupervisorTest(unittest.TestCase):
             return code
         return ops['process'](self.state,info=lambda:({'deployment_drain':supported},{'active_jobs':active}),
                               ready=lambda:ready,runner=runner or deploy,now=lambda:self.now)
+
+    def test_release_rejects_symlink_dashboard_directory(self):
+        assets=self.source/'dashboard_static'
+        sibling=self.source/'outside-assets'
+        assets.rename(sibling)
+        assets.symlink_to(sibling,target_is_directory=True)
+        with self.assertRaisesRegex(ValueError,'Unsafe dashboard asset directory'):
+            ops['release_bytes'](self.source)
 
     def test_only_exact_approved_bytes(self):
         with self.assertRaises(ValueError):server.request_deployment(self.rid)
