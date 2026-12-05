@@ -595,7 +595,7 @@ class Chat:
                 raise CommandError(503, "조회 도구의 범위 또는 호출 제한을 초과했습니다.")
             tool = result["tool"]
             if tool == "context":
-                data = self.h.invoke_capability("context.pack", {"project": project, "query": message[:1000], "limit": 3, "semantic": False})
+                data = self.h.context_pack(project, message[:1000], limit=3, semantic=False)
             elif tool == "providers":
                 data = self.provider_status(project)
             elif tool == "status" and selected_id:
@@ -749,8 +749,8 @@ class Chat:
             if capability:
                 required.add(capability)
             provider, readiness = self.registry.select("worker", required, project)
-            if provider is None and capability:
-                provider, readiness = self.registry.select("worker", {route["intent"]}, project, preferred="codex_oss")
+            if provider is None and capability == "small_edit":
+                provider, readiness = self.registry.select("worker", {route["intent"], "tool_execution"}, project)
             if provider is None:
                 return {"kind": "execution", "ready": False, "blocked_reason": "사용 가능한 승인된 실행기가 없습니다."}
             reason = route["reason"].strip() or "프로젝트 실행 요청으로 분류했습니다."

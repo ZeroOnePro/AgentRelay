@@ -206,14 +206,14 @@ class EventPublisher:
                 plan = execution.get("plan", {})
                 emit("task.created", payload={
                     "goal": after["goal"], "runner": plan.get("runner"),
-                    "harness": "codex_oss" if plan.get("runner") == "agent" else None,
+                    "harness": plan.get("web", {}).get("harness", "codex_oss") if plan.get("runner") == "agent" else None,
                     "model": None, "route_reason": None,
                 })
             if previous.get("state") != execution.get("state"):
                 emit("task.state_changed", payload={"from": previous.get("state"), "to": execution["state"], "reason": execution.get("reason", "")})
             _step_events(emit, "acceptance", before.get("steps", []), after["steps"], lambda index, step: index)
             return
-        node = {"agent": "agent:codex_oss", "workflow": "workflow", "job": "job:" + after["id"]}[resource]
+        node = {"agent": "agent:" + (after.get("backend") or "codex_oss"), "workflow": "workflow", "job": "job:" + after["id"]}[resource]
         if before.get("status") != after["status"]:
             emit("node.state_changed", node, {"from": before.get("status"), "to": after["status"]})
         if resource == "workflow":
@@ -229,7 +229,7 @@ class EventPublisher:
                         "passed": step["status"] == "succeeded" and step["exit_code"] == 0,
                         "job_id": step["job_id"], "exit_code": step["exit_code"],
                     })
-        if resource == "agent" and after.get("backend") == "codex_oss":
+        if resource == "agent" and isinstance(after.get("work_order"), dict):
             if after["status"] == "review_pending" and before.get("status") != "review_pending":
                 emit("candidate.ready", "review", {
                     "candidate_sha256": after["candidate_sha256"],

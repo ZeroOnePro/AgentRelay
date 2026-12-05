@@ -156,7 +156,7 @@ class OllamaAdapter(ScopedPatchAdapter):
         s = controller.s
         cfg = s.agent_policy(project)
         opt = s.CONFIG.get("execution_providers", {}).get(self.id, {})
-        if not isinstance(opt, dict) or opt.get("enabled", s.CONFIG.get("model_agent", {}).get("enabled") is True) is not True:
+        if not isinstance(opt, dict) or opt.get("enabled") is not True:
             raise ValueError("Direct Ollama inference is disabled")
         # Use only the already approved local model, not an arbitrary tag or endpoint.
         name = codex_runtime.local_model(cfg["model"])
