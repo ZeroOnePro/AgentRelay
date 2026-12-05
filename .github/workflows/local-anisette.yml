@@ -1,7 +1,6 @@
 name: Local Anisette HTTPS
 on:
-  push:
-    branches: ["harness/local-anisette-v3"]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:

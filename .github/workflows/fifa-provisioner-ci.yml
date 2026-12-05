@@ -1,7 +1,7 @@
 name: FIFA provisioning candidate CI
 on:
   push:
-    branches: [main, 'harness/fifa-lan-v0114']
+    branches: [main]
 permissions:
   contents: read
 jobs:

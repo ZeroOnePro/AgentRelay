@@ -1,7 +1,7 @@
 name: Harness verification
 on:
   push:
-    branches: [main, 'harness/executable-task-v0113', 'harness/fifa-lan-v0114', 'harness/fifa-rc-lan-v0115']
+    branches: [main]
   pull_request:
     branches: [main]
 permissions:
