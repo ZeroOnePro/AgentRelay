@@ -67,6 +67,17 @@ class DashboardHTTPTests(unittest.TestCase):
         self.assertIn("SameSite=strict", result.headers["Set-Cookie"])
         return result
 
+    def test_local_login_ticket_requires_origin_and_can_only_be_used_once(self):
+        ticket = dashboard_auth.issue_login_ticket(self.state)
+        origin = {"Origin": str(self.client.base_url).rstrip("/")}
+        url = "/api/v1/open"
+        self.assertEqual(self.client.post(url, json={"ticket": ticket}).status_code, 403)
+        first = self.client.post(url, json={"ticket": ticket}, headers=origin)
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertIn("HttpOnly", first.headers["Set-Cookie"])
+        self.assertEqual(self.client.get("/api/v1/session").status_code, 200)
+        self.assertEqual(self.client.post(url, json={"ticket": ticket}, headers=origin).status_code, 401)
+
     def test_dynamic_listener_default_and_validation(self):
         self.assertIsNone(dashboard_port({}, 8769))
         self.assertIsNone(dashboard_port({"dashboard": {"enabled": False}}, 8769))

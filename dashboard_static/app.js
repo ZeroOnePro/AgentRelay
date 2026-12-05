@@ -9,6 +9,7 @@ const activeStates = new Set(["created", "planning", "pending", "queued", "runni
 const state = { projects: [], project: null, tasks: [], id: null, snapshot: null, node: null, next: null, messages: [] };
 let baseline, baselineRequest = 0, listEpoch = 0, taskEpoch = 0, authEpoch = 0, notice, refreshAfter, renderedFlow, renderedMessages;
 let draftKey, draftBody, snapshotRequest = 0;
+let chatEpoch = 0, chatBusy = false, conversation = [];
 const inspector = createInspector($("inspector"), command);
 const instructionFields = [
   ["steps", "수행 단계"], ["interfaces", "인터페이스"], ["prohibited", "금지 사항"],
@@ -115,24 +116,6 @@ async function health() {
   } catch { if (!state.id) connection("offline"); }
 }
 
-async function loadAgents() {
-  const project = state.project;
-  fields.harness.replaceChildren();
-  $("send").disabled = true;
-  try {
-    const data = await request("/agents?" + new URLSearchParams({ project }));
-    if (project !== state.project) return;
-    for (const agent of data.agents) {
-      const option = new Option(agent.name + (agent.registered ? "" : " · 미등록"), agent.id);
-      option.disabled = !agent.registered;
-      fields.harness.add(option);
-    }
-    const registered = data.agents.find(agent => agent.registered);
-    if (registered) fields.harness.value = registered.id;
-    $("send").disabled = !registered;
-  } catch (error) { if (project === state.project) tell(error.message); }
-}
-
 function chooseProject(project) {
   if (state.project === project) { drawer(false); return; }
   state.project = project;
@@ -157,6 +140,11 @@ function resetTask() {
 
 function newTask() {
   resetTask();
+  chatEpoch++;
+  chatBusy = false;
+  conversation = [];
+  $("chat-input").value = "";
+  $("chat-send").disabled = false;
   form.reset();
   $("order-details").open = false;
   $("write-paths").replaceChildren();
@@ -164,8 +152,8 @@ function newTask() {
   addCheck();
   baseline = draftKey = draftBody = null;
   clearErrors();
-  form.hidden = !state.project;
-  if (state.project) loadAgents();
+  form.hidden = true;
+  $("chat-form").hidden = !state.project;
   view("chat");
   drawer(false);
   render();
@@ -184,19 +172,22 @@ function render() {
       render();
       inspector.open("overview");
       if (mobile.matches) view("inspector");
+      else if ($("view-detail").getAttribute("aria-pressed") !== "true") $("view-detail").click();
     });
   }
   inspector.update(snap, state.node);
   const messages = [
-    ...(snap ? [{ text: snap.task.goal, time: snap.task.created_at }] : []), ...state.messages,
+    ...(snap ? [{ text: snap.task.goal, time: snap.task.created_at }] : []), ...state.messages, ...conversation,
   ];
-  if (!messages.length) messages.push({ text: state.id ? "작업 기록을 읽는 중…" : state.project ? "새 작업의 목표와 검증 조건을 입력하세요." : "프로젝트를 선택하세요.", system: true });
+  if (!messages.length) {
+    messages.push({ welcome: true, text: state.id ? "작업 기록을 읽는 중…" : state.project ? "이 프로젝트에서 무엇을 할까요?" : "프로젝트를 먼저 선택하세요." });
+  }
   const messageKey = JSON.stringify(messages);
   if (messageKey !== renderedMessages) {
     renderedMessages = messageKey;
     const area = $("messages");
     const follow = area.scrollHeight - area.scrollTop - area.clientHeight < 30;
-    area.replaceChildren(...messages.map(entry => el("p", entry.system ? "message system" : "message", entry.text)));
+    area.replaceChildren(...messages.map(messageView));
     if (follow) area.scrollTop = area.scrollHeight;
   }
   const actions = [];
@@ -212,6 +203,89 @@ function render() {
     controls.replaceChildren(...actions);
   }
   sidebar();
+}
+
+function messageView(entry) {
+  if (entry.welcome) return el("h1", "welcome", entry.text);
+  const block = el("article", "message " + (entry.answer ? "answer" : entry.system ? "system" : "user"), entry.text);
+  if (entry.tasks?.length) {
+    const list = el("ul", "answer-tasks");
+    for (const task of entry.tasks) {
+      const item = el("li");
+      item.append(button(task.goal, () => selectTask(task.id)), stateLabel(task.state));
+      if (task.acceptance) item.append(" · 검증 " + task.acceptance.passed + "/" + task.acceptance.total);
+      list.append(item);
+    }
+    block.append(list);
+  }
+  return block;
+}
+
+function showExecution(route) {
+  form.reset();
+  baseline = draftBody = draftKey = null;
+  $("write-paths").replaceChildren();
+  $("acceptance").replaceChildren();
+  addCheck();
+  clearErrors();
+  $("order-details").open = true;
+  fields.goal.value = route.instruction;
+  fields.harness.value = route.harness;
+  fields.route_reason.value = route.reason;
+  fields.steps.value = "현재 프로젝트 상태와 요청 범위를 확인한다.\n승인된 경로 안에서 요청한 작업을 수행한다.\n검증 결과와 변경 내용을 보고한다.";
+  fields.interfaces.value = "요청에서 변경을 요구한 동작 외에는 기존 인터페이스를 유지한다.";
+  fields.prohibited.value = "승인되지 않은 파일, 자격 증명, 배포 설정과 외부 서비스는 변경하지 않는다.";
+  fields.edge_cases.value = "기준 소스가 바뀌거나 검증이 실패하면 근거를 남긴다.";
+  fields.escalation.value = "권한이나 작업 범위가 더 필요하면 멈추고 확인을 요청한다.";
+  fields.evidence.value = "변경 파일과 독립 검증의 결과를 남긴다.";
+  const size = { small: "작은 작업", medium: "중간 작업", large: "큰 작업" }[route.difficulty];
+  const label = [route.name, route.worker_model, size].filter(Boolean).join(" · ");
+  $("route-choice").replaceChildren(el("strong", "", label), el("p", "muted", route.reason));
+  $("send").disabled = false;
+  form.hidden = false;
+  loadBaseline();
+}
+
+async function sendChat(event) {
+  event.preventDefault();
+  const input = $("chat-input");
+  const message = input.value.trim();
+  if (!message || !state.project || chatBusy) return;
+  const context = conversation.filter(entry => entry.user).slice(-4).map(entry => entry.text.slice(0, 1000));
+  const epoch = chatEpoch;
+  const project = state.project;
+  chatBusy = true;
+  $("chat-send").disabled = true;
+  input.value = "";
+  tell("");
+  conversation.push({ user: true, text: message });
+  const waiting = { system: true, text: "로컬 모델이 지시를 확인하고 있습니다…" };
+  conversation.push(waiting);
+  render();
+  try {
+    const result = await request("/chat", { body: { project, message, context, ...(state.id && { task_id: state.id }) } });
+    if (epoch !== chatEpoch) return;
+    if (result.kind === "answer") {
+      conversation.push({ answer: true, text: result.text, tasks: result.tasks });
+    } else if (result.ready) {
+      conversation.push({ answer: true, text: result.name + "에 실행할 지시를 준비했습니다. 검증 조건을 확인하면 시작할 수 있습니다." });
+      showExecution(result);
+    } else {
+      conversation.push({ answer: true, text: "실행 요청으로 판단했지만 이 프로젝트에서 Codex를 실행할 수 없습니다. " + (result.blocked_reason || "") });
+    }
+  } catch (error) {
+    if (epoch === chatEpoch) {
+      conversation.push({ answer: true, text: error.message });
+      if (!input.value) input.value = message;
+    }
+  } finally {
+    if (epoch === chatEpoch) {
+      conversation = conversation.filter(entry => entry !== waiting).slice(-60);
+      chatBusy = false;
+      $("chat-send").disabled = false;
+      render();
+    }
+  }
 }
 
 function applySnapshot(next) {
@@ -293,7 +367,6 @@ async function selectTask(id) {
   if (epoch !== taskEpoch) return;
   if (!state.snapshot) {
     connection("offline");
-    form.hidden = !state.project;
     return;
   }
   connectTask(id, epoch, state.snapshot.last_seq);
@@ -380,7 +453,7 @@ function clearErrors() {
 
 function fieldError(message, name, control) {
   const input = control || form.querySelector('[name="' + name + '"]');
-  if (!input) {
+  if (!input || input.type === "hidden") {
     $("order-error").textContent = message;
     $("order-error").hidden = false;
     return;
@@ -389,7 +462,9 @@ function fieldError(message, name, control) {
   const note = el("span", "error field-error", message);
   note.setAttribute("role", "alert");
   input.closest("label").append(note);
-  if (input.closest("details")) $("order-details").open = true;
+  for (let parent = input.parentElement; parent; parent = parent.parentElement) {
+    if (parent.tagName === "DETAILS") parent.open = true;
+  }
 }
 
 function serverField(message) {
@@ -422,7 +497,9 @@ async function loadBaseline() {
 
 const lines = value => value.split("\n").map(line => line.trim()).filter(Boolean);
 form.addEventListener("invalid", event => {
-  if (event.target.closest("details")) $("order-details").open = true;
+  for (let parent = event.target.parentElement; parent; parent = parent.parentElement) {
+    if (parent.tagName === "DETAILS") parent.open = true;
+  }
 }, true);
 form.addEventListener("submit", async event => {
   event.preventDefault();
@@ -482,6 +559,8 @@ async function signedIn() {
 function signedOut() {
   if ($("workspace").hidden) return;
   authEpoch++;
+  chatEpoch++;
+  conversation = [];
   listEpoch++;
   const project = state.project;
   resetTask();
@@ -489,7 +568,7 @@ function signedOut() {
   form.reset();
   $("workspace").hidden = true;
   $("login").hidden = false;
-  $("login-form").elements.token.focus();
+  $("login-help").textContent = "바탕화면의 WSL Dev Harness 바로가기로 열면 자동 로그인됩니다.";
 }
 
 for (const [name, label] of instructionFields) {
@@ -500,19 +579,6 @@ for (const [name, label] of instructionFields) {
   control.placeholder = "한 줄에 한 항목";
   $("instructions").append(field(label, control));
 }
-$("login-form").addEventListener("submit", async event => {
-  event.preventDefault();
-  const token = event.currentTarget.elements.token;
-  const submit = event.currentTarget.querySelector("button");
-  submit.disabled = true;
-  $("login-error").textContent = "";
-  try {
-    await request("/login", { body: { token: token.value } });
-    token.value = "";
-    await signedIn();
-  } catch (error) { $("login-error").textContent = error.message; }
-  finally { submit.disabled = false; }
-});
 $("logout").addEventListener("click", async () => {
   try { await request("/logout", { method: "POST" }); signedOut(); }
   catch (error) { if (error.status !== 401) tell(error.message); }
@@ -525,13 +591,28 @@ document.addEventListener("keydown", event => {
     $("menu-toggle").focus();
   }
 });
-$("new-task").addEventListener("click", () => { newTask(); fields.goal.focus(); });
+$("new-task").addEventListener("click", () => { newTask(); $("chat-input").focus(); });
 $("mobile-nav").addEventListener("click", event => { if (event.target.dataset.view) view(event.target.dataset.view); });
 $("flow-toggle").addEventListener("click", event => {
   $("flow").hidden = !$("flow").hidden;
   event.currentTarget.textContent = $("flow").hidden ? "펼치기" : "접기";
   event.currentTarget.setAttribute("aria-expanded", String(!$("flow").hidden));
 });
+$("chat-form").addEventListener("submit", sendChat);
+$("chat-input").addEventListener("keydown", event => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    $("chat-form").requestSubmit();
+  }
+});
+$("close-order").addEventListener("click", () => { form.hidden = true; $("chat-input").focus(); });
+for (const [control, panel] of [["view-flow", "desktopFlow"], ["view-detail", "desktopDetail"]]) {
+  $(control).addEventListener("click", () => {
+    const visible = $(control).getAttribute("aria-pressed") !== "true";
+    $(control).setAttribute("aria-pressed", String(visible));
+    $("workspace").dataset[panel] = String(visible);
+  });
+}
 $("baseline").addEventListener("click", loadBaseline);
 $("add-path").addEventListener("click", () => addPath().focus());
 $("add-check").addEventListener("click", () => addCheck().focus());
@@ -545,6 +626,20 @@ document.addEventListener("visibilitychange", () => {
 });
 setInterval(() => { if (!document.hidden && !$("workspace").hidden) health(); }, 15000);
 window.addEventListener("dashboard-session-ended", signedOut);
-signedIn().catch(error => {
-  if (error.status !== 401) $("login-error").textContent = error.message;
-});
+async function start() {
+  const ticket = new URLSearchParams(location.hash.slice(1)).get("open");
+  if (ticket) {
+    history.replaceState(null, "", location.pathname + location.search);
+    $("login-help").textContent = "Windows에서 시작한 열기 요청을 확인하고 있습니다.";
+    try { await request("/open", { body: { ticket } }); }
+    catch (error) {
+      $("login-help").textContent = "바탕화면의 WSL Dev Harness 바로가기로 다시 열어 주세요.";
+      $("login-error").textContent = error.message;
+    }
+  }
+  try { await signedIn(); }
+  catch (error) {
+    if (error.status !== 401) $("login-error").textContent = error.message;
+  }
+}
+start();

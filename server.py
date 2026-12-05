@@ -6510,6 +6510,13 @@ if __name__ == '__main__':
         else:
             revoke_token(STATE)
         sys.exit(0)
+    if sys.argv[1:] == ['--create-dashboard-login']:
+        from dashboard_api import dashboard_port
+        from dashboard_auth import issue_login_ticket
+        port = dashboard_port(CONFIG, int(os.environ.get('DEV_HARNESS_PORT', '8769')))
+        if port is None: raise SystemExit('Dashboard is disabled')
+        print(json.dumps({'port': port, 'ticket': issue_login_ticket(STATE)}))
+        sys.exit(0)
     port=int(os.environ.get('DEV_HARNESS_PORT','8769'))
     if not 1024<=port<=65535:raise ValueError('Invalid local MCP port')
     web_port = None

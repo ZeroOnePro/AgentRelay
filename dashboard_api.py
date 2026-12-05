@@ -16,7 +16,7 @@ from starlette.staticfiles import StaticFiles
 import uvicorn
 
 from dashboard_auth import COOKIE, Sessions, TTL
-from dashboard_commands import CommandError, Commands
+from dashboard_commands import Chat, CommandError, Commands
 from dashboard_graph import Snapshots
 
 PING = 15
@@ -45,17 +45,18 @@ def build_app(harness, journal, state, static_dir, port):
     sessions = Sessions(state)
     snapshots = Snapshots(harness, journal)
     commands = Commands(harness, snapshots)
+    chat = Chat(harness, snapshots)
     allowed_host = f"127.0.0.1:{port}"
 
     async def security(request, call_next):
         if request.headers.get("host") != allowed_host:
             response = error(400, "Invalid dashboard host")
-        elif (request.url.path.startswith("/api/") and request.url.path != "/api/v1/login"
+        elif (request.url.path.startswith("/api/") and request.url.path not in ("/api/v1/login", "/api/v1/open")
               and not (session := await asyncio.to_thread(sessions.get, request.cookies.get(COOKIE)))):
             protected_write = request.method == "POST" and request.url.path.startswith("/api/v1/tasks")
             response = error(403 if protected_write else 401, "Session required")
         else:
-            if request.url.path.startswith("/api/") and request.url.path != "/api/v1/login":
+            if request.url.path.startswith("/api/") and request.url.path not in ("/api/v1/login", "/api/v1/open"):
                 request.state.session = session
             response = await call_next(request)
         response.headers["Content-Security-Policy"] = HEADER_POLICY
@@ -68,7 +69,8 @@ def build_app(harness, journal, state, static_dir, port):
         return origin is None or origin == f"{request.url.scheme}://{allowed_host}"
 
     async def login(request):
-        if not valid_origin(request):
+        opening = request.url.path == "/api/v1/open"
+        if not valid_origin(request) or opening and request.headers.get("origin") != f"{request.url.scheme}://{allowed_host}":
             return error(403, "Invalid dashboard origin")
         body = bytearray()
         async for chunk in request.stream():
@@ -77,15 +79,15 @@ def build_app(harness, journal, state, static_dir, port):
             body.extend(chunk)
         try:
             data = json.loads(body)
-            token = data.get("token") if isinstance(data, dict) else None
+            token = data.get("ticket" if opening else "token") if isinstance(data, dict) else None
             if not isinstance(token, str) or not 1 <= len(token) <= 256:
                 raise ValueError("Invalid token")
             token.encode("utf-8")
         except (ValueError, UnicodeError):
             return error(400, "Invalid login body")
-        status, key = await asyncio.to_thread(sessions.login, token)
+        status, key = await asyncio.to_thread(sessions.open_ticket if opening else sessions.login, token)
         if key is None:
-            return error(status, "Invalid token" if status == 401 else "Try again later")
+            return error(status, ("다시 시작 바로가기를 열어 주세요." if opening else "Invalid token") if status == 401 else "Try again later")
         response = JSONResponse({"authenticated": True})
         response.set_cookie(COOKIE, key, max_age=TTL, httponly=True, samesite="strict",
                             secure=request.url.scheme == "https", path="/")
@@ -165,6 +167,10 @@ def build_app(harness, journal, state, static_dir, port):
             raise CommandError(400, "Expected a JSON object")
         return payload
 
+    async def chat_message(request):
+        payload = await mutation_body(request)
+        return JSONResponse(await asyncio.to_thread(chat.respond, payload))
+
     async def create_task(request):
         payload = await mutation_body(request)
         key = request.headers.get("idempotency-key")
@@ -227,10 +233,12 @@ def build_app(harness, journal, state, static_dir, port):
         return error(500, "Unrecognized persisted dashboard state")
 
     routes = [
-        Route("/api/v1/login", login, methods=["POST"]), Route("/api/v1/session", session),
+        Route("/api/v1/login", login, methods=["POST"]), Route("/api/v1/open", login, methods=["POST"]),
+        Route("/api/v1/session", session),
         Route("/api/v1/logout", logout, methods=["POST"]), Route("/api/v1/health", health),
         Route("/api/v1/projects", projects), Route("/api/v1/agents", agents),
         Route("/api/v1/projects/{project}/baseline", baseline),
+        Route("/api/v1/chat", chat_message, methods=["POST"]),
         Route("/api/v1/tasks", tasks), Route("/api/v1/tasks", create_task, methods=["POST"]),
         Route("/api/v1/tasks/{task_id}", task),
         Route("/api/v1/tasks/{task_id}/commands", task_command, methods=["POST"]),
@@ -251,6 +259,7 @@ class Listener:
     def __init__(self, app, port):
         self.socket = socket.socket()
         try:
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             self.socket.bind(("127.0.0.1", port))
             self.socket.listen()
             self.server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, timeout_graceful_shutdown=2))

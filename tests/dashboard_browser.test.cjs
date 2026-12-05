@@ -33,7 +33,7 @@ for (const [name, viewport] of cases) {
     const lines = readline.createInterface({ input: child.stdout })[Symbol.asyncIterator]();
     const startup = await lines.next();
     assert.equal(startup.done, false, "temporary dashboard started");
-    const { url, token } = JSON.parse(startup.value);
+    const { url, ticket } = JSON.parse(startup.value);
     browser = await chromium.launch({ headless: true });
     const context = await browser.newContext({
       viewport, isMobile: name === "mobile", hasTouch: name === "mobile", serviceWorkers: "block",
@@ -45,17 +45,17 @@ for (const [name, viewport] of cases) {
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     page.on("console", message => { if (message.type() === "error" && !/401|409/.test(message.text())) errors.push(message.text()); });
-    await page.goto(url, { waitUntil: "domcontentloaded" });
-    await page.getByLabel("로컬 액세스 토큰").fill(token);
-    await page.getByRole("button", { name: "로그인", exact: true }).click();
-    try { await page.locator("select[name=harness] option:checked").waitFor({ state: "attached" }); }
-    catch (error) { throw new Error(JSON.stringify({ errors, login: await page.locator("#login-error").textContent(), workspace: await page.locator("#workspace-error").textContent() }), { cause: error }); }
-    assert.equal(await page.locator("select[name=harness]").inputValue(), "codex_oss");
-    assert.equal(await page.locator("option[value=claude_code]").isDisabled(), true);
-    await page.getByLabel("목표", { exact: true }).fill("Set value to 2");
-    await page.getByLabel("선정 사유").fill("Explicit browser test operator choice");
-    await page.getByText("작업 지시 상세", { exact: true }).click();
-    await page.getByRole("button", { name: "기준 소스 불러오기" }).click();
+    await page.goto(url + "/#open=" + ticket, { waitUntil: "domcontentloaded" });
+    const chat = page.getByLabel("프로젝트에 지시하기");
+    await chat.fill("남은 작업 말해봐");
+    await page.getByRole("button", { name: "지시 보내기" }).click();
+    await page.getByText("조회한 작업 기록에 남아 있는 항목이 없습니다.").waitFor();
+    assert.equal(await page.locator("#order").isHidden(), true);
+    await chat.fill("Set value to 2");
+    await page.getByRole("button", { name: "지시 보내기" }).click();
+    await page.getByText("프로젝트 변경 요청", { exact: true }).waitFor();
+    assert.equal(await page.locator("input[name=harness]").inputValue(), "codex_oss");
+    assert.equal(await page.getByLabel("실행할 지시", { exact: true }).inputValue(), "Set value to 2");
     await page.waitForFunction(() => document.querySelector('[name="revision"]').value.length >= 40);
     await page.getByRole("button", { name: "경로 추가" }).click();
     await page.getByLabel("프로젝트 상대 경로").fill("app.py");
@@ -63,15 +63,14 @@ for (const [name, viewport] of cases) {
     await page.getByLabel("명령 인자(JSON 배열)").fill(JSON.stringify(
       ["python3", "-c", 'assert open("app.py").read().strip()=="value = 2"']));
     await page.getByLabel("기대 결과").fill("exit 0");
-    for (const label of ["수행 단계", "인터페이스", "금지 사항", "예외 상황", "중단·상신 조건", "제출 증거"]) {
-      await page.getByLabel(label, { exact: true }).fill("Keep changes within the explicit file and verify.");
-    }
+    await page.getByText("실행 기준과 보고 방식 수정", { exact: true }).click();
+    assert.match(await page.getByLabel("수행 단계", { exact: true }).inputValue(), /요청 범위/);
     await page.getByLabel("필수 산출물").fill("app.py");
-    await page.getByRole("button", { name: "작업 전송" }).click();
+    await page.getByRole("button", { name: "검증 조건 확인 및 실행" }).click();
     await page.locator("#connection[data-state=online]").waitFor();
     await page.locator("#top-task [data-state=queued]").waitFor();
     await page.getByRole("button", { name: "작업 취소" }).waitFor();
-    if (name === "mobile") await page.getByRole("button", { name: "플로우", exact: true }).click();
+    await page.getByRole("button", { name: "플로우", exact: true }).click();
     await page.locator(".flow-node[data-state=queued]").getByRole("button", { name: "Codex", exact: true }).waitFor();
     child.stdin.write("start\n");
     await page.locator(".flow-node[data-state=running]").getByRole("button", { name: "Codex", exact: true }).waitFor();
@@ -114,7 +113,7 @@ for (const [name, viewport] of cases) {
     assert.equal(JSON.parse((await lines.next()).value).source, "value = 2\n");
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.locator("#top-task [data-state=succeeded]").waitFor();
-    await page.locator("#messages").getByText("Set value to 2").waitFor();
+    await page.locator("#messages").getByText("Set value to 2", { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth === innerWidth), true);
     assert.deepEqual(errors, []);
   });

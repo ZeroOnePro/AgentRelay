@@ -46,7 +46,19 @@ print(json.dumps({"type": "turn.completed"}), flush=True)
         journal = EventJournal(fixture.state)
         publisher = EventPublisher(journal)
         fixture.addCleanup(publisher.close)
-        token = dashboard_auth.create_token(fixture.state)
+        ticket = dashboard_auth.issue_login_ticket(fixture.state)
+        def classify(path, body, timeout):
+            assert path == "/api/generate" and timeout == 45
+            message = json.loads(body["prompt"])["latest"]
+            return {"response": json.dumps({
+                "action": "remaining" if message == "남은 작업 말해봐" else "execute",
+                "instruction": "" if message == "남은 작업 말해봐" else message,
+                "reason": "프로젝트 변경 요청",
+                "difficulty": "small",
+            })}
+        model_api = patch.object(server, "model_api", side_effect=classify)
+        model_api.start()
+        fixture.addCleanup(model_api.stop)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -71,7 +83,7 @@ print(json.dumps({"type": "turn.completed"}), flush=True)
                 if not listener.server.started:
                     raise RuntimeError("Dashboard listener did not start")
                 logging.getLogger("uvicorn.access").disabled = True
-                print(json.dumps({"url": f"http://127.0.0.1:{port}", "token": token}), flush=True)
+                print(json.dumps({"url": f"http://127.0.0.1:{port}", "ticket": ticket}), flush=True)
                 for command in sys.stdin:
                     if command.strip() == "start":
                         enabled.set()
