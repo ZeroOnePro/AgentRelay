@@ -43,6 +43,24 @@
   "dashboard": {
     "enabled": false,
     "bind": "127.0.0.1",
-    "port": 8770
+    "port": 8770,
+    "auto_review": {
+      "enabled": false,
+      "projects": []
+    }
+  },
+  "execution_providers": {
+    "max_parallel": 1,
+    "ollama": {
+      "enabled": true
+    },
+    "claude_code": {
+      "enabled": false,
+      "projects": [],
+      "allow_source_writes": false,
+      "model": "sonnet",
+      "launcher": "/absolute/path/to/locally-reviewed-claude-launcher",
+      "launcher_sha256": ""
+    }
   }
 }

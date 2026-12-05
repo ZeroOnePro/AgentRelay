@@ -129,6 +129,31 @@ class DashboardHTTPTests(unittest.TestCase):
         self.assertEqual(usage, {"active_weight": 1, "worker_slots": harness.WORKERS})
         self.assertEqual(self.client.get(url + "/logs", params={"job_id": "outside"}).status_code, 400)
 
+    def test_conversation_and_provider_endpoints(self):
+        self.assertEqual(self.client.get("/api/v1/providers?project=Demo").status_code, 401)
+        self.login()
+        csrf = self.client.get("/api/v1/session").json()["csrf_token"]
+        headers = {"Origin": str(self.client.base_url).rstrip("/"), "X-CSRF-Token": csrf}
+        providers = self.client.get("/api/v1/providers?project=Demo").json()["providers"]
+        by_id = {p["id"]: p for p in providers}
+        self.assertIn("gpt", by_id)
+        self.assertTrue(by_id["codex_oss"]["ready"])
+        self.assertFalse(by_id["ollama"]["ready"])
+        self.assertFalse(by_id["claude_code"]["ready"])
+        cid = "f" * 32
+        answer = {"action": "answer", "answer": "Stored reply", "tool": "", "instruction": "",
+                  "difficulty": "small", "intent": "edit", "steps": [], "reason": "", "worker_capability": ""}
+        with patch("dashboard_commands.Chat.gpt_generate", return_value=answer):
+            result = self.client.post("/api/v1/chat", headers=headers, json={
+                "project": "Demo", "message": "hello", "conversation_id": cid})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["conversation_revision"], 1)
+        recovered = self.client.get("/api/v1/conversations/" + cid, params={"project": "Demo"})
+        self.assertEqual(recovered.status_code, 200, recovered.text)
+        self.assertEqual(recovered.json()["messages"], [{"role": "user", "text": "hello"},
+                                                       {"role": "assistant", "text": "Stored reply"}])
+        self.assertFalse(list(harness.execution_records("Demo")))
+
     def event_lines(self, after, n):
         self.login()
         with self.client.stream("GET", "/api/v1/events",

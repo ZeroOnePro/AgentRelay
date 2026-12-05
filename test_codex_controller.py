@@ -321,3 +321,92 @@ class NativeModelRotationTests(unittest.TestCase):
                 remove.assert_called_once_with(["rm",pin["name"]],timeout=120)
                 self.assertIsNone(r["previous"])
                 self.assertEqual(r["retired"]["names"],[pin["name"]])
+
+
+class ScopedProviderTests(unittest.TestCase):
+    setUp = ControllerTests.setUp
+    join = ControllerTests.join
+    accept = ControllerTests.accept
+    order = ControllerTests.order
+    set_launcher = ControllerTests.set_launcher
+    # Keep these independent of optional browser/runtime libraries.
+    def direct(self, response):
+        s.CONFIG["execution_providers"] = {"ollama": {"enabled": True}}
+        with patch.object(s, "model_api", return_value={"done": True, "response": json.dumps(response)}) as api:
+            order = self.order()
+            r = self.controller.start("Demo", order, 60, provider="ollama")
+            self.join()
+            result = s.agent_status(r["id"])
+            self.assertEqual(api.call_args.args[0], "/api/generate")
+            self.assertEqual(api.call_args.args[1]["model"], "qwen-test")
+            return result
+
+    def test_direct_ollama_uses_same_candidate_and_approval(self):
+        changes = {"changes": [{"path": "app.py", "before": self.order()["write_paths"]["app.py"], "text": "value = 2\n"}]}
+        r = self.direct(changes)
+        self.assertEqual(r["status"], "review_pending", r)
+        self.assertEqual(r["backend"], "ollama")
+        self.assertEqual((self.project/"app.py").read_text(), "value = 1\n")
+        self.assertEqual(self.controller.candidate_file(r["id"], "app.py")["text"], "value = 2\n")
+        self.assertEqual(self.controller.approve(r["id"], r["candidate_sha256"], "Reviewed actual candidate")["status"], "succeeded")
+
+    def test_direct_ollama_rejects_out_of_scope_and_stale_hash(self):
+        for path, before in (("outside.py", "NEW"), ("app.py", "0"*64)):
+            r = self.direct({"changes": [{"path": path, "before": before, "text": "value = 2\n"}]})
+            self.assertEqual(r["status"], "blocked", r)
+            self.assertEqual(r["jobs"], [])
+            self.assertEqual((self.project/"app.py").read_text(), "value = 1\n")
+            self.assertFalse((self.project/"outside.py").exists())
+
+    def test_claude_requires_local_grant_and_runs_pinned_adapter(self):
+        self.assertFalse(self.controller.provider_readiness("Demo", "claude_code")["ready"])
+        self.set_launcher("""
+import json, sys
+assert sys.argv[1:] == ["--model", "approved-claude"]
+request = json.load(sys.stdin)
+f = request["files"][0]
+print(json.dumps({"changes":[{"path":f["path"],"before":f["sha256"],"text":"value = 2\\n"}]}))
+""")
+        s.CONFIG["execution_providers"] = {"claude_code": {"enabled": True, "projects": ["Demo"],
+            "launcher": str(self.launcher), "launcher_sha256": hashlib.sha256(self.launcher.read_bytes()).hexdigest(),
+            "model": "approved-claude", "allow_source_writes": True}}
+        order = self.order()
+        r = self.controller.start("Demo", order, 60, provider="claude_code")
+        self.join()
+        r = s.agent_status(r["id"])
+        self.assertEqual(r["status"], "review_pending", r)
+        self.assertEqual(r["backend"], "claude_code")
+        self.assertEqual(self.controller.approve(r["id"], r["candidate_sha256"], "Reviewed candidate")["status"], "succeeded")
+
+
+    def test_parallel_admission_keeps_local_gpu_and_project_exclusive(self):
+        s.CONFIG["execution_providers"] = {"max_parallel": 2}
+        with patch.object(s, "AGENT_THREADS", {"existing": object()}), patch.object(s, "agent_status",
+                return_value={"project": "Demo", "backend": "codex_oss"}):
+            with self.assertRaisesRegex(ValueError, "concurrency"):
+                self.controller.check_admission("Other", "ollama")
+            with self.assertRaisesRegex(ValueError, "concurrency"):
+                self.controller.check_admission("Demo", "claude_code")
+            self.controller.check_admission("Other", "claude_code")
+
+    def test_auto_review_rejects_stale_hash_then_approves_exact_evidence(self):
+        from dashboard_commands import AutoReviewer
+        r = self.direct({"changes": [{"path": "app.py", "before": self.order()["write_paths"]["app.py"],
+                                     "text": "value = 2\n"}]})
+        self.assertEqual(r["status"], "review_pending")
+        reviewer = AutoReviewer(s)
+        self.assertFalse(reviewer.permitted("Demo"))
+        s.CONFIG["dashboard"] = {"auto_review": {"enabled": True, "projects": ["Demo"]}}
+        bad = {"decision": "approve", "candidate_sha256": "0"*64, "notes": "review", "correction": ""}
+        good = bad | {"candidate_sha256": r["candidate_sha256"]}
+        with patch("dashboard_commands.Chat.gpt_generate", return_value=bad):
+            reviewer.run(r["id"], r["candidate_sha256"])
+        self.assertEqual(s.agent_status(r["id"])["status"], "review_pending")
+        self.assertEqual((self.project/"app.py").read_text(), "value = 1\n")
+        with patch("dashboard_commands.Chat.gpt_generate", return_value=good) as generate:
+            reviewer.run(r["id"], r["candidate_sha256"])
+            evidence = generate.call_args.args[2]
+            self.assertIn("+value = 2", evidence["diffs"][0]["diff"])
+            self.assertEqual(evidence["acceptance"][0]["exit_code"], 0)
+        self.assertEqual(s.agent_status(r["id"])["status"], "succeeded")
+        self.assertEqual((self.project/"app.py").read_text(), "value = 2\n")

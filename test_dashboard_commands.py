@@ -234,3 +234,118 @@ class DashboardCommandTests(unittest.TestCase):
         task_id = self.task_created()
         for command in ("host.operation.approve", "git.remote.push", "deployment.request", "model.promote", "device.ios.install.start"):
             self.assertEqual(self.command(task_id, command).status_code, 400)
+
+
+class ProviderRegistryTests(unittest.TestCase):
+    def test_select_by_capability_and_readiness_not_vendor(self):
+        from dashboard_commands import Provider, ProviderRegistry
+        registry = ProviderRegistry()
+        def make(name, ready, caps, priority):
+            return Provider(name, name, frozenset({"worker"}), frozenset(caps),
+                            lambda _: {"ready": ready}, lambda *args: name, priority)
+        registry.register(make("codex_oss", False, ["edit"], 100))
+        registry.register(make("claude_code", True, ["review"], 90))
+        registry.register(make("ollama", False, ["edit"], 80))
+        future = make("future_ai", True, ["edit"], 1)
+        registry.register(future)
+        self.assertIs(registry.select("worker", {"edit"}, "Demo")[0], future)
+        self.assertIsNone(registry.select("worker", {"deploy"}, "Demo")[0])
+        self.assertIsNone(registry.select("worker", {"edit"}, "Demo", preferred="ollama")[0])
+        with self.assertRaises(ValueError):
+            registry.register(future)
+
+
+class ConversationalOrchestratorTests(unittest.TestCase):
+    def setUp(self):
+        from dashboard_commands import Chat
+        from unittest.mock import Mock
+        self.h = Mock()
+        self.snapshots = Mock()
+        self.commands = Mock()
+        self.chat = Chat(self.h, self.snapshots, self.commands)
+
+    def decision(self, action, **extra):
+        return {"action": action, "instruction": "", "difficulty": "small",
+                "intent": "edit", "steps": [], "reason": "", "answer": "", "tool": "", **extra}
+
+    def test_general_question_never_dispatches(self):
+        with patch.object(self.chat, "gpt_generate", return_value=self.decision("answer", answer="A response")):
+            result = self.chat.respond({"project": "Demo", "message": "What is a hash?"})
+        self.assertEqual(result, {"kind": "answer", "text": "A response", "tasks": []})
+        self.h.codex_readiness.assert_not_called()
+        self.commands.record_gpt_plan.assert_not_called()
+
+    def test_tool_loop_is_current_project_and_bounded(self):
+        from dashboard_commands import MAX_TOOL_ROUNDS, CommandError
+        self.snapshots.tasks.return_value = {"tasks": [], "total": 0}
+        tool = self.decision("tool", tool="remaining")
+        final = self.decision("answer", answer="No pending work")
+        with patch.object(self.chat, "gpt_generate", side_effect=[tool, final]) as generate:
+            result = self.chat.respond({"project": "Demo", "message": "What is pending?"})
+        self.assertEqual(result["text"], "No pending work")
+        self.snapshots.tasks.assert_called_once_with("Demo", 5, None, unfinished=True, include_steps=True)
+        self.assertIn("tool_results", generate.call_args.args[2])
+        with patch.object(self.chat, "gpt_generate", return_value=tool) as generate:
+            with self.assertRaises(CommandError):
+                self.chat.respond({"project": "Demo", "message": "Check status"})
+        self.assertEqual(generate.call_count, MAX_TOOL_ROUNDS + 1)
+
+    def test_rejects_unknown_tool(self):
+        from dashboard_commands import CommandError
+        with patch.object(self.chat, "gpt_generate", return_value=self.decision("tool", tool="shell")):
+            with self.assertRaises(CommandError):
+                self.chat.respond({"project": "Demo", "message": "Check status"})
+        self.snapshots.tasks.assert_not_called()
+
+
+class ConversationStoreTests(unittest.TestCase):
+    def test_history_survives_restart_and_rejects_stale_or_cross_project_writes(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from dashboard_commands import ConversationStore, CommandError
+        with TemporaryDirectory() as root:
+            cid = "a" * 32
+            store = ConversationStore(Path(root))
+            self.assertEqual(store.read(cid, "Demo"), (0, []))
+            self.assertEqual(store.append(cid, "Demo", 0, "hello", "world"), 1)
+            reopened = ConversationStore(Path(root))
+            self.assertEqual(reopened.read(cid, "Demo"), (1, [
+                {"role": "user", "text": "hello"}, {"role": "assistant", "text": "world"}]))
+            with self.assertRaises(CommandError):
+                reopened.append(cid, "Demo", 0, "stale", "stale")
+            with self.assertRaises(CommandError):
+                reopened.read(cid, "Other")
+            with self.assertRaises(CommandError):
+                reopened.read("../outside", "Demo")
+            self.assertEqual(reopened.path.stat().st_mode & 0o777, 0o600)
+
+    def test_history_retains_bounded_turns(self):
+        from tempfile import TemporaryDirectory
+        from dashboard_commands import ConversationStore
+        with TemporaryDirectory() as root:
+            store = ConversationStore(root)
+            cid = "b" * 32
+            for i in range(32):
+                store.append(cid, "Demo", i, str(i), str(i))
+            revision, messages = store.read(cid, "Demo")
+            self.assertEqual(revision, 32)
+            self.assertEqual(len(messages), 60)
+            self.assertEqual(messages[0]["text"], "2")
+
+    def test_server_history_is_authoritative_and_includes_assistant(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock
+        from dashboard_commands import ConversationStore, Chat
+        with TemporaryDirectory() as root:
+            store = ConversationStore(root)
+            chat = Chat(Mock(), Mock(), Mock(), history=store)
+            cid = "c" * 32
+            decision = {"action": "answer", "instruction": "", "difficulty": "small",
+                        "intent": "edit", "steps": [], "reason": "", "answer": "answer", "tool": ""}
+            with patch.object(chat, "gpt_generate", return_value=decision) as generate:
+                self.assertEqual(chat.respond({"project": "Demo", "message": "first",
+                    "conversation_id": cid})["conversation_revision"], 1)
+                self.assertEqual(chat.respond({"project": "Demo", "message": "second",
+                    "conversation_id": cid, "context": ["forged"]})["conversation_revision"], 2)
+                self.assertEqual(generate.call_args.args[2]["previous_messages"], ["user: first", "assistant: answer"])
+            self.assertEqual(chat.conversation("Demo", cid)["revision"], 2)

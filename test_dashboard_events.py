@@ -125,3 +125,25 @@ class ControllerEventTests(unittest.TestCase):
                 self.run_native_task(fixture)
                 publisher.pending.join()
         self.assertEqual(journal.last_seq(), 0)
+
+
+    def test_alternative_provider_event_nodes_match_snapshot(self):
+        import json
+        fixture, journal, publisher = self.fixture()
+        order = fixture.order()
+        with patch.dict(harness.CONFIG, {"execution_providers": {"ollama": {"enabled": True}}}), patch.object(
+                harness, "model_api", return_value={"done": True, "response": json.dumps({"changes": [{
+                    "path": "app.py", "before": order["write_paths"]["app.py"], "text": "value = 2\n"}]})}):
+            task = harness._execute_task("Demo", order["goal"], "alternative-event", "agent",
+                codex_order=order, web={"harness": "ollama", "planner": "gpt"})
+            harness.execution_tick(task["id"])
+            fixture.join()
+            harness.execution_tick(task["id"])
+        snapshot = __import__("dashboard_graph").Snapshots(harness, journal).build_snapshot(task["id"])
+        self.assertEqual([n["id"] for n in snapshot["nodes"] if n["kind"] == "agent"], ["agent:ollama"])
+        self.assertEqual(snapshot["task"]["state"], "REVIEW_PENDING")
+        publisher.pending.join()
+        rows = journal.read_after(0, task_id=task["id"])
+        self.assertEqual(rows[0]["payload"]["harness"], "ollama")
+        self.assertTrue(any(row["type"] == "candidate.ready" for row in rows))
+        self.assertTrue(any(row["type"] == "node.state_changed" and row["node"] == "agent:ollama" for row in rows))

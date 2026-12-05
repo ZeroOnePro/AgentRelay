@@ -16,7 +16,7 @@ from starlette.staticfiles import StaticFiles
 import uvicorn
 
 from dashboard_auth import COOKIE, Sessions, TTL
-from dashboard_commands import Chat, CommandError, Commands
+from dashboard_commands import Chat, CommandError, Commands, ConversationStore
 from dashboard_graph import Snapshots
 
 PING = 15
@@ -45,7 +45,7 @@ def build_app(harness, journal, state, static_dir, port):
     sessions = Sessions(state)
     snapshots = Snapshots(harness, journal)
     commands = Commands(harness, snapshots)
-    chat = Chat(harness, snapshots, commands)
+    chat = Chat(harness, snapshots, commands, history=ConversationStore(state))
     allowed_host = f"127.0.0.1:{port}"
 
     async def security(request, call_next):
@@ -128,6 +128,14 @@ def build_app(harness, journal, state, static_dir, port):
             harness.project_root(project)
         return JSONResponse({"agents": snapshots.agents(project)})
 
+    def providers(request):
+        project = request.query_params.get("project")
+        if not project:
+            raise CommandError(422, "Project required")
+        harness.project_root(project)
+        return JSONResponse({"providers": chat.provider_status(project),
+                             "primary_provider": chat.primary_provider})
+
     def tasks(request):
         q = request.query_params
         return JSONResponse(snapshots.tasks(q.get("project"), integer(q.get("limit", "20"), 1, 50), q.get("before")))
@@ -166,6 +174,9 @@ def build_app(harness, journal, state, static_dir, port):
         if not isinstance(payload, dict):
             raise CommandError(400, "Expected a JSON object")
         return payload
+
+    def conversation(request):
+        return JSONResponse(chat.conversation(request.query_params.get("project"), request.path_params["conversation_id"]))
 
     async def chat_message(request):
         payload = await mutation_body(request)
@@ -237,8 +248,10 @@ def build_app(harness, journal, state, static_dir, port):
         Route("/api/v1/session", session),
         Route("/api/v1/logout", logout, methods=["POST"]), Route("/api/v1/health", health),
         Route("/api/v1/projects", projects), Route("/api/v1/agents", agents),
+        Route("/api/v1/providers", providers),
         Route("/api/v1/projects/{project}/baseline", baseline),
         Route("/api/v1/chat", chat_message, methods=["POST"]),
+        Route("/api/v1/conversations/{conversation_id}", conversation),
         Route("/api/v1/tasks", tasks), Route("/api/v1/tasks", create_task, methods=["POST"]),
         Route("/api/v1/tasks/{task_id}", task),
         Route("/api/v1/tasks/{task_id}/commands", task_command, methods=["POST"]),

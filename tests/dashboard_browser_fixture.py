@@ -59,6 +59,8 @@ print(json.dumps({"type": "turn.completed"}), flush=True)
             if "file_candidates" in data:
                 assert "app.py" in data["file_candidates"]
                 return {"paths": ["app.py"]}
+            if data["latest"] == "남은 작업":
+                return {"action": "remaining", "instruction": "", "reason": "", "difficulty": "small", "intent": "edit", "steps": []}
             return {
                 "action": "execute", "instruction": data["latest"], "reason": "프로젝트 변경 요청",
                 "difficulty": "small", "intent": "edit", "steps": ["app.py의 value를 2로 바꾼다."],
