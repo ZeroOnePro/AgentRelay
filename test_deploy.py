@@ -16,7 +16,8 @@ class DeployTest(unittest.TestCase):
         self.dest=self.home/'.local/share/wsl-dev-harness'
         (self.dest/'.venv/bin').mkdir(parents=True)
         self.bin=root/'bin';self.bin.mkdir()
-        self.files=('server.py','probe.py','test_server.py','configure.py','requirements.txt','start-server.sh','start-tunnel.sh','codex_runtime.py','gpt_supervisor.py','task_finalizer.py','codex_controller.py','test_codex_runtime.py','test_gpt_supervisor.py','test_task_finalizer.py','test_codex_controller.py','codex_launcher.py','test_codex_launcher.py')
+        self.files=('server.py','probe.py','test_server.py','configure.py','requirements.txt','start-server.sh','start-tunnel.sh','codex_runtime.py','gpt_supervisor.py','task_finalizer.py','codex_controller.py','test_codex_runtime.py','test_gpt_supervisor.py','test_task_finalizer.py','test_codex_controller.py','codex_launcher.py','test_codex_launcher.py',
+                    'dashboard_events.py','test_dashboard_events.py')
         for name in self.files:
             (self.dest/name).write_text('old '+name)
         self.script(self.dest/'.venv/bin/python',"""#!/bin/bash
@@ -40,7 +41,7 @@ exit 0
         self.script(self.src/'upgrade.sh',"""#!/bin/bash
 set -e
 d="$HOME/.local/share/wsl-dev-harness"
-for f in server.py probe.py test_server.py configure.py requirements.txt start-server.sh start-tunnel.sh codex_runtime.py gpt_supervisor.py task_finalizer.py codex_controller.py test_codex_runtime.py test_gpt_supervisor.py test_task_finalizer.py test_codex_controller.py codex_launcher.py test_codex_launcher.py; do
+for f in server.py probe.py test_server.py configure.py requirements.txt start-server.sh start-tunnel.sh codex_runtime.py gpt_supervisor.py task_finalizer.py codex_controller.py test_codex_runtime.py test_gpt_supervisor.py test_task_finalizer.py test_codex_controller.py codex_launcher.py test_codex_launcher.py dashboard_events.py test_dashboard_events.py; do
   echo "new $f" > "$d/$f"
 done
 if [[ "$FAIL_UPGRADE" == 1 ]]; then exit 1; fi
@@ -58,6 +59,27 @@ if [[ "$FAIL_UPGRADE" == 1 ]]; then exit 1; fi
         self.assertEqual(r.returncode,0,r.stdout)
         self.assert_release('new')
         self.assertIn('Deployment complete',r.stdout)
+    def test_first_upgrade_installs_dashboard_files_from_real_upgrade_script(self):
+        names = ("dashboard_events.py", "test_dashboard_events.py")
+        for name in names:
+            (self.dest / name).unlink()
+        for name in self.files:
+            (self.src / name).write_text("new " + name)
+        shutil.copy2(Path(__file__).with_name("upgrade.sh"), self.src / "upgrade.sh")
+        (self.home / "test-service-active").touch()
+        self.script(self.bin / "systemctl", '''#!/bin/bash
+case "$2" in
+  is-active) [[ -f "$HOME/test-service-active" ]] ;;
+  stop) rm -f "$HOME/test-service-active" ;;
+  start) touch "$HOME/test-service-active" ;;
+esac
+''')
+        r = self.deploy()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assert_release("new")
+        for name in names:
+            self.assertEqual((self.dest / name).stat().st_mode & 0o777, 0o600)
+
     def test_preflight_unit_failure_keeps_live_release_and_allows_drain_recovery(self):
         r=self.deploy(FAIL_TESTS='1')
         self.assertNotEqual(r.returncode,0,r.stdout)

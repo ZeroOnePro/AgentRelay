@@ -26,8 +26,10 @@ FILES=('server.py','probe.py','test_server.py','configure.py','requirements.txt'
        'test_probe.py','test_verify_local_ops.py','test_local_preflight.py','test_universal.py',
        'test_deployment_supervisor.py','verify-local-ops.py','local-docker-build.py',
        'local-preflight.py','smoke-mcp.py','smoke-universal.py','deployment-supervisor.py',
-       'codex_runtime.py','gpt_supervisor.py','task_finalizer.py','codex_controller.py','test_codex_runtime.py','test_gpt_supervisor.py','test_task_finalizer.py','test_codex_controller.py','codex_launcher.py','test_codex_launcher.py')
-RUNTIME=FILES[:7]+('codex_runtime.py','gpt_supervisor.py','task_finalizer.py','codex_controller.py','test_codex_runtime.py','test_gpt_supervisor.py','test_task_finalizer.py','test_codex_controller.py','codex_launcher.py','test_codex_launcher.py',)
+       'codex_runtime.py','gpt_supervisor.py','task_finalizer.py','codex_controller.py','test_codex_runtime.py','test_gpt_supervisor.py','test_task_finalizer.py','test_codex_controller.py','codex_launcher.py','test_codex_launcher.py',
+       'dashboard_events.py','test_dashboard_events.py')
+RUNTIME=FILES[:7]+('codex_runtime.py','gpt_supervisor.py','task_finalizer.py','codex_controller.py','test_codex_runtime.py','test_gpt_supervisor.py','test_task_finalizer.py','test_codex_controller.py','codex_launcher.py','test_codex_launcher.py',
+                    'dashboard_events.py','test_dashboard_events.py')
 HEX=re.compile(r'[a-f0-9]{64}')
 ACTIVE={'queued','waiting_for_idle','running'}
 

@@ -50,8 +50,8 @@ if ! (
   exit 1
 fi
 # Preserve the exact installed release independently of upgrade.sh's backup.
-FILES=(server.py probe.py test_server.py configure.py requirements.txt start-server.sh start-tunnel.sh codex_runtime.py gpt_supervisor.py task_finalizer.py codex_controller.py test_codex_runtime.py test_gpt_supervisor.py test_task_finalizer.py test_codex_controller.py codex_launcher.py test_codex_launcher.py)
-NEW_FILES=(codex_runtime.py gpt_supervisor.py task_finalizer.py codex_controller.py test_codex_runtime.py test_gpt_supervisor.py test_task_finalizer.py test_codex_controller.py codex_launcher.py test_codex_launcher.py)
+FILES=(server.py probe.py test_server.py configure.py requirements.txt start-server.sh start-tunnel.sh codex_runtime.py gpt_supervisor.py task_finalizer.py codex_controller.py test_codex_runtime.py test_gpt_supervisor.py test_task_finalizer.py test_codex_controller.py codex_launcher.py test_codex_launcher.py dashboard_events.py test_dashboard_events.py)
+NEW_FILES=(codex_runtime.py gpt_supervisor.py task_finalizer.py codex_controller.py test_codex_runtime.py test_gpt_supervisor.py test_task_finalizer.py test_codex_controller.py codex_launcher.py test_codex_launcher.py dashboard_events.py test_dashboard_events.py)
 BACKUP=$(mktemp -d "$DEST.rollback.XXXXXXXX")
 for f in "${FILES[@]}"; do
   if [[ ! -e "$DEST/$f" && ! -L "$DEST/$f" && " ${NEW_FILES[*]} " == *" $f "* ]]; then
