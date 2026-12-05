@@ -45,22 +45,21 @@ export function drawFlow(container, snapshot, selected, select) {
     return;
   }
   const { nodes, edges, acceptance } = snapshot;
-  const vertical = mobile.matches;
   const maxRank = Math.max(0, ...nodes.map(node => node.rank));
   const maxLane = Math.max(0, ...nodes.map(node => node.lane));
-  const width = vertical ? 156 : 140;
-  const height = vertical ? 142 : 104;
-  const gapX = vertical ? 44 : 58;
-  const gapY = vertical ? 44 : 28;
+  const width = 172;
+  const height = mobile.matches ? 142 : 111;
+  const gapX = 42;
+  const gapY = 37;
   const margin = 14;
-  const stageWidth = margin * 2 + (vertical ? maxLane : maxRank) * (width + gapX) + width + (vertical ? 38 : 0);
-  const stageHeight = margin * 2 + (vertical ? maxRank : maxLane) * (height + gapY) + height + (vertical ? 0 : 37);
+  const stageWidth = margin * 2 + maxLane * (width + gapX) + width + 43;
+  const stageHeight = margin * 2 + maxRank * (height + gapY) + height;
   const stage = el("div", "flow-stage");
   stage.style.width = stageWidth + "px";
   stage.style.height = stageHeight + "px";
   const geometry = new Map(nodes.map(node => [node.id, {
-    x: margin + (vertical ? node.lane : node.rank) * (width + gapX),
-    y: margin + (vertical ? node.rank : node.lane) * (height + gapY),
+    x: margin + node.lane * (width + gapX),
+    y: margin + node.rank * (height + gapY),
     state: node.state,
   }]));
   const diagram = svg("svg", { class: "flow-edges", width: stageWidth, height: stageHeight, "aria-hidden": "true" });
@@ -81,30 +80,16 @@ export function drawFlow(container, snapshot, selected, select) {
       : start.state === "succeeded" && end.state === "succeeded" ? "done" : "idle";
     let path, labelX, labelY;
     if (correction) {
-      if (vertical) {
-        const right = stageWidth - margin;
-        path = `M${start.x + width},${start.y + height * .75} C${right},${start.y + height * .75} ${right},${end.y + height * .75} ${end.x + width + 2},${end.y + height * .75}`;
-        labelX = right - 20;
-        labelY = (start.y + end.y) / 2 + height * .75;
-      } else {
-        const bottom = stageHeight - 12;
-        const a = start.x + width / 2, b = end.x + width / 2;
-        path = `M${a},${start.y + height} C${a},${bottom} ${a},${bottom} ${a - 16},${bottom} H${b + 16} C${b},${bottom} ${b},${bottom} ${b},${end.y + height + 2}`;
-        labelX = (a + b) / 2;
-        labelY = bottom - 4;
-      }
-    } else if (vertical) {
+      const right = stageWidth - margin;
+      path = `M${start.x + width},${start.y + height * .75} C${right},${start.y + height * .75} ${right},${end.y + height * .75} ${end.x + width + 2},${end.y + height * .75}`;
+      labelX = right - 16;
+      labelY = (start.y + end.y) / 2 + height * .75;
+    } else {
       const a = start.x + width / 2, b = end.x + width / 2;
       const mid = (start.y + height + end.y) / 2;
       path = `M${a},${start.y + height} C${a},${mid} ${b},${mid} ${b},${end.y - 2}`;
       labelX = (a + b) / 2 + 22;
       labelY = mid;
-    } else {
-      const a = start.y + height / 2, b = end.y + height / 2;
-      const mid = (start.x + width + end.x) / 2;
-      path = `M${start.x + width},${a} C${mid},${a} ${mid},${b} ${end.x - 2},${b}`;
-      labelX = mid;
-      labelY = (a + b) / 2 - 5;
     }
     diagram.append(svg("path", { d: path, stroke: "var(--" + tone + ")", "stroke-width": 2,
       fill: "none", "marker-end": "url(#arrow-" + tone + ")", ...(feedback && { "stroke-dasharray": "4 4" }) }));

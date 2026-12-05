@@ -60,10 +60,30 @@ class DashboardCommandTests(unittest.TestCase):
 
     def test_invalid_order_and_unregistered_runner_create_nothing(self):
         body = self.body()
-        del body["acceptance"]
+        del body["interfaces"]
         self.assertEqual(self.create(body).status_code, 422)
         self.assertEqual(self.create(self.body() | {"harness": "claude_code"}).status_code, 422)
         self.assertEqual(list(harness.execution_records("Demo")), [])
+
+    def test_web_acceptance_is_automatic_when_omitted(self):
+        body = self.body()
+        del body["acceptance"]
+        response = self.create(body)
+        self.assertEqual(response.status_code, 202, response.text)
+        self.start(response.json()["task_id"])
+        snapshot = self.snapshot(response.json()["task_id"])
+        self.assertEqual(snapshot["task"]["state"], "REVIEW_PENDING")
+        self.assertEqual(snapshot["acceptance"]["passed"], 1)
+        self.assertEqual(snapshot["acceptance"]["items"][0]["argv"][0], "python3")
+
+    def test_no_known_verification_returns_a_clear_error(self):
+        body = self.body()
+        del body["acceptance"]
+        body["write_paths"] = []
+        body["required_outputs"] = []
+        response = self.create(body)
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertIn("실행 가능한 프로젝트 검증", response.json()["error"])
 
     def test_key_replay_only_dispatches_once_and_cannot_change_body(self):
         body = self.body()

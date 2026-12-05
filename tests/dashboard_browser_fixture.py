@@ -23,6 +23,10 @@ def main():
     fixture = ControllerTests()
     fixture.setUp()
     try:
+        (fixture.project / "test_value.py").write_text(
+            "import unittest\nimport app\n\n"
+            "class ValueTest(unittest.TestCase):\n    def test_value(self):\n        self.assertEqual(app.value, 2)\n"
+        )
         fixture.set_launcher("""
 import json
 import pathlib

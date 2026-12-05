@@ -55,6 +55,7 @@ for (const [name, viewport] of cases) {
       await page.screenshot({ path: path.join(process.env.DASHBOARD_VISUAL_DIR, name + "-empty.png") });
     }
     await page.getByRole("button", { name: "남은 작업", exact: true }).click();
+    if (name === "desktop") assert.equal(await page.locator("#view-flow").getAttribute("aria-pressed"), "true");
     await page.getByText("Demo에 남은 작업이 1건 있습니다.").waitFor();
     await page.locator(".answer-tasks").getByText("Confirm server version").waitFor();
     assert.equal(await page.locator(".answer-tasks").getByText("Check startup").count(), 0);
@@ -67,21 +68,28 @@ for (const [name, viewport] of cases) {
     await page.getByText("프로젝트 변경 요청", { exact: true }).waitFor();
     assert.equal(await page.locator("input[name=harness]").inputValue(), "codex_oss");
     assert.equal(await page.getByLabel("실행할 지시", { exact: true }).inputValue(), "Set value to 2");
+    await page.locator("#verification-list").getByText(/python 프로젝트/).waitFor();
+    if (name === "desktop") {
+      const flow = await page.locator("#flow-panel").boundingBox();
+      const chatPanel = await page.locator("#chat-panel").boundingBox();
+      assert.ok(flow.x >= chatPanel.x + chatPanel.width - 1 && Math.abs(flow.y - chatPanel.y) < 3,
+        "the automatically opened flow belongs beside the chat");
+      await page.locator("#flow-chat-status").getByText(/작업 실행을 기다리고/).waitFor();
+    }
+    await page.getByText("작업 지시 상세", { exact: true }).click();
     await page.waitForFunction(() => document.querySelector('[name="revision"]').value.length >= 40);
     await page.getByRole("button", { name: "경로 추가" }).click();
     await page.getByLabel("프로젝트 상대 경로").fill("app.py");
     assert.match(await page.getByLabel("SHA-256", { exact: true }).inputValue(), /^[a-f0-9]{64}$/);
-    await page.getByLabel("명령 인자(JSON 배열)").fill(JSON.stringify(
-      ["python3", "-c", 'assert open("app.py").read().strip()=="value = 2"']));
-    await page.getByLabel("기대 결과").fill("exit 0");
+    assert.equal(await page.getByLabel("명령 인자(JSON 배열)").count(), 0);
     await page.getByText("실행 기준과 보고 방식 수정", { exact: true }).click();
     assert.match(await page.getByLabel("수행 단계", { exact: true }).inputValue(), /요청 범위/);
     await page.getByLabel("필수 산출물").fill("app.py");
-    await page.getByRole("button", { name: "검증 조건 확인 및 실행" }).click();
+    await page.getByRole("button", { name: "작업 실행", exact: true }).click();
     await page.locator("#connection[data-state=online]").waitFor();
     await page.locator("#top-task [data-state=queued]").waitFor();
     await page.getByRole("button", { name: "작업 취소" }).waitFor();
-    await page.getByRole("button", { name: "플로우", exact: true }).click();
+    if (name === "mobile") await page.getByRole("button", { name: "플로우", exact: true }).click();
     await page.locator(".flow-node[data-state=queued]").getByRole("button", { name: "Codex", exact: true }).waitFor();
     child.stdin.write("start\n");
     await page.locator(".flow-node[data-state=running]").getByRole("button", { name: "Codex", exact: true }).waitFor();
@@ -89,12 +97,13 @@ for (const [name, viewport] of cases) {
     assert.equal(await page.locator(".flow-node[data-state=review_pending]").count() >= 1, true);
     const agent = page.getByRole("button", { name: "Codex", exact: true });
     await agent.focus();
-    await agent.press(name === "mobile" ? "ArrowDown" : "ArrowRight");
+    await agent.press("ArrowDown");
     assert.notEqual(await page.evaluate(() => document.activeElement.textContent), "Codex");
     await agent.click();
     await page.getByRole("tab", { name: "검증", exact: true }).click();
-    await page.locator("#detail-content").getByText("검증 1/1 통과").waitFor();
+    await page.locator("#detail-content").getByText("검증 2/2 통과").waitFor();
     await page.getByRole("tab", { name: "로그", exact: true }).click();
+    await page.locator("#detail-content select").selectOption({ index: 1 });
     await page.locator(".log-page pre").getByText("latest log").waitFor();
     await page.getByRole("button", { name: "이전 로그 보기" }).click();
     await page.locator(".log-page pre").getByText(/^old log/).waitFor();

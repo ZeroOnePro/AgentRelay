@@ -9,7 +9,7 @@ const activeStates = new Set(["created", "planning", "pending", "queued", "runni
 const state = { projects: [], project: null, tasks: [], id: null, snapshot: null, node: null, next: null, messages: [] };
 let baseline, baselineRequest = 0, listEpoch = 0, taskEpoch = 0, authEpoch = 0, notice, refreshAfter, renderedFlow, renderedMessages;
 let draftKey, draftBody, snapshotRequest = 0;
-let chatEpoch = 0, chatBusy = false, conversation = [];
+let chatEpoch = 0, chatBusy = false, conversation = [], flowNotice = "";
 const inspector = createInspector($("inspector"), command);
 const instructionFields = [
   ["steps", "수행 단계"], ["interfaces", "인터페이스"], ["prohibited", "금지 사항"],
@@ -52,7 +52,6 @@ function view(name) {
     if (item.dataset.view === name) item.setAttribute("aria-current", "page");
     else item.removeAttribute("aria-current");
   }
-  if (name === "flow" && mobile.matches) $("flow").hidden = false;
 }
 
 function drawer(open) {
@@ -149,13 +148,12 @@ function newTask() {
   chatEpoch++;
   chatBusy = false;
   conversation = [];
+  flowNotice = "";
   $("chat-input").value = "";
   $("chat-send").disabled = false;
   form.reset();
   $("order-details").open = false;
   $("write-paths").replaceChildren();
-  $("acceptance").replaceChildren();
-  addCheck();
   baseline = draftKey = draftBody = null;
   clearErrors();
   form.hidden = true;
@@ -183,6 +181,9 @@ function render() {
     });
   }
   inspector.update(snap, state.node);
+  $("flow-chat-status").textContent = flowNotice;
+  $("flow-chat-status").hidden = !flowNotice;
+  $("flow").hidden = !snap && Boolean(flowNotice);
   const messages = [
     ...(snap ? [{ text: snap.task.goal, time: snap.task.created_at }] : []), ...state.messages, ...conversation,
   ];
@@ -255,10 +256,8 @@ function showExecution(route) {
   form.reset();
   baseline = draftBody = draftKey = null;
   $("write-paths").replaceChildren();
-  $("acceptance").replaceChildren();
-  addCheck();
   clearErrors();
-  $("order-details").open = true;
+  $("order-details").open = false;
   fields.goal.value = route.instruction;
   fields.harness.value = route.harness;
   fields.route_reason.value = route.reason;
@@ -271,8 +270,8 @@ function showExecution(route) {
   const size = { small: "작은 작업", medium: "중간 작업", large: "큰 작업" }[route.difficulty];
   const label = [route.name, route.worker_model, size].filter(Boolean).join(" · ");
   $("route-choice").replaceChildren(el("strong", "", label), el("p", "muted", route.reason));
-  $("send").disabled = false;
   form.hidden = false;
+  renderVerification();
   loadBaseline();
 }
 
@@ -285,6 +284,8 @@ async function sendChat(event) {
   const epoch = chatEpoch;
   const project = state.project;
   chatBusy = true;
+  flowNotice = "요청을 분류하고 있습니다.";
+  openDesktopFlow();
   $("chat-send").disabled = true;
   input.value = "";
   tell("");
@@ -296,15 +297,19 @@ async function sendChat(event) {
     const result = await request("/chat", { body: { project, message, context, ...(state.id && { task_id: state.id }) } });
     if (epoch !== chatEpoch) return;
     if (result.kind === "answer") {
+      flowNotice = "조회 완료 · 일치하는 기록은 채팅에 표시됩니다.";
       conversation.push({ answer: true, text: result.text, tasks: result.tasks, activity: result.activity });
     } else if (result.ready) {
+      flowNotice = "실행 요청 분류 완료 · 작업 실행을 기다리고 있습니다.";
       conversation.push({ answer: true, text: result.name + "에 실행할 지시를 준비했습니다. 검증 조건을 확인하면 시작할 수 있습니다." });
       showExecution(result);
     } else {
+      flowNotice = "실행 준비 차단 · 채팅에서 사유를 확인하세요.";
       conversation.push({ answer: true, text: "실행 요청으로 판단했지만 이 프로젝트에서 Codex를 실행할 수 없습니다. " + (result.blocked_reason || "") });
     }
   } catch (error) {
     if (epoch === chatEpoch) {
+      flowNotice = "요청 확인 중 오류가 발생했습니다.";
       conversation.push({ answer: true, text: error.message });
       if (!input.value) input.value = message;
     }
@@ -385,6 +390,7 @@ function connectTask(id, epoch, seq) {
 
 async function selectTask(id) {
   resetTask();
+  flowNotice = "";
   state.id = id;
   savePreference("dashboard-task", id);
   const epoch = taskEpoch;
@@ -447,7 +453,10 @@ function addPath() {
   digest.tabIndex = -1;
   digest.name = "write_sha";
   input.addEventListener("input", () => updatePath(row));
-  row.append(field("프로젝트 상대 경로", input), field("SHA-256", digest), button("삭제", () => row.remove()));
+  row.append(field("프로젝트 상대 경로", input), field("SHA-256", digest), button("삭제", () => {
+    row.remove();
+    renderVerification();
+  }));
   $("write-paths").append(row);
   return input;
 }
@@ -457,22 +466,21 @@ function updatePath(row) {
   const digest = row.querySelector("[name=write_sha]");
   const path = input.value.trim();
   digest.value = baseline && path ? (Object.hasOwn(baseline.files, path) ? baseline.files[path] : "NEW") : "";
+  renderVerification();
 }
 
-function addCheck() {
-  const row = el("div", "check-row");
-  const argv = el("input", "mono");
-  argv.name = "argv";
-  argv.placeholder = '["python3", "-m", "unittest"]';
-  argv.required = true;
-  const expected = el("input");
-  expected.name = "expected";
-  expected.required = true;
-  row.append(field("명령 인자(JSON 배열)", argv), field("기대 결과", expected), button("삭제", () => {
-    if ($("acceptance").children.length > 1) row.remove();
-  }));
-  $("acceptance").append(row);
-  return argv;
+function renderVerification() {
+  const paths = [...$("write-paths").querySelectorAll("[name=write_path]")].map(input => input.value.trim()).filter(Boolean);
+  const docsOnly = paths.length && paths.every(path => /\.(md|rst|adoc|txt)$/i.test(path));
+  const checks = [...(docsOnly ? [] : baseline?.verification || [])];
+  if (paths.length) checks.unshift("실제 파일 변경, 빈 파일 여부와 지원 파일 형식의 구문을 확인합니다.");
+  $("verification-note").textContent = !baseline ? "프로젝트 검증을 준비하고 있습니다."
+    : checks.length ? "실행 후 검증 결과를 표시합니다."
+      : "실행 가능한 프로젝트 검증을 찾지 못했습니다. 변경 작업이라면 수정할 파일을 지정하세요.";
+  const list = $("verification-list");
+  list.replaceChildren(...checks.map(check => el("li", "", check)));
+  list.hidden = !checks.length;
+  $("send").disabled = !baseline || !checks.length;
 }
 
 function clearErrors() {
@@ -501,7 +509,7 @@ function serverField(message) {
   const rules = [
     [/routing reason/i, "route_reason"], [/revision/i, "revision"],
     [/source precondition/i, "write_path"], [/source digest|source sha/i, "source_sha256"],
-    [/required output/i, "required_outputs"], [/command|acceptance/i, "argv"],
+    [/required output/i, "required_outputs"],
     [/write|path|sha256/i, "write_path"], [/harness|runner/i, "harness"], [/timeout|budget/i, "timeout_seconds"],
     [/project and goal/i, "goal"],
   ];
@@ -521,6 +529,7 @@ async function loadBaseline() {
     fields.revision.value = data.revision;
     fields.source_sha256.value = data.source_sha256;
     for (const row of $("write-paths").children) updatePath(row);
+    renderVerification();
   } catch (error) { if (epoch === taskEpoch) fieldError(error.message, "revision"); }
   finally { if (requestId === baselineRequest) $("baseline").disabled = false; }
 }
@@ -536,26 +545,13 @@ form.addEventListener("submit", async event => {
   clearErrors();
   if (!baseline) { fieldError("기준 소스를 불러오세요.", "revision"); return; }
   const data = new FormData(form);
-  const acceptance = [];
-  for (const row of $("acceptance").children) {
-    const input = row.querySelector("[name=argv]");
-    try {
-      const argv = JSON.parse(input.value);
-      if (!Array.isArray(argv) || !argv.length || argv.some(arg => typeof arg !== "string" || !arg.trim())) throw new Error();
-      acceptance.push({ argv, expected: row.querySelector("[name=expected]").value.trim() });
-    } catch {
-      fieldError("명령과 각 인자를 JSON 문자열 배열로 입력하세요.", "argv", input);
-      input.focus();
-      return;
-    }
-  }
   const values = Object.fromEntries(instructionFields.map(([name]) => [name, lines(data.get(name))]));
   const payload = {
     project: state.project, goal: data.get("goal").trim(), runner: "agent",
     harness: data.get("harness"), route_reason: data.get("route_reason").trim(),
     timeout_seconds: Number(data.get("timeout_seconds")), revision: baseline.revision, source_sha256: baseline.source_sha256,
     write_paths: data.getAll("write_path").map((path, index) => ({ path: path.trim(), sha256: data.getAll("write_sha")[index] })),
-    acceptance, ...values,
+    ...values,
   };
   const serialized = JSON.stringify(payload);
   if (draftBody !== serialized) { draftBody = serialized; draftKey = crypto.randomUUID(); }
@@ -566,7 +562,7 @@ form.addEventListener("submit", async event => {
     if (epoch === taskEpoch) await selectTask(result.task_id);
   } catch (error) {
     if (epoch === taskEpoch) fieldError(error.message, error.status === 422 ? serverField(error.message) : null);
-  } finally { if (epoch === taskEpoch) $("send").disabled = false; }
+  } finally { if (epoch === taskEpoch) renderVerification(); }
 });
 
 async function signedIn() {
@@ -623,11 +619,10 @@ document.addEventListener("keydown", event => {
 });
 $("new-task").addEventListener("click", () => { newTask(); $("chat-input").focus(); });
 $("mobile-nav").addEventListener("click", event => { if (event.target.dataset.view) view(event.target.dataset.view); });
-$("flow-toggle").addEventListener("click", event => {
-  $("flow").hidden = !$("flow").hidden;
-  event.currentTarget.textContent = $("flow").hidden ? "펼치기" : "접기";
-  event.currentTarget.setAttribute("aria-expanded", String(!$("flow").hidden));
-});
+function openDesktopFlow() {
+  if (!mobile.matches && $("view-flow").getAttribute("aria-pressed") !== "true") $("view-flow").click();
+}
+$("flow-toggle").addEventListener("click", () => $("view-flow").click());
 $("chat-form").addEventListener("submit", sendChat);
 $("starter-prompts").addEventListener("click", event => {
   const text = event.target.closest("button")?.dataset.prompt;
@@ -651,8 +646,7 @@ for (const [control, panel] of [["view-flow", "desktopFlow"], ["view-detail", "d
 }
 $("baseline").addEventListener("click", loadBaseline);
 $("add-path").addEventListener("click", () => addPath().focus());
-$("add-check").addEventListener("click", () => addCheck().focus());
-mobile.addEventListener("change", () => { if (mobile.matches) $("flow").hidden = false; render(); });
+mobile.addEventListener("change", render);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && !$("workspace").hidden) {
     if (state.id) refresh(state.id, taskEpoch);

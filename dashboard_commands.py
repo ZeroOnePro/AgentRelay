@@ -2,8 +2,10 @@
 
 import hashlib
 import json
+from pathlib import PurePosixPath
 from threading import Lock
 
+import gpt_supervisor
 from dashboard_events import ACTOR
 
 ORDER_FIELDS = frozenset((
@@ -14,6 +16,45 @@ COMMAND_FIELDS = {
     "cancel": set(), "approve": {"reviewed_sha256", "review_notes"},
     "resume": {"instruction"}, "retry": set(),
 }
+
+
+VERIFY_DISCOVERY = """import sys, unittest
+from pathlib import Path
+
+suite = unittest.TestLoader().discover('.')
+if not suite.countTestCases() and Path('tests').is_dir():
+    suite = unittest.TestLoader().discover('tests')
+if not suite.countTestCases():
+    sys.exit('No tests were discovered')
+sys.exit(0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1)
+"""
+
+VERIFY_FILES = """import ast, hashlib, json, sys, tomllib
+from pathlib import Path
+from xml.etree import ElementTree
+
+changed = []
+for name, original in json.loads(sys.argv[1]).items():
+    path = Path(name)
+    if original == "NEW" and not path.exists():
+        continue
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() == original:
+        continue
+    text = raw.decode("utf-8")
+    if not text.strip():
+        sys.exit("Empty changed file: " + name)
+    parser = {".py": ast.parse, ".json": json.loads, ".toml": tomllib.loads, ".xml": ElementTree.fromstring}.get(path.suffix)
+    if parser:
+        parser(text)
+    changed.append(name)
+if not changed:
+    sys.exit("No changes in the approved paths")
+for name in changed:
+    print("Verified changed file:", name)
+"""
+
+DOC_EXTENSIONS = {".md", ".rst", ".adoc", ".txt"}
 
 
 class CommandError(ValueError):
@@ -30,7 +71,46 @@ class Commands:
 
     def baseline(self, project):
         # Preserve the MCP result while reusing its exact eligible source snapshot.
-        return self.h.CODEX.baseline(project, include_files=True)
+        baseline = self.h.CODEX.baseline(project, include_files=True)
+        return baseline | {"verification": [check["expected"] for check in self.verification(project, {})]}
+
+    def verification(self, project, write_paths):
+        checks = []
+        if write_paths:
+            for name, digest in write_paths.items():
+                gpt_supervisor.path(name)
+                if digest != "NEW":
+                    gpt_supervisor.require_sha(digest)
+            paths = json.dumps(write_paths, ensure_ascii=False, sort_keys=True)
+            if len(paths) > 8000:
+                raise CommandError(422, "수정 경로 목록이 길어 자동 검증을 준비할 수 없습니다. 작업 범위를 좁혀 주세요.")
+            checks.append({"argv": ["python3", "-c", VERIFY_FILES, paths],
+                           "expected": "승인된 경로에 실제 변경이 있고, 변경 파일이 비어 있지 않으며 지원 형식은 구문 검사를 통과합니다."})
+            if all(PurePosixPath(name).suffix.lower() in DOC_EXTENSIONS for name in write_paths):
+                return checks
+        try:
+            profile = self.h.project_profile(project)
+        except (OSError, ValueError):
+            return checks
+        for stack in profile["stacks"]:
+            if not all(profile["system_tools"].get(tool) for tool in stack["tools"]):
+                continue
+            actions = stack["actions"]
+            action = next((key for key in ("test", "check", "typecheck", "lint", "build") if actions.get(key)), None)
+            if action is None or len(checks) + len(actions[action]) > 10:
+                continue
+            for argv in actions[action]:
+                if argv == ["python3", "-m", "unittest", "discover"]:
+                    root = self.h.project_root(project)
+                    if not any(path.is_file() and not path.is_symlink()
+                               for pattern in ("test*.py", "*/test*.py")
+                               for path in root.glob(pattern)):
+                        continue
+                    argv = ["python3", "-c", VERIFY_DISCOVERY]
+                elif argv[:1] == ["ctest"]:
+                    argv = [*argv, "--no-tests=error"]
+                checks.append({"argv": argv, "expected": f"{stack['stack']} 프로젝트의 {action} 검사 명령이 종료 코드 0으로 완료됩니다."})
+        return checks
 
     def create(self, payload, key):
         prev = ACTOR.set("web")
@@ -50,9 +130,9 @@ class Commands:
             raise CommandError(422, "A routing reason is required")
         common = {"project", "runner", "harness", "route_reason", "timeout_seconds", "max_steps"}
         if runner == "agent" and harness == "codex_oss":
-            if not ORDER_FIELDS <= payload.keys() or payload.keys() - (ORDER_FIELDS | common):
+            if not (ORDER_FIELDS - {"acceptance"}) <= payload.keys() or payload.keys() - (ORDER_FIELDS | common):
                 raise CommandError(422, "Invalid Work Order fields")
-            order = {field: payload[field] for field in ORDER_FIELDS}
+            order = {field: payload[field] for field in ORDER_FIELDS if field in payload}
             paths = order["write_paths"]
             if not isinstance(paths, list):
                 raise CommandError(422, "write_paths requires a list")
@@ -64,6 +144,15 @@ class Commands:
                     raise CommandError(422, "Duplicate write path")
                 mapped[path["path"]] = path["sha256"]
             order["write_paths"] = mapped
+            if "acceptance" not in order:
+                try:
+                    order["acceptance"] = self.verification(project, mapped)
+                except ValueError as exc:
+                    if isinstance(exc, CommandError):
+                        raise
+                    raise CommandError(422, str(exc)) from exc
+                if not order["acceptance"]:
+                    raise CommandError(422, "실행 가능한 프로젝트 검증을 찾지 못했습니다. 변경 작업이라면 수정할 파일 범위를 지정해 주세요.")
             args = {"codex_order": order}
         elif runner == "workflow" and harness == "workflow":
             if payload.keys() - (common | {"goal", "workflow", "acceptance_steps", "outputs"}):

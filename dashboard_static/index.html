@@ -37,10 +37,6 @@
         <div id="task-list"></div>
       </aside>
       <main class="center">
-        <section class="flow-panel" id="flow-panel" aria-labelledby="flow-title">
-          <header class="panel-head"><h1 id="flow-title">실행 플로우</h1><button id="flow-toggle" aria-controls="flow" aria-expanded="true">접기</button></header>
-          <div id="flow" class="flow-scroll" tabindex="0" aria-label="플로우 그래프"></div>
-        </section>
         <section class="chat" id="chat-panel" aria-labelledby="chat-title">
           <h2 id="chat-title" class="visually-hidden">프로젝트 대화</h2>
           <div id="checks" class="chat-checks" hidden></div>
@@ -63,6 +59,11 @@
             <header class="order-header"><h2>실행 전 확인</h2><button id="close-order" type="button">닫기</button></header>
             <div id="route-choice" class="route-choice"></div>
             <label>실행할 지시<textarea name="goal" required rows="2" maxlength="8000"></textarea></label>
+            <section class="verification-plan" aria-labelledby="verification-title">
+              <h3 id="verification-title">자동 검증</h3>
+              <p id="verification-note">프로젝트 검증을 확인하고 있습니다.</p>
+              <ul id="verification-list" hidden></ul>
+            </section>
             <details id="order-details">
               <summary>작업 지시 상세</summary>
               <div class="order-fields">
@@ -70,7 +71,6 @@
                 <label>Revision<input name="revision" class="mono" readonly></label>
                 <label>Source SHA-256<input name="source_sha256" class="mono" readonly></label>
                 <fieldset><legend>수정 허용 경로</legend><div id="write-paths"></div><button id="add-path" type="button">경로 추가</button></fieldset>
-                <fieldset><legend>검증 조건</legend><div id="acceptance"></div><button id="add-check" type="button">검증 추가</button></fieldset>
                 <details><summary>실행 기준과 보고 방식 수정</summary><div id="instructions"></div></details>
                 <label>실행 제한(초)<input name="timeout_seconds" type="number" min="1" value="900" required></label>
               </div>
@@ -78,13 +78,20 @@
             <div class="dispatch">
               <input name="harness" type="hidden">
               <input name="route_reason" type="hidden">
-              <button class="primary" id="send">검증 조건 확인 및 실행</button>
+              <button class="primary" id="send">작업 실행</button>
             </div>
             <p id="order-error" class="error" role="alert" hidden></p>
           </form>
         </section>
       </main>
-      <aside id="inspector" class="inspector" aria-label="상세"></aside>
+      <aside class="right-panel" aria-label="작업 플로우와 상세">
+        <section class="flow-panel" id="flow-panel" aria-labelledby="flow-title">
+          <header class="panel-head"><h2 id="flow-title">실행 플로우</h2><button id="flow-toggle" type="button" aria-label="플로우 닫기">닫기</button></header>
+          <p id="flow-chat-status" class="flow-chat-status" role="status" hidden></p>
+          <div id="flow" class="flow-scroll" tabindex="0" aria-label="플로우 그래프"></div>
+        </section>
+        <section id="inspector" class="inspector" aria-label="상세"></section>
+      </aside>
     </div>
     <nav id="mobile-nav" class="mobile-nav" aria-label="보기">
       <button data-view="chat" aria-current="page">채팅</button><button data-view="flow">플로우</button><button data-view="inspector">상세</button>
