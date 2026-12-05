@@ -69,25 +69,31 @@ function heading(title) {
 
 function sidebar() {
   $("top-project").textContent = state.project || "프로젝트 없음";
+  $("composer-project").textContent = state.project || "";
   $("new-task").disabled = !state.project;
   const projects = heading("프로젝트");
+  projects.classList.add("project-list");
   for (const project of state.projects) {
-    const item = button(project, () => chooseProject(project));
+    const item = button(project, () => chooseProject(project), "project-row");
+    item.prepend(el("span", "project-mark", project.slice(0, 1).toUpperCase()));
+    item.setAttribute("aria-label", project);
+    item.firstChild.setAttribute("aria-hidden", "true");
     if (state.project === project) item.setAttribute("aria-current", "true");
     projects.append(item);
   }
   if (!state.projects.length) projects.append(el("p", "muted", "등록된 프로젝트가 없습니다."));
-  const ongoing = heading("진행 중"), history = heading("이력");
+  const ongoing = heading("열린 작업"), history = heading("작업 이력");
+  ongoing.classList.add("task-list");
+  history.classList.add("task-list");
   for (const task of state.tasks) {
     const item = button(task.goal, () => selectTask(task.id), "entry");
     item.append(stateLabel(task.state));
     if (state.id === task.id) item.setAttribute("aria-current", "true");
-    (activeStates.has(task.state.toLowerCase()) ? ongoing : history).append(item);
+    const finished = ["succeeded", "passed", "cancelled"].includes(task.state.toLowerCase());
+    (finished ? history : ongoing).append(item);
   }
-  if (ongoing.children.length === 1) ongoing.append(el("p", "muted", "진행 중인 작업이 없습니다."));
-  if (history.children.length === 1) history.append(el("p", "muted", "표시할 작업이 없습니다."));
   if (state.next) history.append(button("이전 작업 더 보기", () => loadTasks(state.next)));
-  $("task-list").replaceChildren(projects, ongoing, history);
+  $("task-list").replaceChildren(projects, ...[ongoing, history].filter(section => section.children.length > 1));
 }
 
 async function loadTasks(before) {
@@ -110,8 +116,8 @@ async function health() {
     const data = await request("/health");
     if ($("workspace").hidden) return;
     $("workers").textContent = data.worker_usage
-      ? `워커 ${data.worker_usage.active_weight}/${data.worker_usage.worker_slots}`
-      : `워커 최대 ${data.max_parallel_jobs}`;
+      ? `전체 워커 ${data.worker_usage.active_weight}/${data.worker_usage.worker_slots}`
+      : `전체 워커 최대 ${data.max_parallel_jobs}`;
     if (!state.id) connection("online");
   } catch { if (!state.id) connection("offline"); }
 }
@@ -164,6 +170,7 @@ function render() {
   const snap = state.snapshot;
   $("top-task").replaceChildren(...(snap ? [stateLabel(snap.task.state)] : []));
   $("checks").textContent = snap ? `검증 ${snap.acceptance.passed}/${snap.acceptance.total} 통과` : "";
+  $("checks").hidden = !snap;
   const flowKey = JSON.stringify([snap?.task.id, snap?.nodes, snap?.edges, snap?.acceptance.passed, snap?.acceptance.total, state.node, mobile.matches]);
   if (flowKey !== renderedFlow) {
     renderedFlow = flowKey;
@@ -179,8 +186,12 @@ function render() {
   const messages = [
     ...(snap ? [{ text: snap.task.goal, time: snap.task.created_at }] : []), ...state.messages, ...conversation,
   ];
-  if (!messages.length) {
-    messages.push({ welcome: true, text: state.id ? "작업 기록을 읽는 중…" : state.project ? "이 프로젝트에서 무엇을 할까요?" : "프로젝트를 먼저 선택하세요." });
+  const isEmpty = !messages.length;
+  $("chat-panel").dataset.empty = String(isEmpty && !state.id);
+  $("starter-prompts").hidden = !isEmpty || !state.project || Boolean(state.id);
+  if (isEmpty) {
+    messages.push({ welcome: true, project: state.id ? null : state.project, text: state.id
+      ? "작업 기록을 읽는 중…" : state.project ? "무엇을 할까요?" : "프로젝트를 선택하세요." });
   }
   const messageKey = JSON.stringify(messages);
   if (messageKey !== renderedMessages) {
@@ -206,14 +217,33 @@ function render() {
 }
 
 function messageView(entry) {
-  if (entry.welcome) return el("h1", "welcome", entry.text);
+  if (entry.welcome) {
+    const welcome = el("header", "welcome");
+    if (entry.project) welcome.append(el("span", "welcome-project", entry.project));
+    welcome.append(el("h1", "", entry.text));
+    return welcome;
+  }
   const block = el("article", "message " + (entry.answer ? "answer" : entry.system ? "system" : "user"), entry.text);
+  if (entry.activity) {
+    block.append(el("p", "answer-activity", `이 프로젝트 실행 중 ${entry.activity.running} · 대기 ${entry.activity.queued}`));
+  }
   if (entry.tasks?.length) {
     const list = el("ul", "answer-tasks");
     for (const task of entry.tasks) {
       const item = el("li");
-      item.append(button(task.goal, () => selectTask(task.id)), stateLabel(task.state));
-      if (task.acceptance) item.append(" · 검증 " + task.acceptance.passed + "/" + task.acceptance.total);
+      const heading = el("div", "answer-task-heading");
+      heading.append(button(task.goal, () => selectTask(task.id)), stateLabel(task.state));
+      item.append(heading);
+      if (task.acceptance) item.append(el("p", "muted", `검증 ${task.acceptance.passed}/${task.acceptance.total}`));
+      if (task.remaining_steps?.length && !["passed", "succeeded", "cancelled"].includes(task.state.toLowerCase())) {
+        const details = el("ul", "answer-steps");
+        for (const step of task.remaining_steps) {
+          const row = el("li");
+          row.append(stateLabel(step.state), el("span", "", step.text));
+          details.append(row);
+        }
+        item.append(details);
+      }
       list.append(item);
     }
     block.append(list);
@@ -266,7 +296,7 @@ async function sendChat(event) {
     const result = await request("/chat", { body: { project, message, context, ...(state.id && { task_id: state.id }) } });
     if (epoch !== chatEpoch) return;
     if (result.kind === "answer") {
-      conversation.push({ answer: true, text: result.text, tasks: result.tasks });
+      conversation.push({ answer: true, text: result.text, tasks: result.tasks, activity: result.activity });
     } else if (result.ready) {
       conversation.push({ answer: true, text: result.name + "에 실행할 지시를 준비했습니다. 검증 조건을 확인하면 시작할 수 있습니다." });
       showExecution(result);
@@ -599,6 +629,12 @@ $("flow-toggle").addEventListener("click", event => {
   event.currentTarget.setAttribute("aria-expanded", String(!$("flow").hidden));
 });
 $("chat-form").addEventListener("submit", sendChat);
+$("starter-prompts").addEventListener("click", event => {
+  const text = event.target.closest("button")?.dataset.prompt;
+  if (!text) return;
+  $("chat-input").value = text;
+  $("chat-form").requestSubmit();
+});
 $("chat-input").addEventListener("keydown", event => {
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
     event.preventDefault();

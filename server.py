@@ -739,14 +739,18 @@ def _execute_task(project: str, goal: str, idempotency_key: str, runner: str, ac
         return execution_view(task)
 
 
-def execution_records(project=None):
+def task_records(project=None):
     for path in (STATE/'tasks').glob('*.json'):
         try:
             task = get_task(path.stem)
         except (ValueError, OSError, KeyError):
             continue
-        if 'execution' in task and (project is None or task['project'] == project):
+        if project is None or task['project'] == project:
             yield task
+
+
+def execution_records(project=None):
+    return (task for task in task_records(project) if 'execution' in task)
 
 
 def execution_view(task):

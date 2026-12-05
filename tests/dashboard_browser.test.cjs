@@ -47,9 +47,20 @@ for (const [name, viewport] of cases) {
     page.on("console", message => { if (message.type() === "error" && !/401|409/.test(message.text())) errors.push(message.text()); });
     await page.goto(url + "/#open=" + ticket, { waitUntil: "domcontentloaded" });
     const chat = page.getByLabel("프로젝트에 지시하기");
-    await chat.fill("남은 작업 말해봐");
-    await page.getByRole("button", { name: "지시 보내기" }).click();
-    await page.getByText("조회한 작업 기록에 남아 있는 항목이 없습니다.").waitFor();
+    await chat.waitFor();
+    const welcome = await page.locator(".welcome").boundingBox();
+    const composer = await page.locator("#chat-form").boundingBox();
+    assert.ok(composer.y - welcome.y - welcome.height < 45, "starter and composer should be adjacent");
+    if (process.env.DASHBOARD_VISUAL_DIR) {
+      await page.screenshot({ path: path.join(process.env.DASHBOARD_VISUAL_DIR, name + "-empty.png") });
+    }
+    await page.getByRole("button", { name: "남은 작업", exact: true }).click();
+    await page.getByText("Demo에 남은 작업이 1건 있습니다.").waitFor();
+    await page.locator(".answer-tasks").getByText("Confirm server version").waitFor();
+    assert.equal(await page.locator(".answer-tasks").getByText("Check startup").count(), 0);
+    if (process.env.DASHBOARD_VISUAL_DIR) {
+      await page.screenshot({ path: path.join(process.env.DASHBOARD_VISUAL_DIR, name + "-answer.png") });
+    }
     assert.equal(await page.locator("#order").isHidden(), true);
     await chat.fill("Set value to 2");
     await page.getByRole("button", { name: "지시 보내기" }).click();

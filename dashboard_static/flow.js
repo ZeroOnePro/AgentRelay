@@ -4,13 +4,13 @@ export const mobile = matchMedia("(max-width: 767px)");
 const states = {
   not_used: ["∅", "미사용"], queued: ["○", "대기"], running: ["●", "실행 중"],
   review_pending: ["◈", "승인 필요"], correction_pending: ["↺", "수정 지시 대기"],
-  waiting_user: ["◇", "입력 필요"], succeeded: ["✓", "완료"], failed: ["✕", "실패"],
+  waiting_user: ["◇", "입력 필요"], blocked: ["◇", "차단됨"], succeeded: ["✓", "완료"], failed: ["✕", "실패"],
   interrupted: ["⚠", "중단됨 · 재개 필요"], cancelled: ["⊘", "취소됨"],
 };
 const aliases = {
   CREATED: "queued", PLANNING: "queued", VERIFYING: "running",
   pending: "queued", submitted: "running", submitting: "running", applying: "running",
-  passed: "succeeded", blocked: "failed", escalated: "failed", timeout: "failed", log_limit: "failed",
+  passed: "succeeded", escalated: "failed", timeout: "failed", log_limit: "failed",
 };
 
 export function stateLabel(value) {

@@ -47,6 +47,10 @@ print(json.dumps({"type": "turn.completed"}), flush=True)
         publisher = EventPublisher(journal)
         fixture.addCleanup(publisher.close)
         ticket = dashboard_auth.issue_login_ticket(fixture.state)
+        checklist = server.create_task("Demo", "Verify installation", ["Check startup", "Confirm server version"])
+        check_job = "a" * 32
+        fixture.jobs[check_job] = {"project": "Demo", "status": "succeeded"}
+        server.update_task(checklist["id"], checklist["revision"], 0, "passed", [check_job], "")
         def classify(path, body, timeout):
             assert path == "/api/generate" and timeout == 45
             message = json.loads(body["prompt"])["latest"]

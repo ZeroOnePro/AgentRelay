@@ -252,16 +252,16 @@ class Chat:
             return {"kind": "answer", "text": "선택한 작업의 현재 상태입니다.",
                     "tasks": [state["task"] | {"acceptance": state["acceptance"]}]}
 
-        recent = self.snapshots.tasks(project, 50, None)
-        rows = recent["tasks"]
+        limit = 5 if action == "status" else 10
+        recent = self.snapshots.tasks(project, limit, None, unfinished=action == "remaining", include_steps=True)
+        rows, total = recent["tasks"], recent["total"]
         if action == "remaining":
-            rows = [task for task in rows if task["state"].lower() not in {"succeeded", "passed", "cancelled"}]
-            text = "등록된 작업 중 남아 있는 항목입니다." if rows else "조회한 작업 기록에 남아 있는 항목이 없습니다."
+            text = (f"{project}에 남은 작업이 {total}건 있습니다." if total
+                    else f"Harness에 등록된 {project} 작업 중 미완료 항목이 없습니다.")
         elif action == "history":
-            text = "최근 작업 기록입니다." if rows else "아직 작업 기록이 없습니다."
+            text = f"{project}의 최근 작업 기록입니다." if rows else f"Harness에 등록된 {project} 작업이 없습니다."
         else:
-            rows = rows[:5]
-            text = "최근 작업의 현재 상태입니다." if rows else "아직 작업 기록이 없습니다."
-        if recent["before"] or len(rows) > 10:
-            text += " 최근 기록에서 최대 10건을 표시합니다."
-        return {"kind": "answer", "text": text, "tasks": rows[:10]}
+            text = f"{project}의 최근 작업 상태입니다." if rows else f"Harness에 등록된 {project} 작업이 없습니다."
+        if recent["before"]:
+            text += f" 최근 {limit}건을 표시합니다."
+        return {"kind": "answer", "text": text, "tasks": rows, "activity": self.snapshots.project_jobs(project)}

@@ -55,19 +55,29 @@ class Snapshots:
             {"id": "local_llm", "name": "Local LLM", "registered": False, "readiness": {}},
         ]
 
-    def tasks(self, project, limit, before):
+    def tasks(self, project, limit, before, *, unfinished=False, include_steps=False):
         if project is not None:
             self.h.project_root(project)
-        records = self.h.execution_records(project)
-        ordered = sorted((self.summary(t) for t in records), key=lambda t: (t["updated_at"], t["id"]), reverse=True)
+        records = self.h.task_records(project)
+        ordered = sorted((self.summary(t, include_steps=include_steps) for t in records), key=lambda t: (t["updated_at"], t["id"]), reverse=True)
+        if unfinished:
+            ordered = [task for task in ordered if map_state(task["state"]) not in {"succeeded", "cancelled"}]
+        total = len(ordered)
         if before:
             pos = next((i for i, item in enumerate(ordered) if item["id"] == before), None)
             if pos is None:
                 raise ValueError("Unknown cursor")
             ordered = ordered[pos + 1:]
-        return {"tasks": ordered[:limit], "before": ordered[limit - 1]["id"] if len(ordered) > limit else None}
+        return {"tasks": ordered[:limit], "before": ordered[limit - 1]["id"] if len(ordered) > limit else None,
+                "total": total}
 
-    def summary(self, task, child=None):
+    def project_jobs(self, project):
+        with self.h.LOCK:
+            active = [job["status"] for job in self.h.JOBS.values()
+                      if job["project"] == project and job["status"] in {"running", "queued"}]
+        return {"running": active.count("running"), "queued": active.count("queued")}
+
+    def summary(self, task, child=None, *, include_steps=False):
         e = task.get("execution", {})
         plan = e.get("plan", {})
         runner = plan.get("runner")
@@ -75,11 +85,14 @@ class Snapshots:
         state = e.get("state")
         if state is None:
             statuses = {step["status"] for step in task["steps"]}
-            state = "failed" if statuses & {"failed", "blocked"} else (
-                "running" if "running" in statuses else ("passed" if statuses == {"passed"} else "pending"))
+            state = next((key for key in ("failed", "blocked", "running") if key in statuses),
+                         "passed" if statuses == {"passed"} else "pending")
         map_state(state)
         return {
             "id": task["id"], "project": task["project"], "goal": task["goal"], "state": state, "runner": runner,
+            **({"remaining_steps": [{"text": step["description"], "state": step["status"]}
+                                    for step in task["steps"] if step["status"] != "passed"]}
+               if include_steps else {}),
             "harness": web.get("harness", "codex_oss" if runner == "agent" else None),
             "model": (child or {}).get("model_pin", {}).get("model"),
             "route_reason": web.get("route_reason"), "origin": web.get("origin"), "created_at": task["created_at"],
