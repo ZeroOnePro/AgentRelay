@@ -10,7 +10,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const releaseVersion = "2.0.0-go.2"
+const releaseVersion = "2.0.0-go.3"
 
 type projectInput struct {
 	Project string `json:"project"`

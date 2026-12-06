@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -184,6 +185,7 @@ func TestWSLMCP(t *testing.T) {
 		return &relayTest{t: t, ctx: ctx, session: session}
 	}
 	start()
+	verifyModernDiscovery(t, base, token)
 	req, _ := http.NewRequest(http.MethodPost, base+"/mcp", strings.NewReader("{}"))
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != 401 {
@@ -380,6 +382,81 @@ test('numeric strings',()=>assert.equal(require('./value.cjs')('2'), true));`+"\
 	recovered.require("app", recovered.command("app", "post-restart", "git", "rev-parse", "HEAD"), "succeeded", commit)
 	recovered.call("chat_inspect", map[string]any{"project": "reference", "request_id": "recovered-index", "symbol": "Target"}, &inspection, false)
 	assertIndex(t, recovered.require("reference", inspection, "succeeded", "Target"), 0, 4)
+}
+
+func verifyModernDiscovery(t *testing.T, base, token string) {
+	t.Helper()
+	const protocol = "2026-07-28"
+	const metaKey = "io.modelcontextprotocol/"
+	params := map[string]any{"_meta": map[string]any{
+		metaKey + "protocolVersion":    protocol,
+		metaKey + "clientInfo":         map[string]string{"name": "discovery-check", "version": "1"},
+		metaKey + "clientCapabilities": map[string]any{},
+	}}
+	post := func(method, name string, authorized bool, status int, result any) {
+		t.Helper()
+		data, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequest(http.MethodPost, base+"/mcp", strings.NewReader(string(data)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Mcp-Protocol-Version", protocol)
+		req.Header.Set("Mcp-Method", method)
+		if name != "" {
+			req.Header.Set("Mcp-Name", name)
+		}
+		if authorized {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if res.StatusCode != status {
+			t.Fatalf("%s: expected HTTP %d, got %d", method, status, res.StatusCode)
+		}
+		if result != nil {
+			payload := struct {
+				Result json.RawMessage
+				Error  json.RawMessage
+			}{}
+			if err := json.NewDecoder(res.Body).Decode(&payload); err != nil || len(payload.Error) != 0 ||
+				json.Unmarshal(payload.Result, result) != nil {
+				t.Fatalf("%s: invalid discovery response: %v %s", method, err, payload.Error)
+			}
+		}
+	}
+	post("server/discover", "", false, http.StatusUnauthorized, nil)
+	var discovery struct {
+		SupportedVersions []string
+		Meta              map[string]json.RawMessage `json:"_meta"`
+	}
+	post("server/discover", "", true, http.StatusOK, &discovery)
+	var info struct{ Name, Version string }
+	if !slices.Contains(discovery.SupportedVersions, protocol) ||
+		json.Unmarshal(discovery.Meta[metaKey+"serverInfo"], &info) != nil || info.Name != "AgentRelay" {
+		t.Fatalf("invalid AgentRelay discovery: %+v", discovery)
+	}
+	var listing struct{ Tools []struct{ Name string } }
+	post("tools/list", "", true, http.StatusOK, &listing)
+	if len(listing.Tools) != 19 {
+		t.Fatalf("new protocol returned %d tools", len(listing.Tools))
+	}
+	params["name"] = "chat_projects"
+	var result struct {
+		IsError           bool
+		StructuredContent struct{ Projects []string }
+	}
+	post("tools/call", "chat_projects", true, http.StatusOK, &result)
+	if result.IsError || result.StructuredContent.Projects == nil {
+		t.Fatal("new protocol tool call did not return a project list")
+	}
 }
 
 func assertIndex(t *testing.T, page JobPage, parsed, reused int) {
