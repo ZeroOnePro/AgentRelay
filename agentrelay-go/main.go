@@ -27,14 +27,16 @@ var (
 )
 
 type Config struct {
-	Workspace string            `json:"workspace"`
-	State     string            `json:"state"`
-	Sources   map[string]string `json:"source_projects"`
-	ReadOnly  []string          `json:"read_only_projects"`
-	Registry  bool              `json:"npm_registry"`
-	Browser   string            `json:"browser_executable"`
-	Workers   int               `json:"workers"`
-	Auth      AuthConfig        `json:"auth"`
+	Workspace   string            `json:"workspace"`
+	State       string            `json:"state"`
+	Sources     map[string]string `json:"source_projects"`
+	ReadOnly    []string          `json:"read_only_projects"`
+	Registry    bool              `json:"npm_registry"`
+	Browser     string            `json:"browser_executable"`
+	Gopls       string            `json:"go_lsp_executable,omitempty"`
+	GoToolchain string            `json:"go_lsp_toolchain,omitempty"`
+	Workers     int               `json:"workers"`
+	Auth        AuthConfig        `json:"auth"`
 }
 
 func absolute(value, fallback string) (string, error) {
@@ -120,7 +122,44 @@ func validateLayout(config Config) (Config, error) {
 			}
 		}
 	}
+	if config.Gopls != "" || config.GoToolchain != "" {
+		if config.Gopls, err = absolute(config.Gopls, ""); err != nil {
+			return config, err
+		}
+		if config.GoToolchain, err = absolute(config.GoToolchain, ""); err != nil {
+			return config, err
+		}
+		if !localToolPath(config.GoToolchain, true) || !localToolPath(config.Gopls, false) ||
+			!localToolPath(filepath.Join(config.GoToolchain, "bin/go"), false) ||
+			!localToolPath(filepath.Join(config.GoToolchain, "src/runtime"), true) {
+			return config, errors.New("configure canonical local gopls and a dedicated Go distribution")
+		}
+		for _, root := range []string{config.Workspace, config.State} {
+			if within(config.GoToolchain, root) || within(root, config.GoToolchain) || within(config.Gopls, root) {
+				return config, errors.New("Go language tooling must be separate from workspace and state")
+			}
+		}
+	}
 	return config, nil
+}
+
+func localToolPath(path string, directory bool) bool {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil || resolved != path {
+		return false
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm()&0022 != 0 {
+		return false
+	}
+	owner := info.Sys().(*syscall.Stat_t).Uid
+	if owner != 0 && owner != uint32(os.Getuid()) {
+		return false
+	}
+	if directory {
+		return info.IsDir()
+	}
+	return info.Mode().IsRegular() && unix.Access(path, unix.X_OK) == nil
 }
 
 func loadConfig(path string) (Config, error) {
@@ -164,6 +203,8 @@ func runMain(args []string) error {
 			return patchChild(args[1:])
 		case "__inspect":
 			return inspectChild(args[1:])
+		case "__navigate":
+			return navigationChild(args[1:])
 		}
 	}
 	flags := flag.NewFlagSet("agentrelay", flag.ContinueOnError)

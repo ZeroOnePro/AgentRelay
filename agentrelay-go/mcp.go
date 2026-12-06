@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"time"
@@ -9,7 +10,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const releaseVersion = "2.0.0-go-preview"
+const releaseVersion = "2.0.0-go.2"
 
 type projectInput struct {
 	Project string `json:"project"`
@@ -165,6 +166,25 @@ func newMCP(m *Manager) *mcp.Server {
 				return Job{}, errors.New("symbol query exceeds 120 UTF-8 bytes")
 			}
 			opts := Settings{Argv: []string{"/relay", "__inspect", a.Symbol}, Kind: "inspection", Internal: true, Inspection: true}
+			return queue(ctx, m, commandInput{Project: a.Project, Request: a.Request}, 30, opts)
+		})
+	register(s, "chat_code_navigation", "Queue a read-only Go definition, references, incoming_calls or outgoing_calls query. Use one-based line and UTF-16 column. Get project-relative results with chat_job.",
+		func(ctx context.Context, a struct {
+			Project string `json:"project"`
+			Request string `json:"request_id"`
+			navigationInput
+		}) (Job, error) {
+			if m.config.Gopls == "" {
+				return Job{}, errors.New("Go language server is disabled by local configuration")
+			}
+			if err := a.navigationInput.validate(); err != nil {
+				return Job{}, err
+			}
+			payload, err := json.Marshal(a.navigationInput)
+			if err != nil {
+				return Job{}, err
+			}
+			opts := Settings{Argv: []string{"/relay", "__navigate", string(payload)}, Kind: "code_navigation", Internal: true, Inspection: true}
 			return queue(ctx, m, commandInput{Project: a.Project, Request: a.Request}, 30, opts)
 		})
 	register(s, "chat_install_npm", "Install SHA-512 locked npm v3 dependencies via the locally enabled npm broker.",

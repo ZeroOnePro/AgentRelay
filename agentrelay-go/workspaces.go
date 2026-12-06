@@ -55,14 +55,15 @@ type JobPage struct {
 }
 
 type WorkspaceStatus struct {
-	Project     string     `json:"project"`
-	Execution   string     `json:"execution"`
-	Profile     string     `json:"profile"`
-	Registry    bool       `json:"npm_registry_enabled"`
-	Browser     *string    `json:"browser_executable"`
-	Jobs        []Job      `json:"recent_jobs"`
-	Context     Checkpoint `json:"context"`
-	LocalReview bool       `json:"requires_local_review"`
+	Project      string     `json:"project"`
+	Execution    string     `json:"execution"`
+	Profile      string     `json:"profile"`
+	Registry     bool       `json:"npm_registry_enabled"`
+	Browser      *string    `json:"browser_executable"`
+	GoNavigation bool       `json:"go_navigation_available"`
+	Jobs         []Job      `json:"recent_jobs"`
+	Context      Checkpoint `json:"context"`
+	LocalReview  bool       `json:"requires_local_review"`
 }
 
 type Settings struct {
@@ -316,7 +317,8 @@ func (m *Manager) status(p *Project) (WorkspaceStatus, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	value := WorkspaceStatus{Project: p.name, Execution: "isolated, offline, Chat-controlled Go workers",
-		Profile: "development", Registry: m.config.Registry && !p.readOnly, LocalReview: p.quarantined}
+		Profile: "development", Registry: m.config.Registry && !p.readOnly, LocalReview: p.quarantined,
+		GoNavigation: m.config.Gopls != ""}
 	if p.readOnly {
 		value.Profile = "read_only"
 	}

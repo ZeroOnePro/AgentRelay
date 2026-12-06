@@ -154,6 +154,16 @@ func (m *Manager) run(ctx context.Context, p *Project, op *operation, opts Setti
 	output := &boundedLog{file: file, left: maxLog, full: make(chan struct{})}
 	settings := sandboxRequest{Job: job.ID, Workspace: p.work, Cwd: opts.Cwd, Identity: p.identity,
 		Argv: opts.Argv, ReadOnly: opts.Inspection, Terminal: opts.Kind == "terminal", Internal: opts.Internal}
+	switch opts.Kind {
+	case "inspection":
+		cache := filepath.Join(p.state, "declaration-index")
+		if err := privateDir(cache); err == nil {
+			settings.IndexCache = cache
+		}
+	case "code_navigation":
+		settings.Gopls = m.config.Gopls
+		settings.GoToolchain = m.config.GoToolchain
+	}
 	if m.config.Browser != "" {
 		settings.Browser = filepath.Dir(m.config.Browser)
 	}

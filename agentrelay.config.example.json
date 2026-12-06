@@ -4,6 +4,8 @@
   "source_projects": {},
   "read_only_projects": [],
   "npm_registry": false,
+  "go_lsp_executable": "",
+  "go_lsp_toolchain": "",
   "auth": {
     "mode": "oauth",
     "issuer": "https://auth.example.org",

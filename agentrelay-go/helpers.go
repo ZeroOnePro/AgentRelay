@@ -207,6 +207,7 @@ func inspectChild(args []string) error {
 		Truncated bool           `json:"partial"`
 		Method    string         `json:"method"`
 		Analysis  string         `json:"analysis"`
+		Index     indexStats     `json:"index"`
 	}{Files: []string{}, Manifests: []string{}, Locations: []symbol{}, Counts: make(map[string]int), Method: "Go AST and Tree-sitter",
 		Analysis: "Declaration syntax ranges for Go, Python, JavaScript and TypeScript. Cross-file references require a language server or text search."}
 	parser := sitter.NewParser()
@@ -217,6 +218,13 @@ func inspectChild(args []string) error {
 		return err
 	}
 	defer root.Close()
+	cache, _ := openDirectory("/analysis-cache")
+	if cache != nil {
+		defer cache.Close()
+	}
+	prior := loadIndex(cache)
+	next := declarationIndex{Version: indexVersion, Files: make(map[string]indexedSource)}
+	query := strings.ToLower(args[0])
 	seen := 0
 	err = filepath.WalkDir(".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -253,29 +261,46 @@ func inspectChild(args []string) error {
 		if ext != ".go" && language == nil {
 			return nil
 		}
-		free := maxSymbols - len(result.Locations)
-		if free == 0 {
-			result.Truncated = true
-			return nil
-		}
 		data, _, err := readIn(root, path, maxText)
-		if err != nil {
+		if err != nil || !validText(data) {
 			result.Truncated = true
 			return nil
 		}
-		if ext == ".go" {
-			matches := goSymbols(path, args[0], data)
-			result.Locations = append(result.Locations, matches[:min(free, len(matches))]...)
-			result.Truncated = result.Truncated || len(matches) > free
+		hash := digest(data)
+		current := prior.Files[path]
+		if current.Digest == hash {
+			result.Index.Reused++
 		} else {
-			matches, truncated := syntaxSymbols(path, args[0], data, parser, language, free)
-			result.Locations = append(result.Locations, matches...)
-			result.Truncated = result.Truncated || truncated
+			current = indexedSource{Digest: hash}
+			if ext == ".go" {
+				symbols := goSymbols(path, "", data)
+				current.Partial = len(symbols) > symbolsPerFile
+				current.Symbols = symbols[:min(len(symbols), symbolsPerFile)]
+			} else {
+				current.Symbols, current.Partial = syntaxSymbols(path, "", data, parser, language, symbolsPerFile)
+			}
+			result.Index.Parsed++
+		}
+		next.Files[path] = current
+		result.Truncated = result.Truncated || current.Partial
+		for _, sym := range current.Symbols {
+			if !strings.Contains(strings.ToLower(sym.Name), query) {
+				continue
+			}
+			if len(result.Locations) == maxSymbols {
+				result.Truncated = true
+				break
+			}
+			result.Locations = append(result.Locations, sym)
 		}
 		return nil
 	})
 	if err != nil {
 		return fmt.Errorf("inspect workspace: %w", err)
+	}
+	result.Index.Persistent = prior.Version == indexVersion && result.Index.Parsed == 0 && len(prior.Files) == len(next.Files)
+	if !result.Index.Persistent {
+		result.Index.Persistent = saveIndex(cache, next)
 	}
 	return json.NewEncoder(os.Stdout).Encode(result)
 }

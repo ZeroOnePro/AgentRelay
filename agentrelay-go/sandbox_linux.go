@@ -39,6 +39,7 @@ func checkArgs(argv []string) error {
 
 type sandboxRequest struct {
 	Job, Workspace, Cwd, Cache, Browser string
+	IndexCache, GoToolchain, Gopls      string
 	Identity                            identity
 	Argv                                []string
 	ReadOnly, Terminal, Internal        bool
@@ -246,6 +247,12 @@ func launch(encoded string) error {
 	}
 	if request.Browser != "" {
 		command = append(command, "--ro-bind", request.Browser, "/browser")
+	}
+	if request.IndexCache != "" {
+		command = append(command, "--bind", request.IndexCache, "/analysis-cache")
+	}
+	if request.Gopls != "" {
+		command = append(command, "--ro-bind", request.Gopls, "/lsp/gopls", "--ro-bind", request.GoToolchain, "/lsp/go")
 	}
 	if request.Internal || request.Terminal {
 		self, err := os.Executable()

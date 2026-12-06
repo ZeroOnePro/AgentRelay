@@ -112,6 +112,10 @@ func TestWSLMCP(t *testing.T) {
 	file(filepath.Join(source, "README.md"), "reviewed fixture")
 	file(filepath.Join(source, "example.py"), "def should_find_symbol():\n    return 1\n")
 	file(filepath.Join(source, "example.ts"), "export const shouldFindSymbol = (): number => 1;\n")
+	file(filepath.Join(source, "go.mod"), "module local.test/fixture\n\ngo 1.25\n")
+	file(filepath.Join(source, "a.go"), "package fixture\n\nfunc Target() int { return 7 }\n")
+	callLine := "func Caller() int { return Target() }"
+	file(filepath.Join(source, "b.go"), "package fixture\n\n"+callLine+"\n")
 	file(filepath.Join(source, ".env.local"), "SYNTHETIC-SKIP")
 	if err := os.Symlink(outside, filepath.Join(source, "outside-link")); err != nil {
 		t.Fatal(err)
@@ -129,6 +133,7 @@ func TestWSLMCP(t *testing.T) {
 	token := base64.RawURLEncoding.EncodeToString([]byte(newID() + newID()))
 	config := Config{Workspace: work, State: state, Sources: map[string]string{"reference": source}, ReadOnly: []string{"reference"},
 		Workers: 2, Registry: true, Browser: os.Getenv("AGENTRELAY_E2E_BROWSER"),
+		Gopls: os.Getenv("AGENTRELAY_E2E_GOPLS"), GoToolchain: os.Getenv("AGENTRELAY_E2E_GOROOT"),
 		Auth: AuthConfig{Mode: "bearer", PublicURL: "https://test-relay.invalid/mcp", Tokens: map[string]string{"e2e": token}}}
 	cfg, _ := json.Marshal(config)
 	file(cfgPath, string(cfg))
@@ -209,7 +214,7 @@ func TestWSLMCP(t *testing.T) {
 	r := connect()
 	defer r.session.Close()
 	tools, err := r.session.ListTools(ctx, nil)
-	if err != nil || len(tools.Tools) != 18 {
+	if err != nil || len(tools.Tools) != 19 {
 		t.Fatalf("unexpected MCP discovery: %v, %v", tools, err)
 	}
 	r.call("chat_create", map[string]any{"project": "app"}, nil, false)
@@ -221,12 +226,16 @@ func TestWSLMCP(t *testing.T) {
 	r.call("chat_run", map[string]any{"project": "reference", "request_id": "readonly", "argv": []string{"true"}}, nil, true)
 	var inspection Job
 	r.call("chat_inspect", map[string]any{"project": "reference", "request_id": "inspect"}, &inspection, false)
-	r.require("reference", inspection, "succeeded", "README.md")
+	cold := r.require("reference", inspection, "succeeded", "README.md")
+	assertIndex(t, cold, 4, 0)
 	r.call("chat_inspect", map[string]any{"project": "reference", "request_id": "symbols", "symbol": "symbol"}, &inspection, false)
 	symbols := r.require("reference", inspection, "succeeded", "should_find_symbol")
 	if !strings.Contains(symbols.Log, "shouldFindSymbol") {
 		t.Fatalf("missing TypeScript definition: %s", symbols.Log)
 	}
+	assertIndex(t, symbols, 0, 4)
+	verifyIncrementalEdits(t, r)
+	verifyGoNavigation(t, r, callLine, config.Gopls != "")
 	var metadata map[string]any
 	r.call("chat_npm_metadata", map[string]any{"project": "app", "name": "is-number", "version": "7.0.0"}, &metadata, false)
 	const integrity = "sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng=="
@@ -369,6 +378,86 @@ test('numeric strings',()=>assert.equal(require('./value.cjs')('2'), true));`+"\
 		t.Fatalf("restart did not recover state: %+v", workspace.Context)
 	}
 	recovered.require("app", recovered.command("app", "post-restart", "git", "rev-parse", "HEAD"), "succeeded", commit)
+	recovered.call("chat_inspect", map[string]any{"project": "reference", "request_id": "recovered-index", "symbol": "Target"}, &inspection, false)
+	assertIndex(t, recovered.require("reference", inspection, "succeeded", "Target"), 0, 4)
+}
+
+func assertIndex(t *testing.T, page JobPage, parsed, reused int) {
+	t.Helper()
+	var result struct{ Index indexStats }
+	err := json.Unmarshal([]byte(page.Log), &result)
+	if err != nil || result.Index != (indexStats{Parsed: parsed, Reused: reused, Persistent: true}) {
+		t.Fatalf("want index parsed=%d reused=%d, got %+v: %v", parsed, reused, result.Index, err)
+	}
+}
+
+func verifyIncrementalEdits(t *testing.T, r *relayTest) {
+	t.Helper()
+	const original = "def old_name():\n    return 1\n"
+	const edited = "def new_name():\n    return 1\n"
+	write := func(path, source, expected string) {
+		r.call("chat_write", map[string]any{"project": "other", "path": path, "text": source, "expected_sha256": expected}, nil, false)
+	}
+	inspect := func(request, query, match string) JobPage {
+		t.Helper()
+		var inspection Job
+		r.call("chat_inspect", map[string]any{"project": "other", "request_id": request, "symbol": query}, &inspection, false)
+		return r.require("other", inspection, "succeeded", match)
+	}
+	write("one.py", original, "NEW")
+	write("two.py", "def stay():\n    return 2\n", "NEW")
+	assertIndex(t, inspect("index-cold", "", "old_name"), 2, 0)
+	write("one.py", edited, digest([]byte(original)))
+	warm := inspect("index-edited", "", "new_name")
+	assertIndex(t, warm, 1, 1)
+	if strings.Contains(warm.Log, "old_name") {
+		t.Fatal("stale declaration after same-size edit")
+	}
+	r.require("other", r.command("other", "delete-probe-file", "rm", "one.py"), "succeeded", "")
+	removed := inspect("index-deleted", "", "stay")
+	assertIndex(t, removed, 0, 1)
+	if strings.Contains(removed.Log, "new_name") {
+		t.Fatal("deleted file remained indexed")
+	}
+}
+
+func verifyGoNavigation(t *testing.T, r *relayTest, callLine string, enabled bool) {
+	t.Helper()
+	var result navigationResult
+	query := func(mode, path string, column int) {
+		t.Helper()
+		var job Job
+		r.call("chat_code_navigation", map[string]any{"project": "reference", "request_id": "nav-" + mode,
+			"mode": mode, "path": path, "line": 3, "column": column}, &job, !enabled)
+		if enabled {
+			page := r.require("reference", job, "succeeded", "gopls")
+			if err := json.Unmarshal([]byte(page.Log), &result); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	query("definition", "b.go", strings.Index(callLine, "Target")+1)
+	if !enabled {
+		return
+	}
+	if len(result.Locations) != 1 || result.Locations[0].Path != "a.go" || result.Locations[0].Line != 3 {
+		t.Fatalf("unexpected definition: %+v", result)
+	}
+	query("references", "a.go", 6)
+	if len(result.Locations) != 2 {
+		t.Fatalf("expected declaration and caller locations: %+v", result)
+	}
+	query("incoming_calls", "a.go", 6)
+	if len(result.Calls) != 1 || result.Calls[0].Name != "Caller" ||
+		len(result.Calls[0].Sites) == 0 || result.Calls[0].Sites[0].Path != "b.go" {
+		t.Fatalf("unexpected incoming calls: %+v", result)
+	}
+	query("outgoing_calls", "b.go", 6)
+	if len(result.Calls) != 1 || result.Calls[0].Name != "Target" || result.Calls[0].Symbol.Path != "a.go" {
+		t.Fatalf("unexpected outgoing calls: %+v", result)
+	}
+	r.call("chat_code_navigation", map[string]any{"project": "reference", "request_id": "nav-outside",
+		"mode": "references", "path": "../outside.go", "line": 3, "column": 6}, nil, true)
 }
 
 func TestSandboxSocketBoundary(t *testing.T) {
