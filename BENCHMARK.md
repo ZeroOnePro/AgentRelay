@@ -20,7 +20,11 @@ Claude's regular chat connected to a Go AgentRelay instance with a disposable wo
 | Passing `npm test` | `b7d1a42f4369d5f39db4cff5f20aed4d` | 0 |
 | Git commit | `afcfc937f4da46b12b97a5cd2c3bba86` | 0 |
 
-Claude reported synthetic commit `a0e92062a922afc5fa417d03f2bfbec7b57e5fdf` and checkpoint revision 1. The Claude connector was disconnected, the HTTPS tunnel stopped, and the synthetic workspace removed. ChatGPT's independent Secure MCP Tunnel remains a separate platform check.
+Claude reported synthetic commit `a0e92062a922afc5fa417d03f2bfbec7b57e5fdf` and checkpoint revision 1. The Claude connector was disconnected, the HTTPS tunnel stopped, and the synthetic workspace removed. The fixed Claude HTTPS route separately returned 401 anonymously, succeeded with authentication and kept the local dashboard outside its exposed routes.
+
+## ChatGPT Chat over Secure MCP Tunnel
+
+In ordinary Chat, the AgentRelay MCP tools installed `is-number@7.0.0` in a new synthetic workspace, observed the intended `npm test` assertion failure, repaired the function and then passed both tests. The workspace recorded a local Git commit and checkpoint revision 1. A later read-only Chat tool call recovered the checkpoint with the legacy service stopped. The local records confirmed the relevant package, test and Git jobs.
 
 ## Measurement boundary
 

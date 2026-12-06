@@ -1,6 +1,6 @@
 # AgentRelay installation and migration
 
-AgentRelay uses a separate WSL user service, workspace registry, port and data directory. The compatibility service keeps the WSL Dev Harness name, GitHub repository URL, installation path, stored approvals, OpenAI tunnel and MCP contract. Keeping the public repository URL preserves the installed supervisor's trusted release anchor.
+AgentRelay uses a separate WSL user service, workspace registry, port and data directory. The optional WSL Dev Harness compatibility service keeps its existing installation path, stored approvals and MCP contract. Existing migrations can keep the legacy service while the workflows that depend on it are retired.
 
 ## Install or update
 
@@ -21,8 +21,8 @@ Set `go_lsp_executable` to a locally installed `gopls` binary and `go_lsp_toolch
 
 ## Connect ordinary Chat
 
-- ChatGPT uses a separate Secure MCP Tunnel profile pointing to `http://127.0.0.1:8771/mcp`, with OAuth for the AgentRelay audience. The existing Harness connector continues to use its installed profile. The Secure MCP Tunnel credential provides transport and does not buy or invoke model inference. [OpenAI Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
-- Claude uses an authenticated HTTPS connector reaching the same endpoint, for example a Cloudflare Named Tunnel with a fixed hostname. Enable OAuth or use the connector's fixed Authorization header field for an AgentRelay bearer. Forward the MCP and protected-resource discovery routes required by the configured method. [Claude custom connectors](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)
+- Use a dedicated Secure MCP Tunnel for ChatGPT and target `http://127.0.0.1:8771/mcp`. Configure app OAuth for the AgentRelay audience, or use a private tunnel and a dedicated AgentRelay bearer injected by the local tunnel client. Select ChatGPT’s **No authentication** option only for the second setup, where the private tunnel authenticates access and AgentRelay still verifies its upstream bearer. Store both credentials in owner-only files and forward the bearer only to the configured loopback endpoint. The tunnel runtime key authorizes transport. [OpenAI Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
+- Claude uses an authenticated HTTPS connector reaching the same endpoint, for example an authenticated MCP route on a fixed Cloudflare Named Tunnel or Tailscale Funnel HTTPS address. Enable OAuth or use the connector's fixed Authorization header field for an AgentRelay bearer. Forward the MCP and protected-resource discovery routes required by the configured method. [Claude custom connectors](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)
 
 Use separate client identities for auditing. The connectors share one configured owner and workspace; a bearer token is never placed in a connector URL.
 
@@ -38,4 +38,6 @@ ingress:
 
 An OAuth deployment also routes the protected-resource discovery endpoint. The bearer ingress above keeps the dashboard local. Creating the named tunnel requires a Cloudflare-managed hostname and credentials scoped to that tunnel. [Cloudflare named tunnel](https://developers.cloudflare.com/tunnel/get-started/)
 
-Existing source remains under the legacy project registry. A reviewed AgentRelay import creates a copy. Publish changes using the existing reviewed Git workflow after integration. Production deployment, Git publication, privileged operations, host automation and iOS use their existing authority.
+## Retire an independent Harness installation
+
+Verify a normal Chat client against AgentRelay before switching. Check for active legacy jobs and confirm where any remaining deployment, host or iOS workflows will run. Disconnect the legacy Chat plugin and disable its service, tunnel and instance-specific timers. Preserve the legacy checkout, workspace state and a private copy of the service definitions and configuration for rollback. A reviewed AgentRelay import creates a separate copy of a source checkout. Restore the saved unit and configuration files before re-enabling a legacy workflow. Production deployment, Git publication, privileged operations and host operations continue under their own authority.

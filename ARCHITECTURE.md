@@ -2,7 +2,7 @@
 
 ## Decision
 
-ChatGPT or Claude Chat plans, calls tools, interprets test evidence and decides what to edit next. AgentRelay runs local, deterministic operations and persists the results. It makes zero model calls. The existing WSL Dev Harness remains an independent compatibility service for operator workflows and optional CLI adapters.
+ChatGPT or Claude Chat plans, calls tools, interprets test evidence and decides what to edit next. AgentRelay runs local, deterministic operations and persists the results. It makes zero model calls. WSL Dev Harness can run as an independent compatibility service for operator workflows and optional CLI adapters.
 
 ```text
 ChatGPT via Secure MCP Tunnel    Claude Chat via authenticated HTTPS
@@ -40,6 +40,6 @@ AgentRelay uses the official Go MCP SDK at a pinned version and the existing WSL
 | 2. Development and recovery | Durable jobs, idempotent requests, restart recovery and checkpoint implemented. Separate acceptance-criteria records with automatic evidence linkage remain legacy functionality. |
 | 3. Verification | Pipelines, multi-file patches, bounded logs and TAP/diagnostic summaries implemented. Universal test format adapters and response compression are pending. |
 | 4. Code intelligence | Content-hash declaration indexing for Go, Python, JavaScript and TypeScript. Go LSP provides semantic navigation and static call hierarchy. |
-| 5. Platforms | Shared authenticated HTTP endpoint implemented. A live ChatGPT or Claude connector must authenticate to it for product-level E2E. |
+| 5. Platforms | Shared authenticated HTTP endpoint implemented. Ordinary ChatGPT completed the synthetic development loop over Secure MCP Tunnel. Ordinary Claude completed the same class of loop over temporary authenticated HTTPS. |
 | 6. Product and packaging | New display name, read-only dashboard, side-by-side installer, rollback, and configuration example implemented. Public repository and legacy service aliases are retained. |
 | 7. Release | See [benchmark and results](BENCHMARK.md) and [migration](MIGRATION.md) for verification boundaries. |
