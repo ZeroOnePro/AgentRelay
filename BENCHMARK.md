@@ -26,6 +26,21 @@ Claude reported synthetic commit `a0e92062a922afc5fa417d03f2bfbec7b57e5fdf` and 
 
 In ordinary Chat, the AgentRelay MCP tools installed `is-number@7.0.0` in a new synthetic workspace, observed the intended `npm test` assertion failure, repaired the function and then passed both tests. The workspace recorded a local Git commit and checkpoint revision 1. A later read-only Chat tool call recovered the checkpoint with the legacy service stopped. The local records confirmed the relevant package, test and Git jobs.
 
+## AgentRelay operations verification on 2026-12-07
+
+The installed AgentRelay service and the Secure MCP Tunnel were restarted separately. MCP calls after each restart recovered the original synthetic workspace and its revision 2 checkpoint. Earlier job output was still available. A fresh run against the original clean Git checkout passed both Node tests.
+
+Two independent synthetic workspaces ran concurrently for 26.4 seconds and passed two tests each. The integration copied both files from the second workspace with matching SHA-256 digests and passed all six Node tests. The integration commit left the first workspace clean.
+
+| Check | Observed result |
+| --- | --- |
+| Windows login startup | The startup task launched after a host reboot and both AgentRelay services became active. The original workspace, checkpoint and job logs were available after boot. |
+| Local dashboard | Authenticated Chromium displayed successful jobs and the `log_limit` status while switching between workspaces. Job log bodies are available through `chat_job` and are absent from the dashboard. |
+| Job log size and retention | A job that exceeded 512 KiB ended with `log_limit`, with exactly 512 KiB persisted. After 65 jobs, the oldest job and log had been removed and 64 records remained. |
+| Workspace storage | A separate loopback instance using the deployed binary blocked a workspace with more than 2 GiB of sparse files and required local review. Removing the fixtures and restarting that instance restored command execution. |
+
+Cross-client Claude handoff and concurrent writes across separate client identities remain open.
+
 ## Measurement boundary
 
 The reply-size and legacy regression figures below are from the pre-Go preview.
