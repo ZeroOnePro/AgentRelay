@@ -10,4 +10,10 @@
 <section id="workspace" hidden><div class="controls">
 <label for="project">Project</label><select id="project"></select><button id="refresh">Refresh</button>
 </div><p id="policy"></p><h2>Recent jobs</h2><ul id="jobs"></ul>
+<section id="job-details" aria-labelledby="job-title" hidden>
+<h3 id="job-title" tabindex="-1"></h3><p id="job-summary"></p>
+<pre id="job-output" aria-label="Job log" tabindex="0"></pre>
+<p id="job-message" role="status"></p>
+<button id="more-log" type="button" hidden>Load more</button>
+</section>
 <h2>Checkpoint</h2><pre id="checkpoint"></pre></section></main></body></html>

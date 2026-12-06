@@ -13,7 +13,7 @@ Run the installer from the confirmed WSL checkout. It builds the Go server from 
 
 After a runtime change, use existing job IDs to follow previous results. For a deliberate new execution, supply a fresh request ID. A persisted request from the other runtime may use a different input encoding and will be rejected if resubmitted with its old request ID.
 
-The local dashboard is available at `http://127.0.0.1:8771/dashboard`. Enter a dedicated bearer or a valid AgentRelay OAuth access token.
+The local dashboard is available at `http://127.0.0.1:8771/dashboard`. Enter a dedicated bearer or a valid AgentRelay OAuth access token. Select a project and a recent job to see its client, execution status, exit code and paginated log.
 
 ## Enable Go code navigation
 

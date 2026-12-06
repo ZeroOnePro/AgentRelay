@@ -11,3 +11,10 @@ button:hover { background: #31444e; }
 section { border-top: 1px solid #566970; padding-top: 1.25rem; }
 li { padding-block: .35rem; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 1rem; background: #202d33; }
+
+#jobs { list-style: none; padding: 0; }
+.job-row { width: 100%; text-align: left; overflow-wrap: anywhere; }
+#job-title { overflow-wrap: anywhere; }
+#job-output { max-height: 26rem; overflow: auto; }
+#job-output:empty { display: none; }
+button:disabled { cursor: wait; opacity: .65; }

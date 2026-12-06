@@ -356,6 +356,11 @@ test('numeric strings',()=>assert.equal(require('./value.cjs')('2'), true));`+"\
 	if err != nil || info.Size() != maxLog {
 		t.Fatalf("unexpected log size: %v, %v", info, err)
 	}
+	logText := strings.Repeat("x", dashboardLogPageSize-1) + "🚀 <em>literal output</em>\n"
+	logCommand := "process.stdout.write('x'.repeat(16383) + '🚀 <em>literal output</em>\\n')"
+	logJob := r.command("app", "dashboard-log-page", "node", "-e", logCommand)
+	r.require("app", logJob, "succeeded", "xxxxxxxx")
+	verifyDashboardLog(t, base, token, logJob, logText)
 	if err := os.Link(outside, filepath.Join(work, "other", "linked")); err != nil {
 		t.Fatal(err)
 	}
@@ -382,6 +387,52 @@ test('numeric strings',()=>assert.equal(require('./value.cjs')('2'), true));`+"\
 	recovered.require("app", recovered.command("app", "post-restart", "git", "rev-parse", "HEAD"), "succeeded", commit)
 	recovered.call("chat_inspect", map[string]any{"project": "reference", "request_id": "recovered-index", "symbol": "Target"}, &inspection, false)
 	assertIndex(t, recovered.require("reference", inspection, "succeeded", "Target"), 0, 4)
+}
+
+func verifyDashboardLog(t *testing.T, base, token string, job Job, expected string) {
+	t.Helper()
+	read := func(project, offset, host string, authorized bool, status int) dashboardLogPage {
+		t.Helper()
+		path := base + "/dashboard/job?project=" + project + "&id=" + job.ID + "&offset=" + offset
+		req, err := http.NewRequest(http.MethodGet, path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if authorized {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		if host != "" {
+			req.Host = host
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != status {
+			t.Fatalf("dashboard job page: got HTTP %d, want %d", resp.StatusCode, status)
+		}
+		var page dashboardLogPage
+		if status == http.StatusOK {
+			if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return page
+	}
+	read("app", "0", "", false, http.StatusUnauthorized)
+	read("app", "0", "test-relay.invalid", true, http.StatusNotFound)
+	read("other", "0", "", true, http.StatusNotFound)
+	read("app", "-1", "", true, http.StatusBadRequest)
+	first := read("app", "0", "", true, http.StatusOK)
+	second := read("app", strconv.FormatInt(first.NextOffset, 10), "", true, http.StatusOK)
+	if first.ID != job.ID || first.Client != "e2e" || first.Status != "succeeded" || !first.HasMore ||
+		first.NextOffset != dashboardLogPageSize || second.HasMore || second.NextOffset != int64(len(expected)) {
+		t.Fatal("unexpected dashboard job metadata or log offsets")
+	}
+	if string(first.Chunk)+string(second.Chunk) != expected {
+		t.Fatal("dashboard log bytes were not preserved across pages")
+	}
 }
 
 func verifyModernDiscovery(t *testing.T, base, token string) {

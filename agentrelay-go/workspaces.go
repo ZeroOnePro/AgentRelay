@@ -531,38 +531,43 @@ func (m *Manager) start(p *Project, request, client string, settings Settings) (
 }
 
 func (p *Project) page(id string, offset int64, limit int) (JobPage, error) {
+	value, chunk, err := p.readJobPage(id, offset, limit)
+	value.Log = strings.ToValidUTF8(string(chunk), "\uFFFD")
+	return value, err
+}
+
+func (p *Project) readJobPage(id string, offset int64, limit int) (JobPage, []byte, error) {
 	value := JobPage{NextOffset: offset}
 	if !idPattern.MatchString(id) || offset < 0 || offset > maxLog || limit < 0 || limit > 32768 {
-		return value, errors.New("invalid operation ID or log window")
+		return value, nil, errors.New("invalid operation ID or log window")
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := readJSON(filepath.Join(p.state, id+".job"), &value.Job); err != nil {
-		return value, err
+		return value, nil, err
 	}
 	if value.StartedAt != 0 && value.FinishedAt != 0 {
 		elapsed := max(int64((value.FinishedAt-value.StartedAt)*1000), 0)
 		value.DurationMS = &elapsed
 	}
 	if limit == 0 {
-		return value, nil
+		return value, nil, nil
 	}
 	f, err := os.Open(filepath.Join(p.state, id+".log"))
 	if errors.Is(err, os.ErrNotExist) {
-		return value, nil
+		return value, nil, nil
 	}
 	if err != nil {
-		return value, err
+		return value, nil, err
 	}
 	defer f.Close()
 	buf := make([]byte, limit)
 	n, err := f.ReadAt(buf, offset)
 	value.NextOffset = offset + int64(n)
-	value.Log = strings.ToValidUTF8(string(buf[:n]), "\uFFFD")
 	if errors.Is(err, io.EOF) {
 		err = nil
 	}
-	return value, err
+	return value, buf[:n], err
 }
 
 func (m *Manager) audit(project, client, action string, data map[string]any) {
