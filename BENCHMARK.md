@@ -1,0 +1,50 @@
+# AgentRelay verification and benchmark
+
+## Reproducible WSL checks
+
+From `agentrelay-go`, run `go build -trimpath -o /tmp/agentrelay-e2e .` and `AGENTRELAY_E2E_BINARY=/tmp/agentrelay-e2e go test -race -count=1 -v ./...`. Set `AGENTRELAY_E2E_BROWSER` to an installed Playwright Chromium binary to exercise the real browser. The Go MCP SDK client runs the fixture against a separate bearer-authenticated AgentRelay process.
+
+The WSL fixture checks unauthenticated rejection, read-only policy, source import, parallel workspace admission, npm registry metadata and SHA-512 tarballs, the intended failing Node assertion, a Git patch repair, a successful verification pipeline, Playwright with a real loopback app, preemptive cancellation, a bounded log, an actual Git commit, and context recovery after server restart.
+
+The Go run on 2026-12-06 also verified Host and Origin checks, a terminal resize and input, an out-of-project hardlink rejection, and AF_VSOCK rejection from within the sandbox. The remaining operations ran after a forced service restart and recovered the checkpoint and synthetic Git commit.
+
+## Claude Chat over temporary HTTPS
+
+Claude's regular chat connected to a Go AgentRelay instance with a disposable workspace and temporary bearer identity. Matching WSL job records confirm these steps.
+
+| Operation | Job ID | Exit |
+| --- | --- | --- |
+| Install `is-number@7.0.0` | `725e0cb362ac1dc01e7d4c1e2d50e3a9` | 0 |
+| Intentional `npm test` failure | `a03e9ac78cf3a9d6371f55415d6bbc39` | 1 |
+| Corrective patch | `e0b79cd02e07db478d2f4d871c196f1b` | 0 |
+| Passing `npm test` | `b7d1a42f4369d5f39db4cff5f20aed4d` | 0 |
+| Git commit | `afcfc937f4da46b12b97a5cd2c3bba86` | 0 |
+
+Claude reported synthetic commit `a0e92062a922afc5fa417d03f2bfbec7b57e5fdf` and checkpoint revision 1. The Claude connector was disconnected, the HTTPS tunnel stopped, and the synthetic workspace removed. The fixed Claude HTTPS route separately returned 401 anonymously, succeeded with authentication and kept the local dashboard outside its exposed routes.
+
+## ChatGPT Chat over Secure MCP Tunnel
+
+In ordinary Chat, the AgentRelay MCP tools installed `is-number@7.0.0` in a new synthetic workspace, observed the intended `npm test` assertion failure, repaired the function and then passed both tests. The workspace recorded a local Git commit and checkpoint revision 1. A later read-only Chat tool call recovered the checkpoint with the legacy service stopped. The local records confirmed the relevant package, test and Git jobs.
+
+## Measurement boundary
+
+The reply-size and legacy regression figures below are from the pre-Go preview.
+
+| Metric | Status |
+| --- | --- |
+| Model processes and API calls in the MCP fixture | 0 required |
+| Manually preregistered commands in the MCP fixture | 0 |
+| Intentional Node test failure, then successful retry | Exit 1 then exit 0 |
+| Fixture dependency installation | Real npm download under registry policy, followed by offline install |
+| Real browser | Playwright and locally staged Chromium, inside the offline namespace |
+| Successful MCP replies in the WSL fixture | 45 replies and 62,366 UTF-8 bytes in one recorded run, measured from serialized MCP results. Negative transport checks and rejected tool calls are outside this count. |
+| Regression tests | 317 passed after incorporating the concurrent host-automation changes in current main |
+| Pre-Go side-by-side local service | Local MCP rejected anonymous requests and discovered 14 tools with authentication. The existing Harness service and tunnel remained active. |
+| Existing deployment | WSL Dev Harness 0.11.30 before the parallel AgentRelay release |
+| Comparative ChatGPT, Claude, Codex and Claude Code latency/tokens | Unmeasured |
+
+Performance comparisons and model token-use measurements remain open.
+
+## Chat plan usage
+
+Anthropic documents shared limits across Claude Chat and Claude Code on Pro, Max and Ultra. OpenAI documents a December transition to shared ChatGPT and Codex allowances on Plus, Pro and Business and says Instant chat does not draw on that allowance. The WSL tests do not establish whether a particular exhausted account can still invoke write-capable MCP tools in its available Chat mode. [Anthropic plan usage](https://support.claude.com/en/articles/11145838-use-claude-code-with-your-pro-max-or-ultra-plan) · [OpenAI shared allowances](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-usage-limits)

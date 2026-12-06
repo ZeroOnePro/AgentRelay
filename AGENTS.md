@@ -1,5 +1,9 @@
 # Development orchestration contract
 
+## AgentRelay Chat endpoint
+
+Use AgentRelay's authenticated Chat endpoint for the model-free development path. Its `chat_*` tools run work in a separate persistent project with no model CLI and no model API. Use its checkpoint, job ID, exit code and actual final Git evidence when resuming. Do not route this workflow into Codex work orders. The CLI-specific instructions below apply to the existing WSL Dev Harness compatibility service and approved adapter workflows.
+
 ## Run the user's complete task, not one tool call
 
 - Treat the user's requested outcome as the completion unit. Establish an explicit acceptance checklist for the entire scope and update it as evidence arrives.
