@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -260,21 +261,62 @@ func sendJSON(w http.ResponseWriter, result any) {
 	_ = json.NewEncoder(w).Encode(result)
 }
 
+const dashboardLogPageSize = 16 << 10
+
+type dashboardLogPage struct {
+	Job
+	Chunk      []byte `json:"chunk"`
+	NextOffset int64  `json:"next_offset"`
+	HasMore    bool   `json:"has_more"`
+}
+
+func dashboardJobLog(w http.ResponseWriter, r *http.Request, manager *Manager) {
+	query := r.URL.Query()
+	var offset int64
+	var err error
+	if raw := query.Get("offset"); raw != "" {
+		offset, err = strconv.ParseInt(raw, 10, 64)
+	}
+	name, id := query.Get("project"), query.Get("id")
+	if err != nil || offset < 0 || offset > maxLog || !projectPattern.MatchString(name) || !idPattern.MatchString(id) {
+		http.Error(w, "Invalid project, job or log offset", http.StatusBadRequest)
+		return
+	}
+	project, err := manager.project(name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	page, chunk, err := project.readJobPage(id, offset, dashboardLogPageSize)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	sendJSON(w, dashboardLogPage{
+		Job: page.Job, Chunk: chunk, NextOffset: page.NextOffset,
+		HasMore: len(chunk) == dashboardLogPageSize && page.NextOffset < maxLog,
+	})
+}
+
 func dashboard(w http.ResponseWriter, r *http.Request, manager *Manager, auth *verifier) {
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+	path := r.URL.EscapedPath()
+	if (path == "/dashboard/state" || path == "/dashboard/job") && auth.authenticate(r) == "" {
+		auth.unauthorized(w)
+		return
+	}
 	var file, content string
-	switch r.URL.EscapedPath() {
+	switch path {
 	case "/dashboard":
 		file, content = "dashboard.html", "text/html; charset=utf-8"
 	case "/dashboard.js":
 		file, content = "dashboard.js", "text/javascript; charset=utf-8"
 	case "/dashboard.css":
 		file, content = "dashboard.css", "text/css; charset=utf-8"
+	case "/dashboard/job":
+		dashboardJobLog(w, r, manager)
+		return
 	case "/dashboard/state":
-		if auth.authenticate(r) == "" {
-			auth.unauthorized(w)
-			return
-		}
 		name := r.URL.Query().Get("project")
 		if name == "" {
 			projects, _ := manager.names()
