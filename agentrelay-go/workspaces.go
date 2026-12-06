@@ -1,0 +1,586 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const maxJobs = 64
+
+var errStorage = errors.New("workspace storage limit exceeded")
+
+type identity struct {
+	Device uint64 `json:"device"`
+	Inode  uint64 `json:"inode"`
+}
+
+type Checkpoint struct {
+	Text     string `json:"text"`
+	Revision int    `json:"revision"`
+}
+
+type Job struct {
+	ID          string      `json:"id"`
+	RequestID   string      `json:"request_id"`
+	SHA         string      `json:"sha256"`
+	Status      string      `json:"status"`
+	Kind        string      `json:"kind"`
+	Client      string      `json:"client"`
+	CreatedAt   float64     `json:"created_at"`
+	StartedAt   float64     `json:"started_at,omitempty"`
+	FinishedAt  float64     `json:"finished_at,omitempty"`
+	ExitCode    *int        `json:"exit_code"`
+	Diagnostics Diagnostics `json:"diagnostics,omitzero"`
+}
+
+type JobPage struct {
+	Job
+	DurationMS *int64 `json:"duration_ms"`
+	Log        string `json:"log"`
+	NextOffset int64  `json:"next_offset"`
+}
+
+type WorkspaceStatus struct {
+	Project     string     `json:"project"`
+	Execution   string     `json:"execution"`
+	Profile     string     `json:"profile"`
+	Registry    bool       `json:"npm_registry_enabled"`
+	Browser     *string    `json:"browser_executable"`
+	Jobs        []Job      `json:"recent_jobs"`
+	Context     Checkpoint `json:"context"`
+	LocalReview bool       `json:"requires_local_review"`
+}
+
+type Settings struct {
+	Cwd        string
+	Argv       []string
+	Limits     time.Duration
+	Kind       string
+	Rows       uint16
+	Columns    uint16
+	Inspection bool
+	Internal   bool
+}
+
+type operation struct {
+	job    Job
+	cancel context.CancelFunc
+	pidTTY *os.File
+}
+
+type Project struct {
+	name, work, state string
+	readOnly          bool
+	identity          identity
+	mu                sync.Mutex
+	active            *operation
+	quarantined       bool
+}
+
+type Manager struct {
+	config    Config
+	mu        sync.RWMutex
+	projects  map[string]*Project
+	lifetime  context.Context
+	stop      context.CancelFunc
+	jobs      sync.WaitGroup
+	workers   chan struct{}
+	admission chan struct{}
+	instance  *os.File
+	auditMu   sync.Mutex
+}
+
+func timestamp() float64 { return float64(time.Now().UnixNano()) / 1e9 }
+
+func openManager(config Config) (*Manager, error) {
+	for _, directory := range []string{config.Workspace, config.State} {
+		if err := privateDir(directory); err != nil {
+			return nil, err
+		}
+	}
+	instance, err := os.OpenFile(filepath.Join(config.State, "service.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(instance.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		instance.Close()
+		return nil, errors.New("another AgentRelay server owns this state")
+	}
+	lifetime, stop := context.WithCancel(context.Background())
+	manager := &Manager{
+		config: config, projects: make(map[string]*Project), lifetime: lifetime, stop: stop, instance: instance,
+		workers: make(chan struct{}, config.Workers), admission: make(chan struct{}, config.Workers*2),
+	}
+	if err := manager.recover(); err != nil {
+		manager.Close()
+		return nil, err
+	}
+	return manager, nil
+}
+
+func (m *Manager) Close() {
+	m.mu.Lock()
+	m.stop()
+	m.mu.Unlock()
+	m.jobs.Wait()
+	m.instance.Close()
+}
+
+func (m *Manager) recover() error {
+	folders, err := os.ReadDir(m.config.State)
+	if err != nil {
+		return err
+	}
+	for _, folder := range folders {
+		if !folder.IsDir() || !projectPattern.MatchString(folder.Name()) {
+			continue
+		}
+		p := m.projectPaths(folder.Name())
+		if err := readJSON(filepath.Join(p.state, "project.json"), &p.identity); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		if err := p.verify(); err != nil {
+			return err
+		}
+		records, err := p.records()
+		if err != nil {
+			return err
+		}
+		for _, job := range records {
+			if job.Status == "storage_limit" && checkSize(p.work) != nil {
+				p.quarantined = true
+			}
+			if job.Status != "queued" && job.Status != "running" && job.Status != "cleanup_pending" {
+				continue
+			}
+			if job.Status != "queued" && !scopeGone(job.ID) {
+				stopScope(job.ID)
+				if !scopeGone(job.ID) {
+					return errors.New("previous AgentRelay process scope is still active")
+				}
+			}
+			job.Status, job.ExitCode, job.FinishedAt = "interrupted", nil, timestamp()
+			if err := p.save(job); err != nil {
+				return err
+			}
+			m.audit(p.name, job.Client, "interrupted", map[string]any{"job": job.ID})
+		}
+		m.projects[p.name] = p
+	}
+	return nil
+}
+
+func (m *Manager) projectPaths(name string) *Project {
+	return &Project{name: name, work: filepath.Join(m.config.Workspace, name),
+		state: filepath.Join(m.config.State, name), readOnly: slices.Contains(m.config.ReadOnly, name)}
+}
+
+func (m *Manager) project(name string) (*Project, error) {
+	m.mu.RLock()
+	p := m.projects[name]
+	m.mu.RUnlock()
+	if p == nil {
+		return nil, errors.New("unknown workspace")
+	}
+	return p, nil
+}
+
+func (m *Manager) names() (projects, sources []string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	projects, sources = []string{}, []string{}
+	for name := range m.projects {
+		projects = append(projects, name)
+	}
+	for name := range m.config.Sources {
+		sources = append(sources, name)
+	}
+	sort.Strings(projects)
+	sort.Strings(sources)
+	return projects, sources
+}
+
+func (m *Manager) create(name, source, client string) (*Project, error) {
+	path, allowed := m.config.Sources[source]
+	if !projectPattern.MatchString(name) || (source != "" && !allowed) {
+		return nil, errors.New("invalid name or source not locally approved")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.lifetime.Err() != nil || len(m.projects) >= 16 || m.projects[name] != nil {
+		return nil, errors.New("workspace already exists or workspace limit reached")
+	}
+	p := m.projectPaths(name)
+	if err := os.Mkdir(p.work, 0700); err != nil {
+		return nil, err
+	}
+	installed := false
+	ownState := false
+	defer func() {
+		if !installed {
+			_ = os.RemoveAll(p.work)
+			if ownState {
+				_ = os.RemoveAll(p.state)
+			}
+		}
+	}()
+	if err := os.Mkdir(p.state, 0700); err != nil {
+		return nil, err
+	}
+	ownState = true
+	if source != "" {
+		if err := copySource(path, p.work); err != nil {
+			return nil, err
+		}
+	}
+	id, err := directoryIdentity(p.work)
+	if err != nil {
+		return nil, err
+	}
+	p.identity = id
+	if err := writeJSON(filepath.Join(p.state, "project.json"), id); err != nil {
+		return nil, err
+	}
+	installed = true
+	m.projects[name] = p
+	m.audit(name, client, "workspace_created", map[string]any{"source": source})
+	return p, nil
+}
+
+func directoryIdentity(path string) (identity, error) {
+	f, err := openDirectory(path)
+	if err != nil {
+		return identity{}, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return identity{}, err
+	}
+	sys := info.Sys().(*syscall.Stat_t)
+	return identity{Device: sys.Dev, Inode: sys.Ino}, nil
+}
+
+func (p *Project) verify() error {
+	id, err := directoryIdentity(p.work)
+	if err != nil || id != p.identity {
+		return errors.New("workspace replaced or unavailable. Local review required")
+	}
+	return nil
+}
+
+func (p *Project) records() ([]Job, error) {
+	files, err := os.ReadDir(p.state)
+	if err != nil {
+		return nil, err
+	}
+	list := []Job{}
+	for _, file := range files {
+		id, match := strings.CutSuffix(file.Name(), ".job")
+		if !match || !idPattern.MatchString(id) || !file.Type().IsRegular() {
+			continue
+		}
+		var job Job
+		if err := readJSON(filepath.Join(p.state, file.Name()), &job); err != nil {
+			return nil, err
+		}
+		if job.ID != id {
+			return nil, errors.New("invalid persisted job identity")
+		}
+		list = append(list, job)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].CreatedAt > list[j].CreatedAt })
+	return list, nil
+}
+
+func (p *Project) save(job Job) error { return writeJSON(filepath.Join(p.state, job.ID+".job"), job) }
+
+func (m *Manager) status(p *Project) (WorkspaceStatus, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	value := WorkspaceStatus{Project: p.name, Execution: "isolated, offline, Chat-controlled Go workers",
+		Profile: "development", Registry: m.config.Registry && !p.readOnly, LocalReview: p.quarantined}
+	if p.readOnly {
+		value.Profile = "read_only"
+	}
+	if m.config.Browser != "" {
+		browser := "/browser/" + filepath.Base(m.config.Browser)
+		value.Browser = &browser
+	}
+	if err := p.verify(); err != nil {
+		return value, err
+	}
+	if err := readJSON(filepath.Join(p.state, "note.json"), &value.Context); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return value, err
+	}
+	records, err := p.records()
+	if err != nil {
+		return value, err
+	}
+	value.Jobs = records[:min(len(records), 10)]
+	for i := range value.Jobs {
+		value.Jobs[i].Diagnostics = Diagnostics{}
+	}
+	return value, nil
+}
+
+func (m *Manager) checkpoint(p *Project, text string, expected int, client string) (Checkpoint, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var value Checkpoint
+	if len(text) > 4096 || !validText([]byte(text)) {
+		return value, errors.New("checkpoint exceeds 4096 UTF-8 bytes")
+	}
+	path := filepath.Join(p.state, "note.json")
+	if err := readJSON(path, &value); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return value, err
+	}
+	if expected != value.Revision {
+		return value, errors.New("checkpoint changed. Refresh workspace status")
+	}
+	value = Checkpoint{Text: text, Revision: expected + 1}
+	if err := writeJSON(path, value); err != nil {
+		return value, err
+	}
+	m.audit(p.name, client, "context_updated", map[string]any{"revision": value.Revision})
+	return value, nil
+}
+
+type FileResult struct {
+	Path string  `json:"path"`
+	Text *string `json:"text,omitempty"`
+	SHA  string  `json:"sha256"`
+}
+
+func (m *Manager) file(p *Project, relative, expected string, text *string, client string) (FileResult, error) {
+	var result FileResult
+	path, err := projectPath(relative)
+	if err != nil || path == "." {
+		return result, errors.New("expected a relative project file")
+	}
+	for _, part := range strings.Split(relative, "/") {
+		if restricted(part) {
+			return result, errors.New("restricted project path")
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.active != nil || p.quarantined {
+		return result, errors.New("workspace is busy or requires local review")
+	}
+	if text != nil && p.readOnly {
+		return result, errors.New("read-only project")
+	}
+	if err := p.verify(); err != nil {
+		return result, err
+	}
+	root, err := openDirectory(p.work)
+	if err != nil {
+		return result, err
+	}
+	defer root.Close()
+	data, mode, err := readIn(root, path, maxText)
+	current := "NEW"
+	if err == nil {
+		current = digest(data)
+	} else if !errors.Is(err, os.ErrNotExist) || text == nil {
+		return result, err
+	}
+	if text == nil {
+		if !validText(data) {
+			return result, errors.New("expected UTF-8 text")
+		}
+		value := string(data)
+		return FileResult{Path: path, Text: &value, SHA: current}, nil
+	}
+	data = []byte(*text)
+	if len(data) > maxText || !validText(data) || current != expected {
+		return result, errors.New("invalid text or stale file digest")
+	}
+	parent, err := openInside(root, filepath.Dir(path), unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return result, err
+	}
+	defer parent.Close()
+	if err := replaceIn(parent, filepath.Base(path), data, 0600|uint32(mode.Perm()&0100)); err != nil {
+		return result, err
+	}
+	sha := digest(data)
+	m.audit(p.name, client, "file_written", map[string]any{"path": path, "sha256": sha})
+	return FileResult{Path: path, SHA: sha}, nil
+}
+
+func (m *Manager) start(p *Project, request, client string, settings Settings) (Job, error) {
+	var job Job
+	cwd, err := projectPath(settings.Cwd)
+	if err != nil {
+		return job, err
+	}
+	settings.Cwd = cwd
+	if !requestPattern.MatchString(request) || settings.Limits < time.Second || settings.Limits > 900*time.Second {
+		return job, errors.New("invalid request ID or timeout")
+	}
+	if err := checkArgs(settings.Argv); err != nil {
+		return job, err
+	}
+	args, err := json.Marshal(settings)
+	if err != nil {
+		return job, err
+	}
+	signature := digest(args)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.lifetime.Err() != nil {
+		return job, errors.New("AgentRelay is closing")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.readOnly && !settings.Inspection {
+		return job, errors.New("read-only project")
+	}
+	if settings.Kind == "npm_install" && !m.config.Registry {
+		return job, errors.New("npm registry is disabled by local policy")
+	}
+	if err := p.verify(); err != nil {
+		return job, err
+	}
+	previous, err := p.records()
+	if err != nil {
+		return job, err
+	}
+	for _, old := range previous {
+		if old.RequestID == request {
+			if old.SHA != signature {
+				return job, errors.New("request ID already used for different inputs")
+			}
+			return old, nil
+		}
+	}
+	if p.active != nil || p.quarantined {
+		return job, errors.New("workspace is busy or requires local review")
+	}
+	select {
+	case m.admission <- struct{}{}:
+	default:
+		return job, errors.New("AgentRelay queue is full")
+	}
+	accepted := false
+	defer func() {
+		if !accepted {
+			<-m.admission
+		}
+	}()
+	root, err := openDirectory(p.work)
+	if err != nil {
+		return job, err
+	}
+	defer root.Close()
+	dir, err := openInside(root, cwd, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return job, errors.New("working directory is unavailable or symlinked")
+	}
+	dir.Close()
+	guard, err := os.OpenFile(filepath.Join(m.config.State, "upgrade.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return job, err
+	}
+	defer func() {
+		if !accepted {
+			guard.Close()
+		}
+	}()
+	if unix.Flock(int(guard.Fd()), unix.LOCK_SH|unix.LOCK_NB) != nil {
+		return job, errors.New("AgentRelay is draining for an upgrade")
+	}
+	for _, old := range previous[min(len(previous), maxJobs-1):] {
+		_ = os.Remove(filepath.Join(p.state, old.ID+".job"))
+		_ = os.Remove(filepath.Join(p.state, old.ID+".log"))
+	}
+	job = Job{ID: newID(), RequestID: request, SHA: signature, Status: "queued", Kind: settings.Kind,
+		Client: client, CreatedAt: timestamp()}
+	if err := p.save(job); err != nil {
+		return Job{}, err
+	}
+	ctx, cancel := context.WithCancel(m.lifetime)
+	op := &operation{job: job, cancel: cancel}
+	p.active = op
+	m.jobs.Add(1)
+	accepted = true
+	m.audit(p.name, client, "queued", map[string]any{"job": job.ID, "sha256": signature, "kind": job.Kind})
+	go m.run(ctx, p, op, settings, guard)
+	return job, nil
+}
+
+func (p *Project) page(id string, offset int64, limit int) (JobPage, error) {
+	value := JobPage{NextOffset: offset}
+	if !idPattern.MatchString(id) || offset < 0 || offset > maxLog || limit < 0 || limit > 32768 {
+		return value, errors.New("invalid operation ID or log window")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := readJSON(filepath.Join(p.state, id+".job"), &value.Job); err != nil {
+		return value, err
+	}
+	if value.StartedAt != 0 && value.FinishedAt != 0 {
+		elapsed := max(int64((value.FinishedAt-value.StartedAt)*1000), 0)
+		value.DurationMS = &elapsed
+	}
+	if limit == 0 {
+		return value, nil
+	}
+	f, err := os.Open(filepath.Join(p.state, id+".log"))
+	if errors.Is(err, os.ErrNotExist) {
+		return value, nil
+	}
+	if err != nil {
+		return value, err
+	}
+	defer f.Close()
+	buf := make([]byte, limit)
+	n, err := f.ReadAt(buf, offset)
+	value.NextOffset = offset + int64(n)
+	value.Log = strings.ToValidUTF8(string(buf[:n]), "\uFFFD")
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
+	return value, err
+}
+
+func (m *Manager) audit(project, client, action string, data map[string]any) {
+	m.auditMu.Lock()
+	defer m.auditMu.Unlock()
+	path := filepath.Join(m.config.State, "audit.jsonl")
+	if info, err := os.Stat(path); err == nil && info.Size() >= 1<<20 {
+		for i := 3; i >= 1; i-- {
+			_ = os.Rename(fmt.Sprintf("%s.%d", path, i), fmt.Sprintf("%s.%d", path, i+1))
+		}
+		_ = os.Rename(path, path+".1")
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		log.Print("AgentRelay audit sink unavailable")
+		return
+	}
+	defer file.Close()
+	data["project"], data["client"], data["action"], data["at"] = project, client, action, timestamp()
+	if err := json.NewEncoder(file).Encode(data); err != nil {
+		log.Print("AgentRelay audit write failed")
+	}
+}

@@ -1,0 +1,418 @@
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/sys/unix"
+)
+
+type authenticatedTransport string
+
+func (token authenticatedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	signed := r.Clone(r.Context())
+	signed.Header.Set("Authorization", "Bearer "+string(token))
+	return http.DefaultTransport.RoundTrip(signed)
+}
+
+type relayTest struct {
+	t       *testing.T
+	ctx     context.Context
+	session *mcp.ClientSession
+}
+
+func (r *relayTest) call(name string, args map[string]any, out any, expectError bool) {
+	r.t.Helper()
+	result, err := r.session.CallTool(r.ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+	if err != nil {
+		r.t.Fatalf("%s transport: %v", name, err)
+	}
+	if result.IsError != expectError {
+		data, _ := json.Marshal(result.Content)
+		r.t.Fatalf("%s error=%v: %s", name, result.IsError, data)
+	}
+	if out != nil {
+		data, err := json.Marshal(result.StructuredContent)
+		if err != nil || json.Unmarshal(data, out) != nil {
+			r.t.Fatalf("%s invalid structured content: %q", name, data)
+		}
+	}
+}
+
+func (r *relayTest) write(path, value string) {
+	r.t.Helper()
+	r.call("chat_write", map[string]any{"project": "app", "path": path, "text": value, "expected_sha256": "NEW"}, nil, false)
+}
+
+func (r *relayTest) command(project, request string, argv ...string) Job {
+	r.t.Helper()
+	var job Job
+	r.call("chat_run", map[string]any{"project": project, "request_id": request, "argv": argv}, &job, false)
+	return job
+}
+
+func (r *relayTest) require(project string, job Job, status, output string) JobPage {
+	r.t.Helper()
+	var result JobPage
+	r.call("chat_job", map[string]any{"project": project, "job_id": job.ID, "wait_seconds": 15}, &result, false)
+	if result.Status != status || !strings.Contains(result.Log, output) || result.Client != "e2e" {
+		r.t.Fatalf("%s expected %s and %q, got %+v", job.RequestID, status, output, result)
+	}
+	r.t.Logf("%s %s id=%s duration=%v", job.RequestID, result.Status, job.ID, result.FinishedAt-result.StartedAt)
+	return result
+}
+
+func (r *relayTest) running(project, id, marker string) {
+	r.t.Helper()
+	for i := 0; i < 60; i++ {
+		var result JobPage
+		r.call("chat_job", map[string]any{"project": project, "job_id": id}, &result, false)
+		if strings.Contains(result.Log, marker) {
+			return
+		}
+		if !active(result.Status) {
+			r.t.Fatalf("exited before %q: %+v", marker, result)
+		}
+		time.Sleep(75 * time.Millisecond)
+	}
+	r.t.Fatalf("missing job log marker %q", marker)
+}
+
+func TestWSLMCP(t *testing.T) {
+	binary := os.Getenv("AGENTRELAY_E2E_BINARY")
+	if binary == "" {
+		t.Skip("set AGENTRELAY_E2E_BINARY to a built Go executable on WSL")
+	}
+	testDir := t.TempDir()
+	cfgPath := filepath.Join(testDir, "config.json")
+	work, state, source := filepath.Join(testDir, "work"), filepath.Join(testDir, "state"), filepath.Join(testDir, "reviewed")
+	if err := os.Mkdir(source, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := func(path, contents string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	outside := filepath.Join(testDir, "outside")
+	file(outside, "SYNTHETIC-HOST-ONLY")
+	file(filepath.Join(source, "README.md"), "reviewed fixture")
+	file(filepath.Join(source, "example.py"), "def should_find_symbol():\n    return 1\n")
+	file(filepath.Join(source, "example.ts"), "export const shouldFindSymbol = (): number => 1;\n")
+	file(filepath.Join(source, ".env.local"), "SYNTHETIC-SKIP")
+	if err := os.Symlink(outside, filepath.Join(source, "outside-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(outside, filepath.Join(source, "outside-hardlink")); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	listener.Close()
+	base := "http://127.0.0.1:" + strconv.Itoa(port)
+	token := base64.RawURLEncoding.EncodeToString([]byte(newID() + newID()))
+	config := Config{Workspace: work, State: state, Sources: map[string]string{"reference": source}, ReadOnly: []string{"reference"},
+		Workers: 2, Registry: true, Browser: os.Getenv("AGENTRELAY_E2E_BROWSER"),
+		Auth: AuthConfig{Mode: "bearer", PublicURL: "https://test-relay.invalid/mcp", Tokens: map[string]string{"e2e": token}}}
+	cfg, _ := json.Marshal(config)
+	file(cfgPath, string(cfg))
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	var process *exec.Cmd
+	start := func() {
+		t.Helper()
+		logFile, err := os.OpenFile(filepath.Join(testDir, "server.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer logFile.Close()
+		process = exec.Command(binary, "--config", cfgPath, "--port", strconv.Itoa(port))
+		process.Stdout, process.Stderr = logFile, logFile
+		if err := process.Start(); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 80; i++ {
+			resp, err := http.Get(base + "/dashboard/state")
+			if err == nil {
+				resp.Body.Close()
+				if resp.StatusCode == 401 {
+					return
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		data, _ := os.ReadFile(filepath.Join(testDir, "server.log"))
+		t.Fatalf("server startup failed: %s", data)
+	}
+	t.Cleanup(func() {
+		if process != nil && process.ProcessState == nil {
+			_ = process.Process.Signal(os.Interrupt)
+			_ = process.Wait()
+		}
+	})
+	connect := func() *relayTest {
+		t.Helper()
+		client := mcp.NewClient(&mcp.Implementation{Name: "AgentRelay Go E2E", Version: "1"}, nil)
+		session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+			Endpoint: base + "/mcp", DisableStandaloneSSE: true, MaxRetries: -1,
+			HTTPClient: &http.Client{Transport: authenticatedTransport(token), Timeout: 20 * time.Second},
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &relayTest{t: t, ctx: ctx, session: session}
+	}
+	start()
+	req, _ := http.NewRequest(http.MethodPost, base+"/mcp", strings.NewReader("{}"))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != 401 {
+		t.Fatalf("unauthenticated MCP was not blocked: %v", err)
+	}
+	resp.Body.Close()
+	req, _ = http.NewRequest(http.MethodPost, base+"/mcp", strings.NewReader("{}"))
+	req.Header.Set("Origin", "https://different.invalid")
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != 403 {
+		t.Fatalf("unexpected Origin was not blocked: %v", err)
+	}
+	resp.Body.Close()
+	init := `{"jsonrpc":"2.0","id":101,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"e2e","version":"1"}}}`
+	for host, expected := range map[string]int{"test-relay.invalid": 200, "rebind.invalid": 403} {
+		req, _ = http.NewRequest(http.MethodPost, base+"/mcp", strings.NewReader(init))
+		req.Host = host
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != expected {
+			t.Fatalf("unexpected tunnel Host %s status: %v, %v", host, resp, err)
+		}
+		resp.Body.Close()
+	}
+	r := connect()
+	defer r.session.Close()
+	tools, err := r.session.ListTools(ctx, nil)
+	if err != nil || len(tools.Tools) != 18 {
+		t.Fatalf("unexpected MCP discovery: %v, %v", tools, err)
+	}
+	r.call("chat_create", map[string]any{"project": "app"}, nil, false)
+	r.call("chat_create", map[string]any{"project": "other"}, nil, false)
+	r.call("chat_create", map[string]any{"project": "reference", "source": "reference"}, nil, false)
+	for _, path := range []string{".env.local", "outside-link", "outside-hardlink", "../app/package.json"} {
+		r.call("chat_read", map[string]any{"project": "reference", "path": path}, nil, true)
+	}
+	r.call("chat_run", map[string]any{"project": "reference", "request_id": "readonly", "argv": []string{"true"}}, nil, true)
+	var inspection Job
+	r.call("chat_inspect", map[string]any{"project": "reference", "request_id": "inspect"}, &inspection, false)
+	r.require("reference", inspection, "succeeded", "README.md")
+	r.call("chat_inspect", map[string]any{"project": "reference", "request_id": "symbols", "symbol": "symbol"}, &inspection, false)
+	symbols := r.require("reference", inspection, "succeeded", "should_find_symbol")
+	if !strings.Contains(symbols.Log, "shouldFindSymbol") {
+		t.Fatalf("missing TypeScript definition: %s", symbols.Log)
+	}
+	var metadata map[string]any
+	r.call("chat_npm_metadata", map[string]any{"project": "app", "name": "is-number", "version": "7.0.0"}, &metadata, false)
+	const integrity = "sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng=="
+	if metadata["integrity"] != integrity {
+		t.Fatal("unexpected is-number checksum")
+	}
+	dependencies := map[string]string{"is-number": "7.0.0"}
+	packages := map[string]any{"": map[string]any{"name": "fixture", "version": "1.0.0", "dependencies": dependencies},
+		"node_modules/is-number": map[string]any{"version": "7.0.0", "resolved": metadata["resolved"], "integrity": integrity}}
+	if config.Browser != "" {
+		var browser map[string]any
+		r.call("chat_npm_metadata", map[string]any{"project": "app", "name": "playwright-core", "version": "1.58.2"}, &browser, false)
+		dependencies["playwright-core"] = "1.58.2"
+		packages["node_modules/playwright-core"] = map[string]any{
+			"version": browser["version"], "resolved": browser["resolved"], "integrity": browser["integrity"]}
+	}
+	manifest, _ := json.Marshal(map[string]any{"name": "fixture", "version": "1.0.0", "dependencies": dependencies,
+		"scripts": map[string]string{"test": "node --test src/value.test.cjs"}})
+	lock, _ := json.Marshal(map[string]any{"name": "fixture", "version": "1.0.0", "lockfileVersion": 3, "packages": packages})
+	r.write("package.json", string(manifest))
+	r.write("package-lock.json", string(lock))
+	var install Job
+	r.call("chat_install_npm", map[string]any{"project": "app", "request_id": "install"}, &install, false)
+	script := `test ! -e "$1"; test ! -e ../app; test ! -e /mnt/c; test ! -e /etc/sudoers;
+		if timeout 2 bash -c 'echo > /dev/tcp/127.0.0.1/"$1"' bash "$2" 2>/dev/null; then exit 9; fi; echo boundaries`
+	probe := r.command("other", "isolation", "bash", "-ec", script, "bash", outside, strconv.Itoa(port))
+	r.require("other", probe, "succeeded", "boundaries")
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	testExecutable, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "other", "boundary-probe"), testExecutable, 0700); err != nil {
+		t.Fatal(err)
+	}
+	seccomp := r.command("other", "socket-boundary", "env", "AGENTRELAY_PROBE_SOCKET=1",
+		"./boundary-probe", "-test.run=^TestSandboxSocketBoundary$", "-test.v")
+	r.require("other", seccomp, "succeeded", "socket policy")
+	r.require("app", install, "succeeded", "Verified registry tarballs")
+	r.require("app", r.command("app", "init", "bash", "-ec", "git init -q; mkdir src; printf 'node_modules/\n' > .gitignore"),
+		"succeeded", "")
+	bad := "module.exports = value => !require('is-number')(value);\n"
+	good := strings.Replace(bad, "=> !", "=> ", 1)
+	r.write("src/value.cjs", bad)
+	r.write("src/value.test.cjs", `const test=require('node:test'), assert=require('node:assert/strict');
+test('numeric strings',()=>assert.equal(require('./value.cjs')('2'), true));`+"\n")
+	failed := r.require("app", r.command("app", "fail", "npm", "test"), "failed", "false !== true")
+	if failed.ExitCode == nil || *failed.ExitCode == 0 || failed.Diagnostics.Counts["fail"] != 1 {
+		t.Fatalf("missing structured failure: %+v", failed)
+	}
+	var original FileResult
+	r.call("chat_read", map[string]any{"project": "app", "path": "src/value.cjs"}, &original, false)
+	if original.Text == nil || *original.Text != bad {
+		t.Fatal("unexpected original file")
+	}
+	patch := "--- a/src/value.cjs\n+++ b/src/value.cjs\n@@ -1 +1 @@\n-" + bad + "+" + good
+	var fixed Job
+	r.call("chat_patch", map[string]any{"project": "app", "request_id": "fix", "patch": patch}, &fixed, false)
+	r.require("app", fixed, "succeeded", "")
+	var retest Job
+	r.call("chat_pipeline", map[string]any{"project": "app", "request_id": "retest",
+		"commands": [][]string{{"node", "--check", "src/value.cjs"}, {"npm", "test"}}}, &retest, false)
+	passed := r.require("app", retest, "succeeded", "# pass 1")
+	if config.Browser != "" {
+		r.write("src/browser.cjs", browserFixture)
+		r.require("app", r.command("app", "browser", "env", "BROWSER=/browser/"+filepath.Base(config.Browser),
+			"node", "--test", "src/browser.cjs"), "succeeded", "browser fixture")
+	}
+	git := r.require("app", r.command("app", "commit", "bash", "-ec",
+		"git add . && git commit -qm 'Validate numeric strings' && git diff --exit-code && git rev-parse HEAD"), "succeeded", "")
+	commit := strings.TrimSpace(git.Log)
+	if len(commit) != 40 {
+		t.Fatalf("invalid Git commit evidence: %q", git.Log)
+	}
+	t.Logf("synthetic project commit %s", commit)
+	var tty Job
+	r.call("chat_terminal_open", map[string]any{"project": "app", "request_id": "pty", "argv": []string{
+		"bash", "-ec", `test -t 0; echo 'PTY READY'; IFS= read -r line; printf 'received=%s\n' "$line"; stty size < /dev/tty`,
+	}}, &tty, false)
+	parallel := r.command("other", "parallel", "bash", "-ec", "echo PEER READY; sleep 4")
+	r.running("app", tty.ID, "PTY READY")
+	r.running("other", parallel.ID, "PEER READY")
+	pointers := []jobPointer{{Project: "app", JobID: tty.ID}, {Project: "other", JobID: parallel.ID}}
+	var overlap batchPage
+	r.call("chat_jobs", map[string]any{"jobs": pointers}, &overlap, false)
+	if len(overlap.Pending) != 2 || overlap.Jobs[0].Status != "running" || overlap.Jobs[1].Status != "running" {
+		t.Fatalf("jobs did not overlap: %+v", overlap)
+	}
+	r.call("chat_run", map[string]any{"project": "app", "request_id": "overlap", "argv": []string{"true"}}, nil, true)
+	r.call("chat_terminal_resize", map[string]any{"project": "app", "job_id": tty.ID, "rows": 32, "columns": 120}, nil, false)
+	var sent map[string]any
+	r.call("chat_terminal_input", map[string]any{"project": "app", "job_id": tty.ID, "text": "hello\n"}, &sent, false)
+	if sent["bytes_written"] != float64(6) {
+		t.Fatalf("incomplete PTY input: %+v", sent)
+	}
+	page := r.require("app", tty, "succeeded", "received=hello")
+	if !strings.Contains(page.Log, "32 120") {
+		t.Fatalf("PTY did not resize: %q", page.Log)
+	}
+	r.call("chat_jobs", map[string]any{"jobs": pointers, "wait_seconds": 10}, &overlap, false)
+	if len(overlap.Pending) != 0 || overlap.Jobs[1].Status != "succeeded" {
+		t.Fatal("concurrent job did not complete")
+	}
+	child := r.command("app", "cancel", "bash", "-ec", "sleep 300 & echo CHILD READY; wait")
+	r.running("app", child.ID, "CHILD READY")
+	r.call("chat_cancel", map[string]any{"project": "app", "job_id": child.ID}, nil, false)
+	r.require("app", child, "cancelled", "")
+	if !scopeGone(child.ID) {
+		t.Fatal("cancel left a live cgroup")
+	}
+	big := r.require("app", r.command("app", "log-bound", "head", "-c", "800000", "/dev/zero"), "log_limit", "")
+	info, err := os.Stat(filepath.Join(state, "app", big.ID+".log"))
+	if err != nil || info.Size() != maxLog {
+		t.Fatalf("unexpected log size: %v, %v", info, err)
+	}
+	if err := os.Link(outside, filepath.Join(work, "other", "linked")); err != nil {
+		t.Fatal(err)
+	}
+	blocked := r.command("other", "linked-blocked", "true")
+	r.require("other", blocked, "failed", "hardlink outside")
+	checkpoint := fmt.Sprintf("Passed %s and committed %s", passed.ID, commit)
+	r.call("chat_checkpoint", map[string]any{"project": "app", "text": checkpoint, "expected_revision": 0}, nil, false)
+	crash := r.command("app", "crash", "bash", "-ec", "echo CRASH READY; sleep 300")
+	r.running("app", crash.ID, "CRASH READY")
+	r.session.Close()
+	if err := process.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = process.Wait()
+	start()
+	recovered := connect()
+	defer recovered.session.Close()
+	recovered.require("app", crash, "interrupted", "CRASH READY")
+	var workspace WorkspaceStatus
+	recovered.call("chat_workspace", map[string]any{"project": "app"}, &workspace, false)
+	if workspace.Context.Text != checkpoint || workspace.Context.Revision != 1 || !scopeGone(crash.ID) {
+		t.Fatalf("restart did not recover state: %+v", workspace.Context)
+	}
+	recovered.require("app", recovered.command("app", "post-restart", "git", "rev-parse", "HEAD"), "succeeded", commit)
+}
+
+func TestSandboxSocketBoundary(t *testing.T) {
+	if os.Getenv("AGENTRELAY_PROBE_SOCKET") != "1" {
+		t.Skip("invoked inside the WSL integration sandbox")
+	}
+	for _, family := range []int{unix.AF_INET, unix.AF_INET6, unix.AF_UNIX} {
+		fd, err := unix.Socket(family, unix.SOCK_STREAM, 0)
+		if err != nil {
+			t.Fatalf("workspace socket family %d: %v", family, err)
+		}
+		unix.Close(fd)
+	}
+	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM, 0)
+	if err != unix.EPERM {
+		if err == nil {
+			unix.Close(fd)
+		}
+		t.Fatalf("host socket must return EPERM: %v", err)
+	}
+	t.Log("socket policy verified inside the WSL sandbox")
+}
+
+const browserFixture = `
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const { chromium } = require('playwright-core');
+test('browser fixture', async () => {
+  const server = http.createServer((_req, res) => {
+    res.setHeader('Content-Type', 'text/html');
+    res.end('<!doctype html><main><h1>AgentRelay fixture</h1></main>');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  let browser;
+  try {
+    browser = await chromium.launch({ executablePath: process.env.BROWSER, chromiumSandbox: false, timeout: 8000,
+                                      args: ['--disable-dev-shm-usage'] });
+    const page = await browser.newPage();
+    await page.goto('http://127.0.0.1:' + server.address().port, { timeout: 3000 });
+    assert.equal(await page.locator('h1').textContent({ timeout: 3000 }), 'AgentRelay fixture');
+  } finally {
+    if (browser) await browser.close();
+    server.close();
+  }
+});
+`

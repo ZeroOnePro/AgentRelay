@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>AgentRelay</title><link rel="stylesheet" href="/dashboard.css">
+<script src="/dashboard.js" defer></script></head><body><main>
+<h1>AgentRelay</h1>
+<form id="connect"><label for="token">Access token</label>
+<div class="controls"><input id="token" type="password" required autocomplete="off">
+<button type="submit">Connect</button></div></form>
+<p id="state" role="status" aria-live="polite"></p>
+<section id="workspace" hidden><div class="controls">
+<label for="project">Project</label><select id="project"></select><button id="refresh">Refresh</button>
+</div><p id="policy"></p><h2>Recent jobs</h2><ul id="jobs"></ul>
+<h2>Checkpoint</h2><pre id="checkpoint"></pre></section></main></body></html>

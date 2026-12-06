@@ -5,7 +5,7 @@ After=network-online.target
 [Service]
 Type=simple
 UMask=0077
-ExecStart=%h/.local/share/agentrelay/current/venv/bin/python %h/.local/share/agentrelay/current/agentrelay_mcp.py --config %h/.config/agentrelay/config.json
+ExecStart=/usr/bin/bash %h/.local/share/agentrelay/launch %h/.local/share/agentrelay/current %h/.config/agentrelay/config.json
 Restart=on-failure
 RestartSec=4
 TimeoutStopSec=30
