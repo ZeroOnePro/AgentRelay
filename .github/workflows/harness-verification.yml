@@ -29,3 +29,26 @@ jobs:
       - run: npm install --no-save --ignore-scripts --no-audit --no-fund playwright@1.51.1
       - run: npx playwright install --with-deps chromium
       - run: node --test tests/dashboard_browser.test.cjs
+  agentrelay-go:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: agentrelay-go
+    env:
+      GOTOOLCHAIN: go1.25.0
+      GOENV: 'off'
+      GOWORK: 'off'
+      CGO_ENABLED: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Verify Go toolchain and locked modules
+        run: |
+          go version
+          go mod verify
+      - name: Build AgentRelay
+        run: go build -mod=readonly -trimpath -o "${RUNNER_TEMP}/agentrelay" .
+      - name: Compile and run portable regression tests
+        run: go test -mod=readonly -race -count=1 -v ./...
+      # TestWSLMCP requires a real WSL user systemd/cgroup/bubblewrap environment.
+      # The hosted build does not claim that acceptance test has run.
