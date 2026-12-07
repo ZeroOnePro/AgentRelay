@@ -132,10 +132,11 @@ func TestWSLMCP(t *testing.T) {
 	listener.Close()
 	base := "http://127.0.0.1:" + strconv.Itoa(port)
 	token := base64.RawURLEncoding.EncodeToString([]byte(newID() + newID()))
+	peerToken := base64.RawURLEncoding.EncodeToString([]byte(newID() + newID()))
 	config := Config{Workspace: work, State: state, Sources: map[string]string{"reference": source}, ReadOnly: []string{"reference"},
 		Workers: 2, Registry: true, Browser: os.Getenv("AGENTRELAY_E2E_BROWSER"),
 		Gopls: os.Getenv("AGENTRELAY_E2E_GOPLS"), GoToolchain: os.Getenv("AGENTRELAY_E2E_GOROOT"),
-		Auth: AuthConfig{Mode: "bearer", PublicURL: "https://test-relay.invalid/mcp", Tokens: map[string]string{"e2e": token}}}
+		Auth: AuthConfig{Mode: "bearer", PublicURL: "https://test-relay.invalid/mcp", Tokens: map[string]string{"e2e": token, "peer": peerToken}}}
 	cfg, _ := json.Marshal(config)
 	file(cfgPath, string(cfg))
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -172,12 +173,12 @@ func TestWSLMCP(t *testing.T) {
 			_ = process.Wait()
 		}
 	})
-	connect := func() *relayTest {
+	connect := func(credential string) *relayTest {
 		t.Helper()
 		client := mcp.NewClient(&mcp.Implementation{Name: "AgentRelay Go E2E", Version: "1"}, nil)
 		session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 			Endpoint: base + "/mcp", DisableStandaloneSSE: true, MaxRetries: -1,
-			HTTPClient: &http.Client{Transport: authenticatedTransport(token), Timeout: 20 * time.Second},
+			HTTPClient: &http.Client{Transport: authenticatedTransport(credential), Timeout: 20 * time.Second},
 		}, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -213,7 +214,7 @@ func TestWSLMCP(t *testing.T) {
 		}
 		resp.Body.Close()
 	}
-	r := connect()
+	r := connect(token)
 	defer r.session.Close()
 	tools, err := r.session.ListTools(ctx, nil)
 	if err != nil || len(tools.Tools) != 19 {
@@ -221,6 +222,9 @@ func TestWSLMCP(t *testing.T) {
 	}
 	r.call("chat_create", map[string]any{"project": "app"}, nil, false)
 	r.call("chat_create", map[string]any{"project": "other"}, nil, false)
+	peer := connect(peerToken)
+	defer peer.session.Close()
+	verifySharedChatWorkspace(t, r, peer)
 	r.call("chat_create", map[string]any{"project": "reference", "source": "reference"}, nil, false)
 	for _, path := range []string{".env.local", "outside-link", "outside-hardlink", "../app/package.json"} {
 		r.call("chat_read", map[string]any{"project": "reference", "path": path}, nil, true)
@@ -376,7 +380,7 @@ test('numeric strings',()=>assert.equal(require('./value.cjs')('2'), true));`+"\
 	}
 	_ = process.Wait()
 	start()
-	recovered := connect()
+	recovered := connect(token)
 	defer recovered.session.Close()
 	recovered.require("app", crash, "interrupted", "CRASH READY")
 	var workspace WorkspaceStatus
@@ -387,6 +391,48 @@ test('numeric strings',()=>assert.equal(require('./value.cjs')('2'), true));`+"\
 	recovered.require("app", recovered.command("app", "post-restart", "git", "rev-parse", "HEAD"), "succeeded", commit)
 	recovered.call("chat_inspect", map[string]any{"project": "reference", "request_id": "recovered-index", "symbol": "Target"}, &inspection, false)
 	assertIndex(t, recovered.require("reference", inspection, "succeeded", "Target"), 0, 4)
+}
+
+func verifySharedChatWorkspace(t *testing.T, first, peer *relayTest) {
+	t.Helper()
+	const project = "handoff"
+	first.call("chat_create", map[string]any{"project": project}, nil, false)
+	var before FileResult
+	first.call("chat_write", map[string]any{"project": project, "path": "value.txt", "text": "first\n", "expected_sha256": "NEW"}, &before, false)
+	first.call("chat_checkpoint", map[string]any{"project": project, "text": "resume shared work", "expected_revision": 0}, nil, false)
+	var resumed WorkspaceStatus
+	peer.call("chat_workspace", map[string]any{"project": project}, &resumed, false)
+	if resumed.Context.Revision != 1 || resumed.Context.Text != "resume shared work" {
+		t.Fatalf("peer did not recover shared context: %+v", resumed.Context)
+	}
+	var original FileResult
+	peer.call("chat_read", map[string]any{"project": project, "path": "value.txt"}, &original, false)
+	if original.Text == nil || *original.Text != "first\n" || original.SHA != before.SHA {
+		t.Fatal("peer did not read the same file")
+	}
+	peer.call("chat_write", map[string]any{"project": project, "path": "value.txt", "text": "peer\n", "expected_sha256": original.SHA}, nil, false)
+	first.call("chat_write", map[string]any{"project": project, "path": "value.txt", "text": "stale\n", "expected_sha256": before.SHA}, nil, true)
+	peer.call("chat_checkpoint", map[string]any{"project": project, "text": "peer verified", "expected_revision": 1}, nil, false)
+	first.call("chat_checkpoint", map[string]any{"project": project, "text": "stale", "expected_revision": 1}, nil, true)
+	var terminal Job
+	first.call("chat_terminal_open", map[string]any{"project": project, "request_id": "handoff-pty", "argv": []string{"bash", "-ec", `echo READY; IFS= read -r line; printf 'received=%s\n' "$line"; cat value.txt`}}, &terminal, false)
+	peer.running(project, terminal.ID, "READY")
+	peer.call("chat_run", map[string]any{"project": project, "request_id": "busy-peer", "argv": []string{"true"}}, nil, true)
+	peer.call("chat_terminal_input", map[string]any{"project": project, "job_id": terminal.ID, "text": "handoff\n"}, nil, false)
+	var result JobPage
+	peer.call("chat_job", map[string]any{"project": project, "job_id": terminal.ID, "wait_seconds": 15}, &result, false)
+	if result.Status != "succeeded" || result.ExitCode == nil || *result.ExitCode != 0 || result.Client != "e2e" || !strings.Contains(result.Log, "received=handoff") || !strings.Contains(result.Log, "peer") {
+		t.Fatalf("peer terminal handoff failed: %+v", result)
+	}
+	job := peer.command(project, "peer-command", "cat", "value.txt")
+	first.call("chat_job", map[string]any{"project": project, "job_id": job.ID, "wait_seconds": 15}, &result, false)
+	if result.Status != "succeeded" || result.Client != "peer" || !strings.Contains(result.Log, "peer") {
+		t.Fatalf("peer identity or output lost: %+v", result)
+	}
+	first.call("chat_workspace", map[string]any{"project": project}, &resumed, false)
+	if resumed.Context.Revision != 2 || resumed.Context.Text != "peer verified" {
+		t.Fatal("first client did not recover the peer checkpoint")
+	}
 }
 
 func verifyDashboardLog(t *testing.T, base, token string, job Job, expected string) {
