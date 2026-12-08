@@ -47,6 +47,10 @@ func tailnetDashboardGateway(manager *Manager, cfg TailnetDashboardConfig) http.
 			http.Error(w, "다른 출처에서 대시보드에 접근할 수 없습니다.", http.StatusForbidden)
 			return
 		}
+		if strings.HasPrefix(r.URL.EscapedPath(), "/dashboard/host-") {
+			hostDashboard(w, r, manager, "https://"+cfg.Host)
+			return
+		}
 		if r.Method != http.MethodGet {
 			http.NotFound(w, r)
 			return

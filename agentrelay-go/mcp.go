@@ -362,6 +362,7 @@ func newMCP(m *Manager) *mcp.Server {
 				return result, len(result.Pending) != 0, nil
 			})
 		})
+	registerHostTools(s, m)
 	return s
 }
 
