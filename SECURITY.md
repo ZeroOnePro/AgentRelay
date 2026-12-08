@@ -11,3 +11,5 @@ Logs stop at 512 KiB per operation. Recent records are retained for up to 64 job
 Audit records contain time, project, client identity, operation, state and input digest. They rotate locally. Tool output can contain sensitive project data and is available only to authenticated connector clients. The dashboard has no mutation routes and does not persist the entered credential.
 
 Code inspection uses a read-only workspace mount and a dedicated, bounded declaration index stored in private project state. Only inspection jobs receive this cache mount. Go navigation starts an operator-configured language server inside the existing offline sandbox with a read-only Go distribution. Navigation results are resolved against the workspace and checked for restricted paths, symlinks and hardlinks before returning them.
+
+An explicitly configured `go_build_toolchain` is mounted read-only for ordinary command and terminal jobs. It must be a dedicated, reviewed local distribution without secrets. No host module cache, host home, or network access is added. The Go build environment uses local-only toolchain and offline module defaults.

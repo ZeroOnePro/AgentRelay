@@ -47,3 +47,7 @@ ingress:
 ```
 
 An OAuth deployment also routes the protected-resource discovery endpoint. The bearer ingress above keeps the dashboard local. Creating the named tunnel requires a Cloudflare-managed hostname and credentials scoped to that tunnel. [Cloudflare named tunnel](https://developers.cloudflare.com/tunnel/get-started/)
+
+## Offline Go builds
+
+To make a dedicated, canonical local Go distribution available to ordinary command and terminal jobs, explicitly configure `go_build_toolchain` to its GOROOT. It must be separate from workspace and state, locally owned, not a symlink and not group/world writable. The runtime is mounted read-only at `/go-toolchain`; Go auto-toolchain downloads, proxy access and VCS downloads are disabled by default. Dependencies must already be available inside the project (for example via a reviewed vendor directory). This setting does not grant network access or mount the host home or global package cache. Use `AGENTRELAY_E2E_BUILD_GOROOT` in the WSL fixture to test the approved runtime.

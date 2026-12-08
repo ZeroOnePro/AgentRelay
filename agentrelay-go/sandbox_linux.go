@@ -40,6 +40,7 @@ func checkArgs(argv []string) error {
 type sandboxRequest struct {
 	Job, Workspace, Cwd, Cache, Browser string
 	IndexCache, GoToolchain, Gopls      string
+	GoBuildToolchain                    string
 	Identity                            identity
 	Argv                                []string
 	ReadOnly, Terminal, Internal        bool
@@ -250,6 +251,12 @@ func launch(encoded string) error {
 	}
 	if request.IndexCache != "" {
 		command = append(command, "--bind", request.IndexCache, "/analysis-cache")
+	}
+	if request.GoBuildToolchain != "" {
+		command = append(command, "--ro-bind", request.GoBuildToolchain, "/go-toolchain",
+			"--setenv", "PATH", "/go-toolchain/bin:/usr/bin:/bin", "--setenv", "GOROOT", "/go-toolchain",
+			"--setenv", "GOTOOLCHAIN", "local", "--setenv", "GOPROXY", "off",
+			"--setenv", "GOSUMDB", "off", "--setenv", "GOTELEMETRY", "off", "--setenv", "GOVCS", "*:off")
 	}
 	if request.Gopls != "" {
 		command = append(command, "--ro-bind", request.Gopls, "/lsp/gopls", "--ro-bind", request.GoToolchain, "/lsp/go")

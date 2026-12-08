@@ -35,6 +35,7 @@ type Config struct {
 	Browser            string                  `json:"browser_executable"`
 	Gopls              string                  `json:"go_lsp_executable,omitempty"`
 	GoToolchain        string                  `json:"go_lsp_toolchain,omitempty"`
+	GoBuildToolchain   string                  `json:"go_build_toolchain,omitempty"`
 	Workers            int                     `json:"workers"`
 	Auth               AuthConfig              `json:"auth"`
 	LocalDashboardPort int                     `json:"local_dashboard_port,omitempty"`
@@ -150,6 +151,21 @@ func validateLayout(config Config) (Config, error) {
 		for _, root := range []string{config.Workspace, config.State} {
 			if within(config.GoToolchain, root) || within(root, config.GoToolchain) || within(config.Gopls, root) {
 				return config, errors.New("Go language tooling must be separate from workspace and state")
+			}
+		}
+	}
+	if config.GoBuildToolchain != "" {
+		if config.GoBuildToolchain, err = absolute(config.GoBuildToolchain, ""); err != nil {
+			return config, err
+		}
+		if !localToolPath(config.GoBuildToolchain, true) ||
+			!localToolPath(filepath.Join(config.GoBuildToolchain, "bin/go"), false) ||
+			!localToolPath(filepath.Join(config.GoBuildToolchain, "src/runtime"), true) {
+			return config, errors.New("configure a canonical dedicated Go build distribution")
+		}
+		for _, root := range []string{config.Workspace, config.State} {
+			if within(config.GoBuildToolchain, root) || within(root, config.GoBuildToolchain) {
+				return config, errors.New("Go build tooling must be separate from workspace and state")
 			}
 		}
 	}
