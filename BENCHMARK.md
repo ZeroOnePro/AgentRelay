@@ -39,7 +39,9 @@ Two independent synthetic workspaces ran concurrently for 26.4 seconds and passe
 | Job log size and retention | A job that exceeded 512 KiB ended with `log_limit`, with exactly 512 KiB persisted. After 65 jobs, the oldest job and log had been removed and 64 records remained. |
 | Workspace storage | A separate loopback instance using the deployed binary blocked a workspace with more than 2 GiB of sparse files and required local review. Removing the fixtures and restarting that instance restored command execution. |
 
-Cross-client Claude handoff and concurrent writes across separate client identities remain open.
+## Standalone integration verification on 2026-12-08
+
+Commit `c6b9396879733a40da6c9a52d2d66293b260edad` passed a real WSL build, `go vet`, and `AGENTRELAY_E2E_BINARY=<built binary> go test -race -count=1 -v ./...` through an approved host action. Overall Go test time was 12.674 seconds (WSL MCP fixture 11.65 seconds). The fixture preserved the production dashboard and terminal-resume changes and passed two independent authenticated MCP identity tests for checkpoint handoff, stale-checkpoint rejection, concurrent compare-and-swap writes, job overlap and same-workspace admission. Terminal reconnect, idempotent input, Ctrl-C, UTF-8 boundaries, cancellation, recovery and local dashboard access boundaries passed. The Tailscale route policy unit tests passed. The physical iPhone, optional real browser and Go LSP checks were not exercised in this run. This is a synthetic MCP integration test, not a fresh live Claude Chat connector session or production deployment. Actual ChatGPT-to-Claude handoff and comparative performance remain open.
 
 ## Historical measurement boundary
 

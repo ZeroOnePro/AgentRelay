@@ -10,7 +10,7 @@
 
 The connector exposes read-only and autonomous-development profiles. The operator selects read-only projects in the private server configuration. Trusted operations are outside the AgentRelay MCP contract. A Chat tool cannot grant or change operator authority, add a remote destination or expose a workspace host path.
 
-An interactive terminal uses the same offline WSL project boundary as a build. Discovery, reattachment and cancellation are scoped to the selected project's AgentRelay jobs. The Windows host jobs broker uses its existing locally reviewed operation IDs and does not expose a general PowerShell session.
+An interactive terminal uses the same offline WSL project boundary as a build. Discovery, reattachment and cancellation are scoped to the selected project's AgentRelay jobs. Windows host operations are outside this service.
 
 New projects have their own managed directory. A local operator can preapprove a source identifier and absolute path for one-way snapshots. Copies omit Git metadata, common secret paths, symlinks, hardlinked files and special files. The writable copy has independent Git metadata and does not modify the original checkout. The operator must review imported content for embedded credentials.
 
