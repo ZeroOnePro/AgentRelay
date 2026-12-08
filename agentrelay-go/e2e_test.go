@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -142,7 +143,8 @@ func TestWSLMCP(t *testing.T) {
 	localDashboard := "http://127.0.0.1:" + strconv.Itoa(dashboardPort)
 	token := base64.RawURLEncoding.EncodeToString([]byte(newID() + newID()))
 	peerToken := base64.RawURLEncoding.EncodeToString([]byte(newID() + newID()))
-	config := Config{Workspace: work, State: state, Sources: map[string]string{"reference": source}, ReadOnly: []string{"reference"},
+	operatorToken := base64.RawURLEncoding.EncodeToString([]byte(newID() + newID()))
+	config := Config{HostOperations: &HostOperationsConfig{TokenHash: digest([]byte(operatorToken)), Operations: map[string]HostOperation{"fixture-status": {Argv: []string{"/usr/bin/printf", "HOST_APPROVED_OK"}, Cwd: source, Timeout: 10}}}, Workspace: work, State: state, Sources: map[string]string{"reference": source}, ReadOnly: []string{"reference"},
 		Workers: 2, Registry: true, Browser: os.Getenv("AGENTRELAY_E2E_BROWSER"), LocalDashboardPort: dashboardPort,
 		Gopls: os.Getenv("AGENTRELAY_E2E_GOPLS"), GoToolchain: os.Getenv("AGENTRELAY_E2E_GOROOT"),
 		GoBuildToolchain: os.Getenv("AGENTRELAY_E2E_BUILD_GOROOT"),
@@ -235,12 +237,13 @@ func TestWSLMCP(t *testing.T) {
 	peer := connect(peerToken)
 	defer peer.session.Close()
 	tools, err := r.session.ListTools(ctx, nil)
-	if err != nil || len(tools.Tools) != 21 {
+	if err != nil || len(tools.Tools) != 24 {
 		t.Fatalf("unexpected MCP discovery: %v, %v", tools, err)
 	}
 	r.call("chat_create", map[string]any{"project": "app"}, nil, false)
 	r.call("chat_create", map[string]any{"project": "other"}, nil, false)
 	verifyCrossIdentityWrites(t, r, peer)
+	verifyHostApproval(t, r, peer, base, localDashboard, token, operatorToken)
 	r.call("chat_create", map[string]any{"project": "reference", "source": "reference"}, nil, false)
 	for _, path := range []string{".env.local", "outside-link", "outside-hardlink", "../app/package.json"} {
 		r.call("chat_read", map[string]any{"project": "reference", "path": path}, nil, true)
@@ -757,7 +760,7 @@ func verifyModernDiscovery(t *testing.T, base, token string) {
 	}
 	var listing struct{ Tools []struct{ Name string } }
 	post("tools/list", "", true, http.StatusOK, &listing)
-	if len(listing.Tools) != 21 {
+	if len(listing.Tools) != 24 {
 		t.Fatalf("new protocol returned %d tools", len(listing.Tools))
 	}
 	for _, name := range []string{"chat_processes", "chat_terminal_attach", "chat_terminal_open", "chat_job"} {
@@ -899,3 +902,45 @@ test('browser fixture', async () => {
   }
 });
 `
+
+func verifyHostApproval(t *testing.T, r, peer *relayTest, mcpBase, dashboardBase, connectorToken, operatorToken string) {
+	t.Helper()
+	var catalog map[string]HostOperation
+	r.call("chat_host_operations", map[string]any{}, &catalog, false)
+	if len(catalog) != 1 || catalog["fixture-status"].Argv[1] != "HOST_APPROVED_OK" { t.Fatal("missing fixed operation") }
+	var a, retry HostAction
+	input := map[string]any{"operation":"fixture-status","request_id":"host-proof","reason":"fixture approval"}
+	r.call("chat_host_request", input, &a, false)
+	r.call("chat_host_request", input, &retry, false)
+	if a.Status != "pending" || a.ID != retry.ID {t.Fatalf("request not idempotent: %+v %+v",a,retry)}
+	r.call("chat_host_request", map[string]any{"operation":"fixture-status","request_id":"host-proof","reason":"changed"}, nil, true)
+	r.call("chat_host_request", map[string]any{"operation":"unknown","request_id":"not-approved","reason":"fixture"}, nil, true)
+	peer.call("chat_host_get",map[string]any{"id":a.ID},nil,true)
+	decision := func(base, token, origin, hash string, approve bool, status int) {
+		t.Helper()
+		payload,_:=json.Marshal(map[string]any{"id":a.ID,"digest":hash,"approve":approve})
+		req,_:=http.NewRequest(http.MethodPost,base+"/dashboard/host-decision",bytes.NewReader(payload))
+		req.Header.Set("Content-Type","application/json")
+		req.Header.Set("X-AgentRelay-Operator",token)
+		if origin!=""{req.Header.Set("Origin",origin)}
+		resp,err:=http.DefaultClient.Do(req)
+		if err!=nil{t.Fatal(err)}
+		defer resp.Body.Close()
+		if resp.StatusCode!=status{t.Fatalf("decision status %d expected %d",resp.StatusCode,status)}
+	}
+	decision(dashboardBase,connectorToken,dashboardBase,a.Digest,true,401)
+	decision(dashboardBase,operatorToken,"https://different.invalid",a.Digest,true,403)
+	decision(dashboardBase,operatorToken,"",a.Digest,true,403)
+	decision(dashboardBase,operatorToken,dashboardBase,"wrong",true,409)
+	decision(mcpBase,operatorToken,mcpBase,a.Digest,true,404)
+	r.call("chat_host_get",map[string]any{"id":a.ID,"wait_seconds":0},&retry,false)
+	if retry.Status!="pending"{t.Fatalf("unexpected approval: %+v",retry)}
+	decision(dashboardBase,operatorToken,dashboardBase,a.Digest,true,200)
+	r.call("chat_host_get",map[string]any{"id":a.ID,"wait_seconds":15},&retry,false)
+	if retry.Status!="succeeded" || retry.ExitCode==nil || *retry.ExitCode!=0 || !strings.Contains(retry.Output,"HOST_APPROVED_OK"){t.Fatalf("host result: %+v",retry)}
+	decision(dashboardBase,operatorToken,dashboardBase,a.Digest,true,409)
+	r.call("chat_host_request",map[string]any{"operation":"fixture-status","request_id":"host-deny","reason":"denied fixture"},&a,false)
+	decision(dashboardBase,operatorToken,dashboardBase,a.Digest,false,200)
+	r.call("chat_host_get",map[string]any{"id":a.ID},&retry,false)
+	if retry.Status!="denied" || retry.ExitCode!=nil {t.Fatalf("denied request executed: %+v",retry)}
+}

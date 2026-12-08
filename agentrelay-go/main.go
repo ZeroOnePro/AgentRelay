@@ -174,6 +174,16 @@ func validateLayout(config Config) (Config, error) {
 		if err := config.HostOperations.validate(config.Workspace, config.State); err != nil {
 			return config, err
 		}
+		if config.Auth.Mode == "bearer" {
+			if config.Auth.Token != "" && strings.EqualFold(digest([]byte(config.Auth.Token)), config.HostOperations.TokenHash) {
+				return config, errors.New("operator token must differ from connector tokens")
+			}
+			for _, token := range config.Auth.Tokens {
+				if strings.EqualFold(digest([]byte(token)), config.HostOperations.TokenHash) {
+					return config, errors.New("operator token must differ from connector tokens")
+				}
+			}
+		}
 	}
 	return config, nil
 }

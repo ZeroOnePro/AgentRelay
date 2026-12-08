@@ -20,6 +20,7 @@ import (
  "time"
 
  "github.com/modelcontextprotocol/go-sdk/mcp"
+ "golang.org/x/sys/unix"
 )
 
 type HostOperation struct {
@@ -93,11 +94,13 @@ func (m *Manager) hostList() ([]HostAction,error) {
  return rows,nil
 }
 func (m *Manager) recoverHostOperations() error {
- if m.config.HostOperations==nil {return nil}
+ if m.config.HostOperations==nil {
+  if _,err:=os.Lstat(m.hostDir());errors.Is(err,os.ErrNotExist){return nil}
+ }
  if err:=privateDir(m.hostDir());err!=nil{return err}
  rows,err:=m.hostList();if err!=nil{return err}
  for _,a:=range rows {
-  if a.Status!="running" {continue}
+  if a.Status!="running" && a.Status!="cleanup_pending" {continue}
   if !scopeGone(a.ID){stopScope(a.ID);if !scopeGone(a.ID){return errors.New("host operation scope still active")}}
   a.Status="interrupted";a.Finished=timestamp()
   if err:=writeJSON(m.hostPath(a.ID),a);err!=nil{return err}
@@ -144,6 +147,7 @@ func (m *Manager) hostDecide(id,hash string,approve bool)(HostAction,error){
  m.hostMu.Lock();defer m.hostMu.Unlock()
  a,err:=m.hostRead(id)
  if m.config.HostOperations==nil || err!=nil || a.Status!="pending" || a.Digest!=hash || m.lifetime.Err()!=nil {return HostAction{},errors.New("request is unavailable or changed")}
+ var guard *os.File
  if approve {
   current,ok:=m.config.HostOperations.Operations[a.Operation]
   if !ok || hostDigest(current,a.Operation,a.Request,a.Client,a.Reason)!=a.Digest ||
@@ -151,23 +155,27 @@ func (m *Manager) hostDecide(id,hash string,approve bool)(HostAction,error){
    return HostAction{},errors.New("operation definition changed; request again")
   }
   rows,err:=m.hostList();if err!=nil{return HostAction{},err}
-  for _,row:=range rows{if row.Status=="running"{return HostAction{},errors.New("another host operation is running")}}
+  for _,row:=range rows{if row.Status=="running" || row.Status=="cleanup_pending"{return HostAction{},errors.New("another host operation is running or needs cleanup")}}
+  guard,err=os.OpenFile(filepath.Join(m.config.State,"upgrade.lock"),os.O_CREATE|os.O_RDWR,0600)
+  if err!=nil{return HostAction{},err}
+  if err:=unix.Flock(int(guard.Fd()),unix.LOCK_SH|unix.LOCK_NB);err!=nil{guard.Close();return HostAction{},errors.New("AgentRelay is draining for an upgrade")}
  }
  a.Decided=timestamp();a.Status="denied"
  if approve {a.Status="running"} else {a.Finished=a.Decided}
- if err:=writeJSON(m.hostPath(a.ID),a);err!=nil{return HostAction{},err}
+ if err:=writeJSON(m.hostPath(a.ID),a);err!=nil{if guard!=nil{guard.Close()};return HostAction{},err}
  m.audit("","operator","host_decided",map[string]any{"id":id,"approve":approve,"digest":hash})
- if approve {m.jobs.Add(1);go m.runHost(a)}
+ if approve {m.jobs.Add(1);go m.runHost(a,guard)}
  return a,nil
 }
 
-type hostOutput struct { bytes.Buffer; truncated bool }
+type hostOutput struct { buffer bytes.Buffer; truncated bool }
 func (b *hostOutput) Write(p []byte)(int,error){
- n:=min(len(p),max(0,32*1024-b.Len()))
- _,_=b.Buffer.Write(p[:n]);if n<len(p){b.truncated=true};return len(p),nil
+ n:=min(len(p),max(0,32*1024-b.buffer.Len()))
+ _,_=b.buffer.Write(p[:n]);if n<len(p){b.truncated=true};return len(p),nil
 }
-func (m *Manager) runHost(a HostAction) {
+func (m *Manager) runHost(a HostAction,guard *os.File) {
  defer m.jobs.Done()
+ defer guard.Close()
  ctx,cancel:=context.WithTimeout(m.lifetime,time.Duration(a.Timeout)*time.Second);defer cancel()
  // Fixed locally configured argv only. Separate user scope bounds and reaps descendants.
  args:=[]string{"--user","--scope","--quiet","--unit="+scopeUnit(a.ID),"--property=TasksMax=128","--property=RuntimeMaxSec="+strconv.Itoa(a.Timeout+5),"--"}
@@ -183,10 +191,10 @@ func (m *Manager) runHost(a HostAction) {
  code:=0
  a.Status="succeeded"
  if err!=nil {code=1;a.Status="failed";var failure *exec.ExitError;if errors.As(err,&failure){code=failure.ExitCode()}}
- if ctx.Err()!=nil{a.Status=contextStatus(ctx)}
+ if ctx.Err()!=nil{a.Status=contextStatus(ctx);if code==0{code=1}}
  if !scopeGone(a.ID){a.Status="cleanup_pending"}
  a.ExitCode=&code;a.Finished=timestamp()
- a.Output=strings.ToValidUTF8(out.String(),"�")
+ a.Output=strings.ToValidUTF8(out.buffer.String(),"�")
  if out.truncated {a.Output+="\n[output truncated]"}
  if err!=nil {a.Output+="\n"+err.Error()}
  m.hostMu.Lock();defer m.hostMu.Unlock()
@@ -212,6 +220,7 @@ func registerHostTools(s *mcp.Server,m *Manager){
 
 func hostDashboard(w http.ResponseWriter,r *http.Request,m *Manager,origin string){
  dashboardCSP(w)
+ if m==nil || crossSiteDashboardRequest(r) {http.NotFound(w,r);return}
  cfg:=m.config.HostOperations
  if r.URL.EscapedPath()=="/dashboard/host-enabled" && r.Method==http.MethodGet {
   sendJSON(w,map[string]bool{"enabled":cfg!=nil});return
