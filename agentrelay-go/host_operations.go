@@ -21,11 +21,11 @@ import (
 )
 
 type HostOperation struct {
-	Argv        []string `json:"argv"`
-	Cwd         string   `json:"cwd"`
-	Timeout     int      `json:"timeout_seconds"`
-	AllowAlways bool     `json:"allow_always,omitempty"`
-	Release *ReleaseTarget `json:"release,omitempty"`
+	Argv        []string       `json:"argv"`
+	Cwd         string         `json:"cwd"`
+	Timeout     int            `json:"timeout_seconds"`
+	AllowAlways bool           `json:"allow_always,omitempty"`
+	Release     *ReleaseTarget `json:"release,omitempty"`
 }
 
 type HostOperationsConfig struct {
@@ -41,7 +41,9 @@ func (c *HostOperationsConfig) validate(work, state string) error {
 		if !projectPattern.MatchString(name) || checkArgs(op.Argv) != nil || len(op.Argv) > 16 || op.Timeout < 1 || op.Timeout > 120 {
 			return errors.New("invalid host operation definition")
 		}
-		if op.Release!=nil || strings.HasPrefix(name,"relay-release-"){return errors.New("release operations are reserved for the staged release broker")}
+		if op.Release != nil || strings.HasPrefix(name, "relay-release-") {
+			return errors.New("release operations are reserved for the staged release broker")
+		}
 		if op.AllowAlways && !op.alwaysEligible() {
 			return errors.New("always allow is limited to fixed AgentRelay service status queries")
 		}
@@ -127,7 +129,9 @@ func (m *Manager) recoverHostOperations() error {
 		return err
 	}
 	for _, a := range rows {
-		if a.Release!=nil {continue} // Independent release worker survives service restart.
+		if a.Release != nil {
+			continue
+		} // Independent release worker survives service restart.
 		if a.Status != "running" && a.Status != "cleanup_pending" {
 			continue
 		}
@@ -172,11 +176,16 @@ func (m *Manager) hostRequest(name, request, client, reason string) (HostAction,
 	}
 	for _, a := range rows {
 		if a.Client == client && a.Request == request {
-			if a.Operation!=name || a.Reason!=reason {
+			if a.Operation != name || a.Reason != reason {
 				return zero, errors.New("request ID already used for different inputs")
 			}
 			// An identical release retry must resolve the original pinned record even after restart.
-			if a.Release==nil {op,ok:=cfg.Operations[name];if !ok || hostDigest(op,name,request,client,reason)!=a.Digest{return zero,errors.New("request ID already used for different inputs")}}
+			if a.Release == nil {
+				op, ok := cfg.Operations[name]
+				if !ok || hostDigest(op, name, request, client, reason) != a.Digest {
+					return zero, errors.New("request ID already used for different inputs")
+				}
+			}
 			return m.releaseResult(a), nil
 		}
 	}
@@ -184,10 +193,14 @@ func (m *Manager) hostRequest(name, request, client, reason string) (HostAction,
 	if len(rows) >= 128 {
 		return zero, errors.New("host operation history full; local review required")
 	}
-	op,ok:=cfg.Operations[name]
-	if !ok && m.config.ReleaseMaintenance {op,ok=m.releaseOperation(name)}
-	if !ok{return zero,errors.New("unknown named operation")}
-	hash:=hostDigest(op,name,request,client,reason)
+	op, ok := cfg.Operations[name]
+	if !ok && m.config.ReleaseMaintenance {
+		op, ok = m.releaseOperation(name)
+	}
+	if !ok {
+		return zero, errors.New("unknown named operation")
+	}
+	hash := hostDigest(op, name, request, client, reason)
 	a := HostAction{HostOperation: op, ID: newID(), Request: request, Operation: name, Client: client, Reason: reason, Digest: hash, Status: "pending", Created: timestamp()}
 	if op.alwaysEligible() {
 		grants, err := m.hostGrants()
@@ -240,8 +253,8 @@ func (m *Manager) hostGuard(a HostAction) (*os.File, error) {
 		return nil, err
 	}
 	for _, row := range rows {
-		row=m.releaseResult(row)
-		if row.Status == "running" || row.Status == "cleanup_pending" || row.Status=="release_running" {
+		row = m.releaseResult(row)
+		if row.Status == "running" || row.Status == "cleanup_pending" || row.Status == "release_running" {
 			return nil, errors.New("another host operation is running or needs cleanup")
 		}
 	}
@@ -267,7 +280,9 @@ func (m *Manager) hostDecide(id, hash, operator, approval string) (HostAction, e
 	if approval != "once" && approval != "always" && approval != "deny" {
 		return HostAction{}, errors.New("invalid approval mode")
 	}
-	if a.Release!=nil && approval!="deny" {return m.startRelease(a,operator,approval)}
+	if a.Release != nil && approval != "deny" {
+		return m.startRelease(a, operator, approval)
+	}
 	var guard *os.File
 	if approval != "deny" {
 		if approval == "always" && !a.alwaysEligible() {
@@ -382,10 +397,16 @@ func registerHostTools(s *mcp.Server, m *Manager) {
 		if actor(ctx) == "" {
 			return nil, errors.New("authentication required")
 		}
-		catalog:=make(map[string]HostOperation)
-		for name,op:=range m.config.HostOperations.Operations{catalog[name]=op}
-		if m.config.ReleaseMaintenance{for name,op:=range m.releaseCatalog(){catalog[name]=op}}
-		return catalog,nil
+		catalog := make(map[string]HostOperation)
+		for name, op := range m.config.HostOperations.Operations {
+			catalog[name] = op
+		}
+		if m.config.ReleaseMaintenance {
+			for name, op := range m.releaseCatalog() {
+				catalog[name] = op
+			}
+		}
+		return catalog, nil
 	})
 	register(s, "chat_host_request", "Request a fixed host operation; only an existing exact operator-granted safe status permission can auto-approve. Reuse request ID on retries.", func(ctx context.Context, a struct {
 		Operation string `json:"operation"`
@@ -400,7 +421,7 @@ func registerHostTools(s *mcp.Server, m *Manager) {
 	}) (HostAction, error) {
 		return waitUntil(ctx, a.Wait, func() (HostAction, bool, error) {
 			v, err := m.hostGet(a.ID, actor(ctx))
-			return v, v.Status == "pending" || v.Status == "running" || v.Status=="release_running", err
+			return v, v.Status == "pending" || v.Status == "running" || v.Status == "release_running", err
 		})
 	})
 }
@@ -434,12 +455,16 @@ func hostDashboard(w http.ResponseWriter, r *http.Request, m *Manager, origin, o
 			http.Error(w, "History unavailable", 500)
 			return
 		}
-		for i:=range rows{rows[i]=m.releaseResult(rows[i])}
+		for i := range rows {
+			rows[i] = m.releaseResult(rows[i])
+		}
 		// Pending and recent results; cap response size without discarding history.
 		sort.SliceStable(rows, func(i, j int) bool { return rows[i].Status == "pending" && rows[j].Status != "pending" })
-				catalog:=map[string]HostOperation{}
-		if m.config.ReleaseMaintenance {catalog=m.releaseCatalog()}
-		sendJSON(w, map[string]any{"actions": rows[:min(len(rows), 32)], "grants": m.hostGrantViews(grants),"releases":catalog})
+		catalog := map[string]HostOperation{}
+		if m.config.ReleaseMaintenance {
+			catalog = m.releaseCatalog()
+		}
+		sendJSON(w, map[string]any{"actions": rows[:min(len(rows), 32)], "grants": m.hostGrantViews(grants), "releases": catalog})
 	case "/dashboard/host-decision":
 		origins := r.Header.Values("Origin")
 		if r.Method != http.MethodPost || len(origins) != 1 || origins[0] != origin || r.Header.Get("Content-Type") != "application/json" {
@@ -472,12 +497,26 @@ func hostDashboard(w http.ResponseWriter, r *http.Request, m *Manager, origin, o
 		}
 		sendJSON(w, value)
 	case "/dashboard/host-release-request":
-		if !m.config.ReleaseMaintenance || r.Method!=http.MethodPost || len(r.Header.Values("Origin"))!=1 || r.Header.Get("Origin")!=origin || r.Header.Get("Content-Type")!="application/json" {http.Error(w,"Release request rejected",403);return}
-		var request struct{Operation string `json:"operation"`;Request string `json:"request_id"`}
-		decoder:=json.NewDecoder(http.MaxBytesReader(w,r.Body,2048));decoder.DisallowUnknownFields()
-		if decoder.Decode(&request)!=nil || decoder.Decode(new(any))!=io.EOF || !strings.HasPrefix(request.Operation,"relay-release-"){http.Error(w,"Invalid release request",400);return}
-		value,err:=m.hostRequest(request.Operation,request.Request,"dashboard:"+operator,"Operator requested staged release maintenance")
-		if err!=nil{http.Error(w,err.Error(),409);return};sendJSON(w,value)
+		if !m.config.ReleaseMaintenance || r.Method != http.MethodPost || len(r.Header.Values("Origin")) != 1 || r.Header.Get("Origin") != origin || r.Header.Get("Content-Type") != "application/json" {
+			http.Error(w, "Release request rejected", 403)
+			return
+		}
+		var request struct {
+			Operation string `json:"operation"`
+			Request   string `json:"request_id"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&request) != nil || decoder.Decode(new(any)) != io.EOF || !strings.HasPrefix(request.Operation, "relay-release-") {
+			http.Error(w, "Invalid release request", 400)
+			return
+		}
+		value, err := m.hostRequest(request.Operation, request.Request, "dashboard:"+operator, "Operator requested staged release maintenance")
+		if err != nil {
+			http.Error(w, err.Error(), 409)
+			return
+		}
+		sendJSON(w, value)
 	case "/dashboard/host-revoke":
 		if r.Method != http.MethodPost || len(r.Header.Values("Origin")) != 1 || r.Header.Get("Origin") != origin || r.Header.Get("Content-Type") != "application/json" {
 			http.Error(w, "Decision origin or method rejected", 403)
