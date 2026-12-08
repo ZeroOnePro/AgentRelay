@@ -10,7 +10,17 @@ import (
 
 func releaseFixture(t *testing.T) (string, string, string) {
 	t.Helper()
-	app := t.TempDir()
+	// CI runners can create TempDir under a permissive umask or a symlinked
+	// temporary root. Create the actual application directory privately at a
+	// canonical path, just like the production install.
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := filepath.Join(root, "app")
+	if err := os.Mkdir(app, 0700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Mkdir(filepath.Join(app, "releases"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -158,5 +168,15 @@ func TestReleaseCandidatesExplicit(t *testing.T) {
 	cfg.ReleaseMaintenance = false
 	if releaseAllowed(cfg, a) {
 		t.Fatal("disabled broker allowed candidate")
+	}
+}
+
+func TestReleaseRejectsNonPrivateDirectory(t *testing.T) {
+	app, _, to := releaseFixture(t)
+	if err := os.Chmod(app, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := releaseTarget(app, "rollback", to); err == nil {
+		t.Fatal("non-private application directory accepted")
 	}
 }
