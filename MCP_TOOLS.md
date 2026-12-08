@@ -12,10 +12,18 @@ The AgentRelay MCP endpoint uses Streamable HTTP at `/mcp`.
 | `chat_patch` | Apply one unified patch across multiple paths inside the project. |
 | `chat_run`, `chat_pipeline` | Run one developer-selected command or up to 16 ordered commands. |
 | `chat_npm_metadata`, `chat_install_npm` | Retrieve exact public package metadata and install a locked dependency graph in the project. |
-| `chat_job`, `chat_jobs`, `chat_cancel` | Read paged logs and diagnostics, wait for several project operations in one call, or cancel one operation and reap its processes. |
-| `chat_terminal_open`, `chat_terminal_input`, `chat_terminal_resize` | Run a project-local interactive terminal and send input or resize it. Read output through `chat_job`. |
+| `chat_job`, `chat_jobs`, `chat_cancel` | Read bounded logs and diagnostics, wait for jobs across projects, or cancel one job and reap its process scope. |
+| `chat_processes` | Find the queued or running job in one project and check whether its terminal accepts input. |
+| `chat_terminal_open`, `chat_terminal_attach` | Start an isolated WSL terminal or resume its output by job ID. Omit `argv` to start Bash. |
+| `chat_terminal_input`, `chat_terminal_resize` | Send input or change the size of a ready terminal. Use `chat_cancel` to close the terminal and reap its processes. |
 
-Supply a unique `request_id` per operation. Reuse it with identical inputs if the transport disconnects. A returned job ID can be queried after reconnect. Use byte offsets returned by `chat_job` for subsequent log pages. Use a small output limit for routine status checks.
+Supply a unique `request_id` per queued operation. Reuse it with identical inputs if the transport disconnects. For builds and tests, use `chat_run` or `chat_pipeline`. Read output from the returned `next_offset`. With `wait_for_output: true` and a positive `limit`, `chat_job` returns as soon as new output is available, the job stops, or the wait expires. Existing calls without `wait_for_output` keep waiting for job completion. Use a log limit of at least four bytes to keep UTF-8 characters intact across pages.
+
+For interactive commands, use `chat_terminal_attach` with `limit: 0` to check or wait for `terminal_ready` before sending input. With a positive limit it returns log output from the requested byte offset, waiting up to 15 seconds for more output or exit. After a disconnect, find the session with `chat_processes` and attach using the same job ID and your last `next_offset`. The terminal lives for the job timeout, which is five minutes by default and up to 15 minutes. Its logs remain available after exit or restart until normal retention removes them. A service restart stops active sessions and records them as interrupted.
+
+Send each distinct terminal input with its own `request_id`. While the terminal is active, retry the full original text with the same ID until the cumulative `bytes_written` reaches its UTF-8 byte length. The server skips bytes it already accepted. Finish any partial input before sending a new input. A zero count means the buffer has accepted no bytes yet. Avoid placing credentials in input because it can appear in terminal output.
+
+Each project admits one queued or running operation. Use distinct isolated projects for parallel work. Use `chat_processes` and `chat_jobs` to track the job scopes. The managed terminal runs under the same local project policy as commands and builds. Native Windows operations and external Git or deployment actions use their existing local approval paths.
 
 For Go navigation, send a workspace-relative `path`, one-based `line` and `column` in UTF-16 code units, and a `mode`. Use the function declaration for call hierarchy and a declaration or usage for references. Locations are workspace-relative. A partial result can reflect excluded files or output limits. Call hierarchy covers static calls. Retrieve the structured JSON from the job log.
 

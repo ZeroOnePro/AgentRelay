@@ -4,6 +4,8 @@
   "source_projects": {},
   "read_only_projects": [],
   "npm_registry": false,
+  "local_dashboard_port": 0,
+  "tailnet_dashboard": null,
   "go_lsp_executable": "",
   "go_lsp_toolchain": "",
   "auth": {

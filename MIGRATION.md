@@ -13,7 +13,17 @@ Run the installer from the confirmed WSL checkout. It builds the Go server from 
 
 After an update, use existing job IDs to follow previous results. For a deliberate new execution, supply a fresh request ID.
 
+After activating a reviewed release with new MCP tools, refresh the ChatGPT app's tool discovery if it still shows the old catalog. Verify that it advertises `chat_processes` and `chat_terminal_attach` before using those tools. Existing open, input, resize and job calls still work through their existing names.
+
 The local dashboard is available at `http://127.0.0.1:8771/dashboard`. Enter a dedicated bearer or a valid AgentRelay OAuth access token. Select a project and a recent job to see its client, execution status, exit code and paginated log.
+
+For a token-free read-only dashboard on a trusted local PC, set `"local_dashboard_port": 8772` in the local configuration and open `http://127.0.0.1:8772/dashboard`. The separate loopback listener serves only the dashboard, and the MCP listener continues to require its configured authentication. Keep the dashboard port out of tunnel and reverse-proxy routes. The setting defaults to `0`, which disables the extra listener.
+
+## Open the dashboard from an iPhone on Tailscale
+
+Set the optional `tailnet_dashboard` configuration to a free `backend_port` on loopback, the exact Serve `https_host` including any nondefault port, and the allowed Tailscale `user_login`. Point a dedicated private HTTPS Tailscale Serve route at that backend. The backend checks the login supplied by Serve and only exposes read-only dashboard routes. Reserve a separate HTTPS port from existing MCP or Funnel routes.
+
+On iPhone, connect Tailscale using the configured account, open the dashboard HTTPS URL in Safari, and choose **Share → Add to Home Screen → Open as Web App**.
 
 ## Enable Go code navigation
 

@@ -15,6 +15,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
@@ -49,9 +50,10 @@ type Job struct {
 
 type JobPage struct {
 	Job
-	DurationMS *int64 `json:"duration_ms"`
-	Log        string `json:"log"`
-	NextOffset int64  `json:"next_offset"`
+	DurationMS    *int64 `json:"duration_ms"`
+	Log           string `json:"log"`
+	NextOffset    int64  `json:"next_offset"`
+	terminalReady bool
 }
 
 type WorkspaceStatus struct {
@@ -78,9 +80,11 @@ type Settings struct {
 }
 
 type operation struct {
-	job    Job
-	cancel context.CancelFunc
-	pidTTY *os.File
+	job           Job
+	cancel        context.CancelFunc
+	tty           *os.File
+	inputReceipts map[string]terminalInputReceipt
+	pendingInput  string
 }
 
 type Project struct {
@@ -530,8 +534,36 @@ func (m *Manager) start(p *Project, request, client string, settings Settings) (
 	return job, nil
 }
 
+func (p *Project) processes() ([]managedProcess, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.active == nil {
+		return []managedProcess{}, nil
+	}
+	var job Job
+	if err := readJSON(filepath.Join(p.state, p.active.job.ID+".job"), &job); err != nil {
+		return nil, err
+	}
+	if !active(job.Status) {
+		return []managedProcess{}, nil
+	}
+	return []managedProcess{{Job: job, TerminalReady: p.active.tty != nil}}, nil
+}
+
 func (p *Project) page(id string, offset int64, limit int) (JobPage, error) {
 	value, chunk, err := p.readJobPage(id, offset, limit)
+	// Leave incomplete UTF-8 at a page boundary for the next read. A
+	// short final chunk is complete even if the process emitted invalid bytes.
+	if limit >= utf8.UTFMax && len(chunk) > 0 && (len(chunk) == limit || active(value.Status)) {
+		end := len(chunk) - 1
+		for end > 0 && len(chunk)-end < utf8.UTFMax && !utf8.RuneStart(chunk[end]) {
+			end--
+		}
+		if !utf8.FullRune(chunk[end:]) {
+			chunk = chunk[:end]
+			value.NextOffset = offset + int64(end)
+		}
+	}
 	value.Log = strings.ToValidUTF8(string(chunk), "\uFFFD")
 	return value, err
 }
@@ -546,6 +578,7 @@ func (p *Project) readJobPage(id string, offset int64, limit int) (JobPage, []by
 	if err := readJSON(filepath.Join(p.state, id+".job"), &value.Job); err != nil {
 		return value, nil, err
 	}
+	value.terminalReady = p.active != nil && p.active.job.ID == id && p.active.tty != nil
 	if value.StartedAt != 0 && value.FinishedAt != 0 {
 		elapsed := max(int64((value.FinishedAt-value.StartedAt)*1000), 0)
 		value.DurationMS = &elapsed

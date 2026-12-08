@@ -212,7 +212,7 @@ func runSandbox(ctx context.Context, p *Project, op *operation, request sandboxR
 			fmt.Fprintln(output, err)
 			return "failed", nil
 		}
-		if err := unix.SetNonblock(int(master.Fd()), true); err != nil {
+		if err := controlTerminal(master, func(fd int) error { return unix.SetNonblock(fd, true) }); err != nil {
 			fmt.Fprintln(output, err)
 			return "failed", nil
 		}
@@ -228,7 +228,7 @@ func runSandbox(ctx context.Context, p *Project, op *operation, request sandboxR
 	if master != nil {
 		slave.Close()
 		p.mu.Lock()
-		op.pidTTY = master
+		op.tty = master
 		p.mu.Unlock()
 		go func() {
 			_, _ = io.Copy(output, master)
@@ -236,7 +236,7 @@ func runSandbox(ctx context.Context, p *Project, op *operation, request sandboxR
 		}()
 		defer func() {
 			p.mu.Lock()
-			op.pidTTY = nil
+			op.tty = nil
 			master.Close()
 			p.mu.Unlock()
 		}()
@@ -278,6 +278,10 @@ func runSandbox(ctx context.Context, p *Project, op *operation, request sandboxR
 	if !scopeGone(request.Job) {
 		stopScope(request.Job)
 		if !scopeGone(request.Job) {
+			if master != nil {
+				master.Close()
+				<-ready
+			}
 			return "cleanup_pending", nil
 		}
 	}
@@ -349,40 +353,100 @@ func terminalDimensions(rows, columns int) (*pty.Winsize, error) {
 	return &pty.Winsize{Rows: uint16(rows), Cols: uint16(columns)}, nil
 }
 
-func (m *Manager) terminal(p *Project, id, actor string, size *pty.Winsize, input string) (map[string]any, error) {
+// controlTerminal keeps the PTY in Go's poller. Calling File.Fd would
+// switch the descriptor to blocking mode, including during a resize.
+func controlTerminal(file *os.File, control func(int) error) error {
+	descriptor, err := file.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var controlErr error
+	if err := descriptor.Control(func(fd uintptr) { controlErr = control(int(fd)) }); err != nil {
+		return err
+	}
+	return controlErr
+}
+
+func (m *Manager) resizeTerminal(p *Project, id, actor string, size *pty.Winsize) (map[string]any, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.active == nil || p.active.job.ID != id || p.active.pidTTY == nil {
+	if p.active == nil || p.active.job.ID != id || p.active.tty == nil {
 		return nil, errors.New("job has no active PTY")
 	}
-	f := p.active.pidTTY
-	if size != nil {
-		if err := pty.Setsize(f, size); err != nil {
-			return nil, err
-		}
-		m.audit(p.name, actor, "terminal_resized", map[string]any{"job": id, "rows": size.Rows, "columns": size.Cols})
-		return map[string]any{"id": id, "rows": size.Rows, "columns": size.Cols}, nil
-	}
-	if len(input) == 0 || len(input) > 4096 || !validText([]byte(input)) {
-		return nil, errors.New("expected 1–4096 UTF-8 input bytes")
-	}
-	descriptor, err := f.SyscallConn()
-	if err != nil {
-		return nil, err
-	}
-	var count int
-	var writeErr error
-	if err := descriptor.Control(func(fd uintptr) {
-		count, writeErr = unix.Write(int(fd), []byte(input))
+	if err := controlTerminal(p.active.tty, func(fd int) error {
+		return unix.IoctlSetWinsize(fd, unix.TIOCSWINSZ, &unix.Winsize{Row: size.Rows, Col: size.Cols})
 	}); err != nil {
 		return nil, err
 	}
-	if errors.Is(writeErr, unix.EAGAIN) {
-		count, writeErr = 0, nil
+	m.audit(p.name, actor, "terminal_resized", map[string]any{"job": id, "rows": size.Rows, "columns": size.Cols})
+	return map[string]any{"id": id, "rows": size.Rows, "columns": size.Cols}, nil
+}
+
+type terminalInputReceipt struct {
+	digest string
+	bytes  int
+}
+
+type terminalInputResult struct {
+	ID           string `json:"id"`
+	BytesWritten int    `json:"bytes_written"`
+}
+
+func (m *Manager) inputTerminal(p *Project, id, actor, request, input string) (terminalInputResult, error) {
+	if request != "" && !requestPattern.MatchString(request) {
+		return terminalInputResult{}, errors.New("invalid terminal input request ID")
 	}
-	if writeErr != nil {
-		return nil, writeErr
+	if len(input) == 0 || len(input) > 4096 || !validText([]byte(input)) {
+		return terminalInputResult{}, errors.New("expected 1–4096 UTF-8 input bytes")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	op := p.active
+	if op == nil || op.job.ID != id || op.tty == nil {
+		return terminalInputResult{}, errors.New("job has no active PTY")
+	}
+	data := []byte(input)
+	var receipt terminalInputReceipt
+	if request != "" {
+		sha := digest(data)
+		previous, exists := op.inputReceipts[request]
+		if exists && sha != previous.digest {
+			return terminalInputResult{}, errors.New("terminal input request ID already used for different text")
+		}
+		if !exists && len(op.inputReceipts) >= 1024 {
+			return terminalInputResult{}, errors.New("terminal input request limit reached")
+		}
+		receipt = terminalInputReceipt{digest: sha, bytes: previous.bytes}
+		if receipt.bytes == len(data) {
+			return terminalInputResult{ID: id, BytesWritten: receipt.bytes}, nil
+		}
+	}
+	if op.pendingInput != "" && op.pendingInput != request {
+		return terminalInputResult{}, errors.New("retry the previous partially accepted terminal input first")
+	}
+	var count int
+	err := controlTerminal(op.tty, func(fd int) error {
+		var err error
+		count, err = unix.Write(fd, data[receipt.bytes:])
+		return err
+	})
+	if errors.Is(err, unix.EAGAIN) {
+		return terminalInputResult{ID: id, BytesWritten: receipt.bytes}, nil
+	}
+	if err != nil {
+		return terminalInputResult{}, err
+	}
+	receipt.bytes += count
+	if request != "" && count > 0 {
+		if op.inputReceipts == nil {
+			op.inputReceipts = make(map[string]terminalInputReceipt)
+		}
+		op.inputReceipts[request] = receipt
+		op.pendingInput = ""
+		if receipt.bytes < len(data) {
+			op.pendingInput = request
+		}
 	}
 	m.audit(p.name, actor, "terminal_input", map[string]any{"job": id, "bytes": count})
-	return map[string]any{"id": id, "bytes_written": count}, nil
+	return terminalInputResult{ID: id, BytesWritten: receipt.bytes}, nil
 }
