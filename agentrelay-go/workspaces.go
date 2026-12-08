@@ -98,7 +98,7 @@ type Project struct {
 }
 
 type Manager struct {
-	hostMu sync.Mutex
+	hostMu    sync.Mutex
 	config    Config
 	mu        sync.RWMutex
 	projects  map[string]*Project

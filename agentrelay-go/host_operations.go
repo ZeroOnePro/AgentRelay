@@ -1,252 +1,409 @@
 package main
 
 import (
- "bytes"
- "context"
- "crypto/sha256"
- "crypto/subtle"
- "encoding/hex"
- "encoding/json"
- "errors"
- "fmt"
- "io"
- "net/http"
- "os"
- "os/exec"
- "path/filepath"
- "sort"
- "strconv"
- "strings"
- "time"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
 
- "github.com/modelcontextprotocol/go-sdk/mcp"
- "golang.org/x/sys/unix"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/sys/unix"
 )
 
 type HostOperation struct {
- Argv []string `json:"argv"`
- Cwd string `json:"cwd"`
- Timeout int `json:"timeout_seconds"`
+	Argv    []string `json:"argv"`
+	Cwd     string   `json:"cwd"`
+	Timeout int      `json:"timeout_seconds"`
 }
 
 type HostOperationsConfig struct {
- TokenHash string `json:"operator_token_sha256"`
- Operations map[string]HostOperation `json:"operations"`
+	TokenHash  string                   `json:"operator_token_sha256"`
+	Operations map[string]HostOperation `json:"operations"`
 }
 
 func (c *HostOperationsConfig) validate(work, state string) error {
- decoded, err := hex.DecodeString(c.TokenHash)
- if err != nil || len(decoded) != 32 || len(c.Operations)==0 || len(c.Operations)>16 {
-  return errors.New("configure separate operator token hash and 1–16 fixed host operations")
- }
- for name, op := range c.Operations {
-  if !projectPattern.MatchString(name) || checkArgs(op.Argv)!=nil || len(op.Argv)>16 || op.Timeout<1 || op.Timeout>120 {
-   return errors.New("invalid host operation definition")
-  }
-  for _, arg := range op.Argv { if len(arg)>512 || !validText([]byte(arg)) { return errors.New("invalid host argument") } }
-  if !filepath.IsAbs(op.Argv[0]) || !filepath.IsAbs(op.Cwd) || !localToolPath(op.Argv[0],false) || !localToolPath(op.Cwd,true) {
-   return errors.New("host operation requires canonical trusted executable and directory")
-  }
-  for _, root := range []string{work,state} {
-   if within(op.Argv[0],root) || within(op.Cwd,root) || within(root,op.Cwd) {
-    return errors.New("host operation must be separate from managed files and state")
-   }
-  }
- }
- return nil
+	decoded, err := hex.DecodeString(c.TokenHash)
+	if err != nil || len(decoded) != 32 || len(c.Operations) == 0 || len(c.Operations) > 16 {
+		return errors.New("configure separate operator token hash and 1–16 fixed host operations")
+	}
+	for name, op := range c.Operations {
+		if !projectPattern.MatchString(name) || checkArgs(op.Argv) != nil || len(op.Argv) > 16 || op.Timeout < 1 || op.Timeout > 120 {
+			return errors.New("invalid host operation definition")
+		}
+		for _, arg := range op.Argv {
+			if len(arg) > 512 || !validText([]byte(arg)) {
+				return errors.New("invalid host argument")
+			}
+		}
+		if !filepath.IsAbs(op.Argv[0]) || !filepath.IsAbs(op.Cwd) || !localToolPath(op.Argv[0], false) || !localToolPath(op.Cwd, true) {
+			return errors.New("host operation requires canonical trusted executable and directory")
+		}
+		for _, root := range []string{work, state} {
+			if within(op.Argv[0], root) || within(op.Cwd, root) || within(root, op.Cwd) {
+				return errors.New("host operation must be separate from managed files and state")
+			}
+		}
+	}
+	return nil
 }
 
 type HostAction struct {
- HostOperation
- ID string `json:"id"`
- Request string `json:"request_id"`
- Operation string `json:"operation"`
- Client string `json:"client"`
- Reason string `json:"reason"`
- Digest string `json:"digest"`
- Status string `json:"status"`
- Created float64 `json:"created_at"`
- Decided float64 `json:"decided_at,omitempty"`
- Finished float64 `json:"finished_at,omitempty"`
- ExitCode *int `json:"exit_code,omitempty"`
- Output string `json:"output,omitempty"`
+	HostOperation
+	ID        string  `json:"id"`
+	Request   string  `json:"request_id"`
+	Operation string  `json:"operation"`
+	Client    string  `json:"client"`
+	Reason    string  `json:"reason"`
+	Digest    string  `json:"digest"`
+	Status    string  `json:"status"`
+	Created   float64 `json:"created_at"`
+	Decided   float64 `json:"decided_at,omitempty"`
+	Finished  float64 `json:"finished_at,omitempty"`
+	ExitCode  *int    `json:"exit_code,omitempty"`
+	Output    string  `json:"output,omitempty"`
 }
 
-func (m *Manager) hostDir() string { return filepath.Join(m.config.State,".host-operations") }
-func (m *Manager) hostPath(id string) string { return filepath.Join(m.hostDir(),id+".json") }
-func (m *Manager) hostRead(id string) (HostAction,error) {
- var a HostAction
- if !idPattern.MatchString(id) { return a,errors.New("unknown operation request") }
- err:=readJSON(m.hostPath(id),&a)
- if err!=nil || a.ID!=id { return HostAction{},errors.New("unknown operation request") }
- return a,nil
+func (m *Manager) hostDir() string           { return filepath.Join(m.config.State, ".host-operations") }
+func (m *Manager) hostPath(id string) string { return filepath.Join(m.hostDir(), id+".json") }
+func (m *Manager) hostRead(id string) (HostAction, error) {
+	var a HostAction
+	if !idPattern.MatchString(id) {
+		return a, errors.New("unknown operation request")
+	}
+	err := readJSON(m.hostPath(id), &a)
+	if err != nil || a.ID != id {
+		return HostAction{}, errors.New("unknown operation request")
+	}
+	return a, nil
 }
-func (m *Manager) hostList() ([]HostAction,error) {
- rows:=[]HostAction{}
- files,err:=os.ReadDir(m.hostDir())
- if err!=nil { return rows,err }
- for _, f:=range files {
-  id,ok:=strings.CutSuffix(f.Name(),".json")
-  if !ok || !idPattern.MatchString(id) || !f.Type().IsRegular() {continue}
-  a,err:=m.hostRead(id);if err!=nil{return rows,err};rows=append(rows,a)
- }
- sort.Slice(rows,func(i,j int)bool{return rows[i].Created>rows[j].Created})
- return rows,nil
+func (m *Manager) hostList() ([]HostAction, error) {
+	rows := []HostAction{}
+	files, err := os.ReadDir(m.hostDir())
+	if err != nil {
+		return rows, err
+	}
+	for _, f := range files {
+		id, ok := strings.CutSuffix(f.Name(), ".json")
+		if !ok || !idPattern.MatchString(id) || !f.Type().IsRegular() {
+			continue
+		}
+		a, err := m.hostRead(id)
+		if err != nil {
+			return rows, err
+		}
+		rows = append(rows, a)
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Created > rows[j].Created })
+	return rows, nil
 }
 func (m *Manager) recoverHostOperations() error {
- if m.config.HostOperations==nil {
-  if _,err:=os.Lstat(m.hostDir());errors.Is(err,os.ErrNotExist){return nil}
- }
- if err:=privateDir(m.hostDir());err!=nil{return err}
- rows,err:=m.hostList();if err!=nil{return err}
- for _,a:=range rows {
-  if a.Status!="running" && a.Status!="cleanup_pending" {continue}
-  if !scopeGone(a.ID){stopScope(a.ID);if !scopeGone(a.ID){return errors.New("host operation scope still active")}}
-  a.Status="interrupted";a.Finished=timestamp()
-  if err:=writeJSON(m.hostPath(a.ID),a);err!=nil{return err}
- }
- return nil
+	if m.config.HostOperations == nil {
+		if _, err := os.Lstat(m.hostDir()); errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+	}
+	if err := privateDir(m.hostDir()); err != nil {
+		return err
+	}
+	rows, err := m.hostList()
+	if err != nil {
+		return err
+	}
+	for _, a := range rows {
+		if a.Status != "running" && a.Status != "cleanup_pending" {
+			continue
+		}
+		if !scopeGone(a.ID) {
+			stopScope(a.ID)
+			if !scopeGone(a.ID) {
+				return errors.New("host operation scope still active")
+			}
+		}
+		a.Status = "interrupted"
+		a.Finished = timestamp()
+		if err := writeJSON(m.hostPath(a.ID), a); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func hostDigest(op HostOperation,name,request,client,reason string) string {
- data,_:=json.Marshal([]any{op,name,request,client,reason})
- return digest(data)
+func hostDigest(op HostOperation, name, request, client, reason string) string {
+	data, _ := json.Marshal([]any{op, name, request, client, reason})
+	return digest(data)
 }
-func (m *Manager) hostRequest(name,request,client,reason string)(HostAction,error){
- var zero HostAction
- cfg:=m.config.HostOperations
- if cfg==nil || client=="" {return zero,errors.New("host operations disabled")}
- op,ok:=cfg.Operations[name]
- if !ok || !requestPattern.MatchString(request) || strings.TrimSpace(reason)=="" || len(reason)>1000 || !validText([]byte(reason)) {
-  return zero,errors.New("invalid named operation request")
- }
- hash:=hostDigest(op,name,request,client,reason)
- m.hostMu.Lock();defer m.hostMu.Unlock()
- rows,err:=m.hostList();if err!=nil{return zero,err}
- for _,a:=range rows{
-  if a.Client==client && a.Request==request {
-   if a.Digest!=hash{return zero,errors.New("request ID already used for different inputs")}
-   return a,nil
-  }
- }
- // Do not discard retained decisions or silently reuse an old request ID.
- if len(rows)>=128{return zero,errors.New("host operation history full; local review required")}
- a:=HostAction{HostOperation:op,ID:newID(),Request:request,Operation:name,Client:client,Reason:reason,Digest:hash,Status:"pending",Created:timestamp()}
- if err:=writeJSON(m.hostPath(a.ID),a);err!=nil{return zero,err}
- m.audit("",client,"host_requested",map[string]any{"id":a.ID,"operation":name,"digest":hash})
- return a,nil
+func (m *Manager) hostRequest(name, request, client, reason string) (HostAction, error) {
+	var zero HostAction
+	cfg := m.config.HostOperations
+	if cfg == nil || client == "" {
+		return zero, errors.New("host operations disabled")
+	}
+	op, ok := cfg.Operations[name]
+	if !ok || !requestPattern.MatchString(request) || strings.TrimSpace(reason) == "" || len(reason) > 1000 || !validText([]byte(reason)) {
+		return zero, errors.New("invalid named operation request")
+	}
+	hash := hostDigest(op, name, request, client, reason)
+	m.hostMu.Lock()
+	defer m.hostMu.Unlock()
+	rows, err := m.hostList()
+	if err != nil {
+		return zero, err
+	}
+	for _, a := range rows {
+		if a.Client == client && a.Request == request {
+			if a.Digest != hash {
+				return zero, errors.New("request ID already used for different inputs")
+			}
+			return a, nil
+		}
+	}
+	// Do not discard retained decisions or silently reuse an old request ID.
+	if len(rows) >= 128 {
+		return zero, errors.New("host operation history full; local review required")
+	}
+	a := HostAction{HostOperation: op, ID: newID(), Request: request, Operation: name, Client: client, Reason: reason, Digest: hash, Status: "pending", Created: timestamp()}
+	if err := writeJSON(m.hostPath(a.ID), a); err != nil {
+		return zero, err
+	}
+	m.audit("", client, "host_requested", map[string]any{"id": a.ID, "operation": name, "digest": hash})
+	return a, nil
 }
-func (m *Manager) hostGet(id,client string)(HostAction,error){
- m.hostMu.Lock();defer m.hostMu.Unlock()
- a,err:=m.hostRead(id)
- if m.config.HostOperations==nil || err!=nil || a.Client!=client || client=="" {return HostAction{},errors.New("unknown operation request")}
- return a,nil
+func (m *Manager) hostGet(id, client string) (HostAction, error) {
+	m.hostMu.Lock()
+	defer m.hostMu.Unlock()
+	a, err := m.hostRead(id)
+	if m.config.HostOperations == nil || err != nil || a.Client != client || client == "" {
+		return HostAction{}, errors.New("unknown operation request")
+	}
+	return a, nil
 }
-func (m *Manager) hostDecide(id,hash string,approve bool)(HostAction,error){
- m.mu.RLock();defer m.mu.RUnlock()
- m.hostMu.Lock();defer m.hostMu.Unlock()
- a,err:=m.hostRead(id)
- if m.config.HostOperations==nil || err!=nil || a.Status!="pending" || a.Digest!=hash || m.lifetime.Err()!=nil {return HostAction{},errors.New("request is unavailable or changed")}
- var guard *os.File
- if approve {
-  current,ok:=m.config.HostOperations.Operations[a.Operation]
-  if !ok || hostDigest(a.HostOperation,a.Operation,a.Request,a.Client,a.Reason)!=a.Digest || hostDigest(current,a.Operation,a.Request,a.Client,a.Reason)!=a.Digest ||
-   m.config.HostOperations.validate(m.config.Workspace,m.config.State)!=nil {
-   return HostAction{},errors.New("operation definition changed; request again")
-  }
-  rows,err:=m.hostList();if err!=nil{return HostAction{},err}
-  for _,row:=range rows{if row.Status=="running" || row.Status=="cleanup_pending"{return HostAction{},errors.New("another host operation is running or needs cleanup")}}
-  guard,err=os.OpenFile(filepath.Join(m.config.State,"upgrade.lock"),os.O_CREATE|os.O_RDWR,0600)
-  if err!=nil{return HostAction{},err}
-  if err:=unix.Flock(int(guard.Fd()),unix.LOCK_SH|unix.LOCK_NB);err!=nil{guard.Close();return HostAction{},errors.New("AgentRelay is draining for an upgrade")}
- }
- a.Decided=timestamp();a.Status="denied"
- if approve {a.Status="running"} else {a.Finished=a.Decided}
- if err:=writeJSON(m.hostPath(a.ID),a);err!=nil{if guard!=nil{guard.Close()};return HostAction{},err}
- m.audit("","operator","host_decided",map[string]any{"id":id,"approve":approve,"digest":hash})
- if approve {m.jobs.Add(1);go m.runHost(a,guard)}
- return a,nil
-}
-
-type hostOutput struct { buffer bytes.Buffer; truncated bool }
-func (b *hostOutput) Write(p []byte)(int,error){
- n:=min(len(p),max(0,32*1024-b.buffer.Len()))
- _,_=b.buffer.Write(p[:n]);if n<len(p){b.truncated=true};return len(p),nil
-}
-func (m *Manager) runHost(a HostAction,guard *os.File) {
- defer m.jobs.Done()
- defer guard.Close()
- ctx,cancel:=context.WithTimeout(m.lifetime,time.Duration(a.Timeout)*time.Second);defer cancel()
- // Fixed locally configured argv only. Separate user scope bounds and reaps descendants.
- args:=[]string{"--user","--scope","--quiet","--unit="+scopeUnit(a.ID),"--property=TasksMax=128","--property=RuntimeMaxSec="+strconv.Itoa(a.Timeout+5),"--"}
- args=append(args,a.Argv...)
- cmd:=exec.CommandContext(ctx,"/usr/bin/systemd-run",args...)
- cmd.Dir=a.Cwd
- cmd.Env=append(hostEnv(),"HOME="+os.Getenv("HOME"))
- cmd.WaitDelay=time.Second
- var out hostOutput
- cmd.Stdout=&out;cmd.Stderr=&out
- err:=cmd.Run()
- if !scopeGone(a.ID){stopScope(a.ID)}
- code:=0
- a.Status="succeeded"
- if err!=nil {code=1;a.Status="failed";var failure *exec.ExitError;if errors.As(err,&failure){code=failure.ExitCode()}}
- if ctx.Err()!=nil{a.Status=contextStatus(ctx);if code==0{code=1}}
- if !scopeGone(a.ID){a.Status="cleanup_pending"}
- a.ExitCode=&code;a.Finished=timestamp()
- a.Output=strings.ToValidUTF8(out.buffer.String(),"�")
- if out.truncated {a.Output+="\n[output truncated]"}
- if err!=nil {a.Output+="\n"+err.Error()}
- m.hostMu.Lock();defer m.hostMu.Unlock()
- if err:=writeJSON(m.hostPath(a.ID),a);err!=nil {
-  m.audit("","operator","host_record_failed",map[string]any{"id":a.ID})
-  return
- }
- m.audit("",a.Client,"host_finished",map[string]any{"id":a.ID,"status":a.Status,"exit_code":code})
-}
-
-func registerHostTools(s *mcp.Server,m *Manager){
- if m.config.HostOperations==nil{return}
- register(s,"chat_host_operations","List fixed locally configured host operations. No arbitrary arguments or approval.",func(ctx context.Context,_ struct{})(map[string]HostOperation,error){
-  if actor(ctx)==""{return nil,errors.New("authentication required")};return m.config.HostOperations.Operations,nil
- })
- register(s,"chat_host_request","Request a fixed host operation for explicit operator approval in AgentRelay dashboard. Reuse request ID on retries.",func(ctx context.Context,a struct{Operation string `json:"operation"`;Request string `json:"request_id"`;Reason string `json:"reason"`})(HostAction,error){
-  return m.hostRequest(a.Operation,a.Request,actor(ctx),a.Reason)
- })
- register(s,"chat_host_get","Read your host action. Wait 0–15 seconds for approval and execution result; repeat using the same ID during active chat.",func(ctx context.Context,a struct{ID string `json:"id"`;Wait int `json:"wait_seconds,omitempty"`})(HostAction,error){
-  return waitUntil(ctx,a.Wait,func()(HostAction,bool,error){v,err:=m.hostGet(a.ID,actor(ctx));return v,v.Status=="pending"||v.Status=="running",err})
- })
+func (m *Manager) hostDecide(id, hash string, approve bool) (HostAction, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	m.hostMu.Lock()
+	defer m.hostMu.Unlock()
+	a, err := m.hostRead(id)
+	if m.config.HostOperations == nil || err != nil || a.Status != "pending" || a.Digest != hash || m.lifetime.Err() != nil {
+		return HostAction{}, errors.New("request is unavailable or changed")
+	}
+	var guard *os.File
+	if approve {
+		current, ok := m.config.HostOperations.Operations[a.Operation]
+		if !ok || hostDigest(a.HostOperation, a.Operation, a.Request, a.Client, a.Reason) != a.Digest || hostDigest(current, a.Operation, a.Request, a.Client, a.Reason) != a.Digest ||
+			m.config.HostOperations.validate(m.config.Workspace, m.config.State) != nil {
+			return HostAction{}, errors.New("operation definition changed; request again")
+		}
+		rows, err := m.hostList()
+		if err != nil {
+			return HostAction{}, err
+		}
+		for _, row := range rows {
+			if row.Status == "running" || row.Status == "cleanup_pending" {
+				return HostAction{}, errors.New("another host operation is running or needs cleanup")
+			}
+		}
+		guard, err = os.OpenFile(filepath.Join(m.config.State, "upgrade.lock"), os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			return HostAction{}, err
+		}
+		if err := unix.Flock(int(guard.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+			guard.Close()
+			return HostAction{}, errors.New("AgentRelay is draining for an upgrade")
+		}
+	}
+	a.Decided = timestamp()
+	a.Status = "denied"
+	if approve {
+		a.Status = "running"
+	} else {
+		a.Finished = a.Decided
+	}
+	if err := writeJSON(m.hostPath(a.ID), a); err != nil {
+		if guard != nil {
+			guard.Close()
+		}
+		return HostAction{}, err
+	}
+	m.audit("", "operator", "host_decided", map[string]any{"id": id, "approve": approve, "digest": hash})
+	if approve {
+		m.jobs.Add(1)
+		go m.runHost(a, guard)
+	}
+	return a, nil
 }
 
-func hostDashboard(w http.ResponseWriter,r *http.Request,m *Manager,origin string){
- dashboardCSP(w)
- if m==nil || crossSiteDashboardRequest(r) {http.NotFound(w,r);return}
- cfg:=m.config.HostOperations
- if r.URL.EscapedPath()=="/dashboard/host-enabled" && r.Method==http.MethodGet {
-  sendJSON(w,map[string]bool{"enabled":cfg!=nil});return
- }
- if cfg==nil || crossSiteDashboardRequest(r) || r.URL.RawQuery!="" || r.URL.ForceQuery {http.NotFound(w,r);return}
- headers:=r.Header.Values("X-AgentRelay-Operator")
- expected,_:=hex.DecodeString(cfg.TokenHash)
- if len(headers)!=1 || !bearerPattern.MatchString(headers[0]){http.Error(w,"Operator authentication required",401);return}
- hash:=sha256.Sum256([]byte(headers[0]))
- if subtle.ConstantTimeCompare(expected,hash[:])!=1{http.Error(w,"Operator authentication required",401);return}
- switch r.URL.EscapedPath(){
- case "/dashboard/host-actions":
-  if r.Method!=http.MethodGet {http.NotFound(w,r);return}
-  m.hostMu.Lock();rows,err:=m.hostList();m.hostMu.Unlock()
-  if err!=nil{http.Error(w,"History unavailable",500);return}
-  // Pending and recent results; cap response size without discarding history.
-  sort.SliceStable(rows,func(i,j int)bool{return rows[i].Status=="pending" && rows[j].Status!="pending"})
-  sendJSON(w,map[string]any{"actions":rows[:min(len(rows),32)]})
- case "/dashboard/host-decision":
-  origins:=r.Header.Values("Origin")
-  if r.Method!=http.MethodPost || len(origins)!=1 || origins[0]!=origin || r.Header.Get("Content-Type")!="application/json" {http.Error(w,"Decision origin or method rejected",403);return}
-  var decision struct{ID string `json:"id"`;Digest string `json:"digest"`;Approve *bool `json:"approve"`}
-  decoder:=json.NewDecoder(http.MaxBytesReader(w,r.Body,2048));decoder.DisallowUnknownFields()
-  if decoder.Decode(&decision)!=nil || decision.Approve==nil || decoder.Decode(new(any))!=io.EOF {http.Error(w,"Invalid decision",400);return}
-  value,err:=m.hostDecide(decision.ID,decision.Digest,*decision.Approve)
-  if err!=nil{http.Error(w,fmt.Sprint(err),409);return};sendJSON(w,value)
- default:http.NotFound(w,r)
- }
+type hostOutput struct {
+	buffer    bytes.Buffer
+	truncated bool
+}
+
+func (b *hostOutput) Write(p []byte) (int, error) {
+	n := min(len(p), max(0, 32*1024-b.buffer.Len()))
+	_, _ = b.buffer.Write(p[:n])
+	if n < len(p) {
+		b.truncated = true
+	}
+	return len(p), nil
+}
+func (m *Manager) runHost(a HostAction, guard *os.File) {
+	defer m.jobs.Done()
+	defer guard.Close()
+	ctx, cancel := context.WithTimeout(m.lifetime, time.Duration(a.Timeout)*time.Second)
+	defer cancel()
+	// Fixed locally configured argv only. Separate user scope bounds and reaps descendants.
+	args := []string{"--user", "--scope", "--quiet", "--unit=" + scopeUnit(a.ID), "--property=TasksMax=128", "--property=RuntimeMaxSec=" + strconv.Itoa(a.Timeout+5), "--"}
+	args = append(args, a.Argv...)
+	cmd := exec.CommandContext(ctx, "/usr/bin/systemd-run", args...)
+	cmd.Dir = a.Cwd
+	cmd.Env = append(hostEnv(), "HOME="+os.Getenv("HOME"))
+	cmd.WaitDelay = time.Second
+	var out hostOutput
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	err := cmd.Run()
+	if !scopeGone(a.ID) {
+		stopScope(a.ID)
+	}
+	code := 0
+	a.Status = "succeeded"
+	if err != nil {
+		code = 1
+		a.Status = "failed"
+		var failure *exec.ExitError
+		if errors.As(err, &failure) {
+			code = failure.ExitCode()
+		}
+	}
+	if ctx.Err() != nil {
+		a.Status = contextStatus(ctx)
+		if code == 0 {
+			code = 1
+		}
+	}
+	if !scopeGone(a.ID) {
+		a.Status = "cleanup_pending"
+	}
+	a.ExitCode = &code
+	a.Finished = timestamp()
+	a.Output = strings.ToValidUTF8(out.buffer.String(), "�")
+	if out.truncated {
+		a.Output += "\n[output truncated]"
+	}
+	if err != nil {
+		a.Output += "\n" + err.Error()
+	}
+	m.hostMu.Lock()
+	defer m.hostMu.Unlock()
+	if err := writeJSON(m.hostPath(a.ID), a); err != nil {
+		m.audit("", "operator", "host_record_failed", map[string]any{"id": a.ID})
+		return
+	}
+	m.audit("", a.Client, "host_finished", map[string]any{"id": a.ID, "status": a.Status, "exit_code": code})
+}
+
+func registerHostTools(s *mcp.Server, m *Manager) {
+	if m.config.HostOperations == nil {
+		return
+	}
+	register(s, "chat_host_operations", "List fixed locally configured host operations. No arbitrary arguments or approval.", func(ctx context.Context, _ struct{}) (map[string]HostOperation, error) {
+		if actor(ctx) == "" {
+			return nil, errors.New("authentication required")
+		}
+		return m.config.HostOperations.Operations, nil
+	})
+	register(s, "chat_host_request", "Request a fixed host operation for explicit operator approval in AgentRelay dashboard. Reuse request ID on retries.", func(ctx context.Context, a struct {
+		Operation string `json:"operation"`
+		Request   string `json:"request_id"`
+		Reason    string `json:"reason"`
+	}) (HostAction, error) { return m.hostRequest(a.Operation, a.Request, actor(ctx), a.Reason) })
+	register(s, "chat_host_get", "Read your host action. Wait 0–15 seconds for approval and execution result; repeat using the same ID during active chat.", func(ctx context.Context, a struct {
+		ID   string `json:"id"`
+		Wait int    `json:"wait_seconds,omitempty"`
+	}) (HostAction, error) { return waitUntil(ctx, a.Wait, func() (HostAction, bool, error) {
+		v, err := m.hostGet(a.ID, actor(ctx))
+		return v, v.Status == "pending" || v.Status == "running", err
+	}) })
+}
+
+func hostDashboard(w http.ResponseWriter, r *http.Request, m *Manager, origin string) {
+	dashboardCSP(w)
+	if m == nil || crossSiteDashboardRequest(r) {
+		http.NotFound(w, r)
+		return
+	}
+	cfg := m.config.HostOperations
+	if r.URL.EscapedPath() == "/dashboard/host-enabled" && r.Method == http.MethodGet {
+		sendJSON(w, map[string]bool{"enabled": cfg != nil})
+		return
+	}
+	if cfg == nil || crossSiteDashboardRequest(r) || r.URL.RawQuery != "" || r.URL.ForceQuery {
+		http.NotFound(w, r)
+		return
+	}
+	headers := r.Header.Values("X-AgentRelay-Operator")
+	expected, _ := hex.DecodeString(cfg.TokenHash)
+	if len(headers) != 1 || !bearerPattern.MatchString(headers[0]) {
+		http.Error(w, "Operator authentication required", 401)
+		return
+	}
+	hash := sha256.Sum256([]byte(headers[0]))
+	if subtle.ConstantTimeCompare(expected, hash[:]) != 1 {
+		http.Error(w, "Operator authentication required", 401)
+		return
+	}
+	switch r.URL.EscapedPath() {
+	case "/dashboard/host-actions":
+		if r.Method != http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		m.hostMu.Lock()
+		rows, err := m.hostList()
+		m.hostMu.Unlock()
+		if err != nil {
+			http.Error(w, "History unavailable", 500)
+			return
+		}
+		// Pending and recent results; cap response size without discarding history.
+		sort.SliceStable(rows, func(i, j int) bool { return rows[i].Status == "pending" && rows[j].Status != "pending" })
+		sendJSON(w, map[string]any{"actions": rows[:min(len(rows), 32)]})
+	case "/dashboard/host-decision":
+		origins := r.Header.Values("Origin")
+		if r.Method != http.MethodPost || len(origins) != 1 || origins[0] != origin || r.Header.Get("Content-Type") != "application/json" {
+			http.Error(w, "Decision origin or method rejected", 403)
+			return
+		}
+		var decision struct {
+			ID      string `json:"id"`
+			Digest  string `json:"digest"`
+			Approve *bool  `json:"approve"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&decision) != nil || decision.Approve == nil || decoder.Decode(new(any)) != io.EOF {
+			http.Error(w, "Invalid decision", 400)
+			return
+		}
+		value, err := m.hostDecide(decision.ID, decision.Digest, *decision.Approve)
+		if err != nil {
+			http.Error(w, fmt.Sprint(err), 409)
+			return
+		}
+		sendJSON(w, value)
+	default:
+		http.NotFound(w, r)
+	}
 }

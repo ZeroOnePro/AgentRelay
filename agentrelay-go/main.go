@@ -27,7 +27,7 @@ var (
 )
 
 type Config struct {
-	HostOperations *HostOperationsConfig `json:"host_operations,omitempty"`
+	HostOperations     *HostOperationsConfig   `json:"host_operations,omitempty"`
 	Workspace          string                  `json:"workspace"`
 	State              string                  `json:"state"`
 	Sources            map[string]string       `json:"source_projects"`
