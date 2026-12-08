@@ -32,3 +32,5 @@ Start with `chat_workspace` for known work, then use the latest checkpoint revis
 Diagnostic summaries identify TAP counts and common Go, Rust/Cargo, pytest, Python unittest and Gradle failure lines. Summaries are bounded hints, not a replacement for the command exit status or test evidence. They do not infer a test pass from absent failure lines.
 
 Optional host tools: `chat_host_operations` lists locally approved operation definitions, `chat_host_request` submits one named operation with a unique request ID and reason, and `chat_host_get` reads the requesting identity's persisted result with optional 0–15 second wait. Approval is performed only in the private dashboard. Reuse the request ID on retry. The wait can continue an active chat; it cannot wake an ended conversation.
+
+A host request may return `running` immediately when the operator has previously granted the exact eligible service-status operation to that connector. Use `chat_host_get` as usual. There is no MCP tool to create or revoke persistent approvals; the private owner dashboard is the only permission management path.
