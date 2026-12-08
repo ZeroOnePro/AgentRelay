@@ -939,8 +939,11 @@ func verifyHostApproval(t *testing.T, r, peer *relayTest, mcpBase, dashboardBase
 	r.call("chat_host_get",map[string]any{"id":a.ID,"wait_seconds":15},&retry,false)
 	if retry.Status!="succeeded" || retry.ExitCode==nil || *retry.ExitCode!=0 || !strings.Contains(retry.Output,"HOST_APPROVED_OK"){t.Fatalf("host result: %+v",retry)}
 	decision(dashboardBase,operatorToken,dashboardBase,a.Digest,true,409)
+	a = HostAction{}
 	r.call("chat_host_request",map[string]any{"operation":"fixture-status","request_id":"host-deny","reason":"denied fixture"},&a,false)
+	if a.Status!="pending" || a.ExitCode!=nil || a.Output!="" {t.Fatalf("new request was not pending: %+v",a)}
 	decision(dashboardBase,operatorToken,dashboardBase,a.Digest,false,200)
-	r.call("chat_host_get",map[string]any{"id":a.ID},&retry,false)
-	if retry.Status!="denied" || retry.ExitCode!=nil {t.Fatalf("denied request executed: %+v",retry)}
+	var denied HostAction
+	r.call("chat_host_get",map[string]any{"id":a.ID},&denied,false)
+	if denied.ID!=a.ID || denied.Status!="denied" || denied.ExitCode!=nil || denied.Output!="" || denied.Finished==0 {t.Fatalf("denied request executed: %+v",denied)}
 }
