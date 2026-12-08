@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -200,7 +202,7 @@ func actor(ctx context.Context) string {
 	return name
 }
 
-//go:embed dashboard.html dashboard.css dashboard.js
+//go:embed dashboard.html dashboard.css dashboard.js dashboard.webmanifest dashboard-icon-180.png dashboard-icon-192.png dashboard-icon-512.png
 var dashboardFiles embed.FS
 
 func gateway(manager *Manager, auth *verifier, mcpOnly bool) http.Handler {
@@ -212,9 +214,7 @@ func gateway(manager *Manager, auth *verifier, mcpOnly bool) http.Handler {
 			Stateless: true, JSONResponse: true, DisableLocalhostProtection: len(auth.hosts) > len(auth.local),
 		})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Referrer-Policy", "no-referrer")
+		responseHeaders(w)
 		host := strings.ToLower(r.Host)
 		if !slices.Contains(auth.hosts, host) {
 			http.Error(w, "Host rejected", http.StatusForbidden)
@@ -254,6 +254,53 @@ func gateway(manager *Manager, auth *verifier, mcpOnly bool) http.Handler {
 			dashboard(w, r, manager, auth)
 		}
 	})
+}
+
+func responseHeaders(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+}
+
+// This handler is attached only to a separate TCP listener bound to 127.0.0.1.
+func localDashboardGateway(manager *Manager, port int) http.Handler {
+	ipHost, nameHost := fmt.Sprintf("127.0.0.1:%d", port), fmt.Sprintf("localhost:%d", port)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		responseHeaders(w)
+		host := strings.ToLower(r.Host)
+		peer, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil || !net.ParseIP(peer).IsLoopback() || (host != ipHost && host != nameHost) ||
+			r.Header.Get("Forwarded") != "" || r.Header.Get("X-Forwarded-For") != "" ||
+			r.Header.Get("X-Forwarded-Host") != "" || r.Header.Get("X-Forwarded-Proto") != "" {
+			http.Error(w, "Local dashboard access rejected", http.StatusForbidden)
+			return
+		}
+		origins := r.Header.Values("Origin")
+		if len(origins) > 1 || (len(origins) == 1 && origins[0] != "http://"+host) {
+			http.Error(w, "Origin rejected", http.StatusForbidden)
+			return
+		}
+		if r.Method != http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		path := r.URL.EscapedPath()
+		if crossSiteDashboardRequest(r) {
+			http.Error(w, "Cross-origin dashboard access rejected", http.StatusForbidden)
+			return
+		}
+		if path == "/" {
+			http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
+			return
+		}
+		serveDashboard(w, r, manager, dashboardLocal)
+	})
+}
+
+func crossSiteDashboardRequest(r *http.Request) bool {
+	site := r.Header.Get("Sec-Fetch-Site")
+	path := r.URL.EscapedPath()
+	return path != "/" && path != "/dashboard" && site != "" && site != "none" && site != "same-origin"
 }
 
 func sendJSON(w http.ResponseWriter, result any) {
@@ -299,20 +346,49 @@ func dashboardJobLog(w http.ResponseWriter, r *http.Request, manager *Manager) {
 }
 
 func dashboard(w http.ResponseWriter, r *http.Request, manager *Manager, auth *verifier) {
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 	path := r.URL.EscapedPath()
 	if (path == "/dashboard/state" || path == "/dashboard/job") && auth.authenticate(r) == "" {
+		dashboardCSP(w)
 		auth.unauthorized(w)
 		return
 	}
+	serveDashboard(w, r, manager, dashboardAuthenticated)
+}
+
+func dashboardCSP(w http.ResponseWriter) {
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+}
+
+type dashboardAccess string
+
+const (
+	dashboardAuthenticated dashboardAccess = ""
+	dashboardLocal         dashboardAccess = "local"
+	dashboardTailnet       dashboardAccess = "tailnet"
+)
+
+func serveDashboard(w http.ResponseWriter, r *http.Request, manager *Manager, access dashboardAccess) {
+	dashboardCSP(w)
+	if access == dashboardTailnet {
+		w.Header().Set("Content-Security-Policy", w.Header().Get("Content-Security-Policy")+"; manifest-src 'self'; img-src 'self'")
+	}
 	var file, content string
-	switch path {
+	switch r.URL.EscapedPath() {
 	case "/dashboard":
 		file, content = "dashboard.html", "text/html; charset=utf-8"
 	case "/dashboard.js":
 		file, content = "dashboard.js", "text/javascript; charset=utf-8"
 	case "/dashboard.css":
 		file, content = "dashboard.css", "text/css; charset=utf-8"
+	case "/dashboard.webmanifest", "/dashboard-icon-180.png", "/dashboard-icon-192.png", "/dashboard-icon-512.png":
+		if access != dashboardTailnet {
+			http.NotFound(w, r)
+			return
+		}
+		file, content = strings.TrimPrefix(r.URL.EscapedPath(), "/"), "image/png"
+		if file == "dashboard.webmanifest" {
+			content = "application/manifest+json"
+		}
 	case "/dashboard/job":
 		dashboardJobLog(w, r, manager)
 		return
@@ -337,6 +413,22 @@ func dashboard(w http.ResponseWriter, r *http.Request, manager *Manager, auth *v
 		return
 	}
 	data, _ := dashboardFiles.ReadFile(file)
+	if file == "dashboard.html" {
+		if access != dashboardAuthenticated {
+			data = bytes.Replace(data, []byte("<body>"), []byte("<body data-"+string(access)+"-dashboard>"), 1)
+			data = bytes.Replace(data, []byte(`<form id="connect">`), []byte(`<form id="connect" hidden>`), 1)
+			if access == dashboardTailnet {
+				const install = `<link rel="manifest" href="/dashboard.webmanifest">
+<link rel="apple-touch-icon" href="/dashboard-icon-180.png">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+</head>`
+				data = bytes.Replace(data, []byte("</head>"), []byte(install), 1)
+			}
+		} else if port := manager.config.LocalDashboardPort; port != 0 {
+			link := fmt.Sprintf(`<p><a href="http://127.0.0.1:%d/dashboard">이 PC의 대시보드 열기</a></p>`, port)
+			data = bytes.Replace(data, []byte("</form>"), []byte("</form>"+link), 1)
+		}
+	}
 	w.Header().Set("Content-Type", content)
 	_, _ = w.Write(data)
 }

@@ -1,19 +1,76 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>AgentRelay</title><link rel="stylesheet" href="/dashboard.css">
-<script src="/dashboard.js" defer></script></head><body><main>
-<h1>AgentRelay</h1>
-<form id="connect"><label for="token">Access token</label>
-<div class="controls"><input id="token" type="password" required autocomplete="off">
-<button type="submit">Connect</button></div></form>
-<p id="state" role="status" aria-live="polite"></p>
-<section id="workspace" hidden><div class="controls">
-<label for="project">Project</label><select id="project"></select><button id="refresh">Refresh</button>
-</div><p id="policy"></p><h2>Recent jobs</h2><ul id="jobs"></ul>
-<section id="job-details" aria-labelledby="job-title" hidden>
-<h3 id="job-title" tabindex="-1"></h3><p id="job-summary"></p>
-<pre id="job-output" aria-label="Job log" tabindex="0"></pre>
-<p id="job-message" role="status"></p>
-<button id="more-log" type="button" hidden>Load more</button>
-</section>
-<h2>Checkpoint</h2><pre id="checkpoint"></pre></section></main></body></html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b1120">
+  <title>AgentRelay</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span>AgentRelay</div>
+      <span class="access-mode local-mode"><span aria-hidden="true"></span>이 PC · 읽기 전용</span>
+      <span class="access-mode tailnet-mode"><span aria-hidden="true"></span>Tailscale · 읽기 전용</span>
+    </div>
+  </header>
+  <main class="dashboard">
+    <section class="access-panel surface" aria-labelledby="access-title">
+      <h1 id="access-title">AgentRelay 연결</h1>
+      <form id="connect">
+        <label for="token">접근 토큰</label>
+        <div class="access-controls">
+          <input id="token" type="password" required autocomplete="off">
+          <button class="primary-button" type="submit">연결</button>
+        </div>
+      </form>
+    </section>
+    <p id="state" class="notice" role="status"></p>
+    <section id="workspace" aria-labelledby="workspace-title" hidden>
+      <header class="workspace-heading">
+        <h1 id="workspace-title">작업 현황</h1>
+        <p id="policy"></p>
+      </header>
+      <div class="workspace-controls surface">
+        <label for="project">프로젝트</label>
+        <select id="project"></select>
+        <button type="button" id="refresh" class="secondary-button">새로고침</button>
+      </div>
+      <div class="jobs-layout">
+        <section class="jobs-panel surface" aria-labelledby="recent-title">
+          <div class="panel-heading">
+            <h2 id="recent-title">최근 작업</h2>
+            <span id="job-count" class="job-count"></span>
+          </div>
+          <ul id="jobs"></ul>
+          <p id="jobs-empty" class="empty-message" hidden>아직 실행한 작업이 없습니다.</p>
+        </section>
+        <section class="log-panel surface" aria-labelledby="log-title">
+          <div class="panel-heading">
+            <h2 id="log-title">작업 로그</h2>
+            <button type="button" id="more-log" class="secondary-button quiet-button" hidden>로그 더 보기</button>
+          </div>
+          <p id="log-empty" class="empty-message">로그를 볼 작업을 선택하세요.</p>
+          <div id="job-details" hidden>
+            <div class="job-heading">
+              <h3 id="job-title" tabindex="-1"></h3>
+              <span id="job-status" class="job-status"></span>
+              <p id="job-summary"></p>
+            </div>
+            <div class="terminal">
+              <pre id="job-output" aria-label="작업 로그 내용" tabindex="0"></pre>
+              <p id="job-message" role="status"></p>
+            </div>
+          </div>
+        </section>
+      </div>
+      <details id="checkpoint-panel" class="checkpoint-panel surface">
+        <summary><span>체크포인트</span><span id="checkpoint-revision"></span></summary>
+        <pre id="checkpoint"></pre>
+      </details>
+    </section>
+  </main>
+</body>
+</html>

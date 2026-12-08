@@ -47,12 +47,11 @@ if [[ ! -f "$configuration" || -L "$configuration" ]]; then
     exit 1
 fi
 if [[ "$release" != "$application/releases/"* ||
-      ( ! -x "$release/agentrelay" && ! -x "$release/venv/bin/python" ) ]]; then
+      ! -x "$release/agentrelay" ]]; then
     printf 'Invalid release path\n' >&2
     exit 1
 fi
 validator="$release/agentrelay"
-if [[ ! -x "$validator" ]]; then validator="$application/current/agentrelay"; fi
 state=$("$validator" --config "$configuration" --print-state)
 mkdir -p -- "$state"
 exec 8>>"$state/upgrade.lock"

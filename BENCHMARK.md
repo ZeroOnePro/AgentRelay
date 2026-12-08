@@ -24,7 +24,7 @@ Claude reported synthetic commit `a0e92062a922afc5fa417d03f2bfbec7b57e5fdf` and 
 
 ## ChatGPT Chat over Secure MCP Tunnel
 
-In ordinary Chat, the AgentRelay MCP tools installed `is-number@7.0.0` in a new synthetic workspace, observed the intended `npm test` assertion failure, repaired the function and then passed both tests. The workspace recorded a local Git commit and checkpoint revision 1. A later read-only Chat tool call recovered the checkpoint with the legacy service stopped. The local records confirmed the relevant package, test and Git jobs.
+In ordinary Chat, the AgentRelay MCP tools installed `is-number@7.0.0` in a new synthetic workspace, observed the intended `npm test` assertion failure, repaired the function and then passed both tests. The workspace recorded a local Git commit and checkpoint revision 1. A later read-only Chat tool call recovered the checkpoint. The local records confirmed the relevant package, test and Git jobs.
 
 ## AgentRelay operations verification on 2026-12-07
 
@@ -39,11 +39,13 @@ Two independent synthetic workspaces ran concurrently for 26.4 seconds and passe
 | Job log size and retention | A job that exceeded 512 KiB ended with `log_limit`, with exactly 512 KiB persisted. After 65 jobs, the oldest job and log had been removed and 64 records remained. |
 | Workspace storage | A separate loopback instance using the deployed binary blocked a workspace with more than 2 GiB of sparse files and required local review. Removing the fixtures and restarting that instance restored command execution. |
 
-Cross-client Claude handoff and concurrent writes across separate client identities remain open.
+## Standalone integration verification on 2026-12-08
 
-## Measurement boundary
+Commit `c6b9396879733a40da6c9a52d2d66293b260edad` passed a real WSL build, `go vet`, and `AGENTRELAY_E2E_BINARY=<built binary> go test -race -count=1 -v ./...` through an approved host action. Overall Go test time was 12.674 seconds (WSL MCP fixture 11.65 seconds). The fixture preserved the production dashboard and terminal-resume changes and passed two independent authenticated MCP identity tests for checkpoint handoff, stale-checkpoint rejection, concurrent compare-and-swap writes, job overlap and same-workspace admission. Terminal reconnect, idempotent input, Ctrl-C, UTF-8 boundaries, cancellation, recovery and local dashboard access boundaries passed. The Tailscale route policy unit tests passed. The physical iPhone, optional real browser and Go LSP checks were not exercised in this run. This is a synthetic MCP integration test, not a fresh live Claude Chat connector session or production deployment. Actual ChatGPT-to-Claude handoff and comparative performance remain open.
 
-The reply-size and legacy regression figures below are from the pre-Go preview.
+## Historical measurement boundary
+
+These figures describe earlier verification, not a fresh run of the standalone source.
 
 | Metric | Status |
 | --- | --- |
@@ -52,10 +54,6 @@ The reply-size and legacy regression figures below are from the pre-Go preview.
 | Intentional Node test failure, then successful retry | Exit 1 then exit 0 |
 | Fixture dependency installation | Real npm download under registry policy, followed by offline install |
 | Real browser | Playwright and locally staged Chromium, inside the offline namespace |
-| Successful MCP replies in the WSL fixture | 45 replies and 62,366 UTF-8 bytes in one recorded run, measured from serialized MCP results. Negative transport checks and rejected tool calls are outside this count. |
-| Regression tests | 317 passed after incorporating the concurrent host-automation changes in current main |
-| Pre-Go side-by-side local service | Local MCP rejected anonymous requests and discovered 14 tools with authentication. The existing Harness service and tunnel remained active. |
-| Existing deployment | WSL Dev Harness 0.11.30 before the parallel AgentRelay release |
 | Comparative ChatGPT, Claude, Codex and Claude Code latency/tokens | Unmeasured |
 
 Performance comparisons and model token-use measurements remain open.

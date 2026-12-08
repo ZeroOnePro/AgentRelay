@@ -27,16 +27,18 @@ var (
 )
 
 type Config struct {
-	Workspace   string            `json:"workspace"`
-	State       string            `json:"state"`
-	Sources     map[string]string `json:"source_projects"`
-	ReadOnly    []string          `json:"read_only_projects"`
-	Registry    bool              `json:"npm_registry"`
-	Browser     string            `json:"browser_executable"`
-	Gopls       string            `json:"go_lsp_executable,omitempty"`
-	GoToolchain string            `json:"go_lsp_toolchain,omitempty"`
-	Workers     int               `json:"workers"`
-	Auth        AuthConfig        `json:"auth"`
+	Workspace          string                  `json:"workspace"`
+	State              string                  `json:"state"`
+	Sources            map[string]string       `json:"source_projects"`
+	ReadOnly           []string                `json:"read_only_projects"`
+	Registry           bool                    `json:"npm_registry"`
+	Browser            string                  `json:"browser_executable"`
+	Gopls              string                  `json:"go_lsp_executable,omitempty"`
+	GoToolchain        string                  `json:"go_lsp_toolchain,omitempty"`
+	Workers            int                     `json:"workers"`
+	Auth               AuthConfig              `json:"auth"`
+	LocalDashboardPort int                     `json:"local_dashboard_port,omitempty"`
+	TailnetDashboard   *TailnetDashboardConfig `json:"tailnet_dashboard,omitempty"`
 }
 
 func absolute(value, fallback string) (string, error) {
@@ -62,6 +64,17 @@ func within(path, root string) bool {
 }
 
 func validateLayout(config Config) (Config, error) {
+	if port := config.LocalDashboardPort; port != 0 && (port < 1024 || port > 65535) {
+		return config, errors.New("local dashboard port must be 0 or between 1024 and 65535")
+	}
+	if config.TailnetDashboard != nil {
+		if err := config.TailnetDashboard.validate(); err != nil {
+			return config, err
+		}
+		if config.TailnetDashboard.Port == config.LocalDashboardPort {
+			return config, errors.New("local and Tailscale dashboard listeners need separate ports")
+		}
+	}
 	var err error
 	if config.Workspace, err = absolute(config.Workspace, "~/workspace/.agentrelay"); err != nil {
 		return config, err
@@ -222,6 +235,10 @@ func runMain(args []string) error {
 	if err != nil {
 		return err
 	}
+	if !*trial && (config.LocalDashboardPort == *port ||
+		(config.TailnetDashboard != nil && config.TailnetDashboard.Port == *port)) {
+		return errors.New("dashboard listeners require ports separate from MCP")
+	}
 	auth, err := newAuth(config.Auth, *port)
 	if err != nil {
 		return err
@@ -239,25 +256,58 @@ func runMain(args []string) error {
 	if err != nil {
 		return err
 	}
-	handler := gateway(manager, auth, *trial)
-	server := &http.Server{
-		Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second,
-		WriteTimeout: 25 * time.Second, IdleTimeout: 40 * time.Second, MaxHeaderBytes: 32 << 10,
+	defer listener.Close()
+	type endpoint struct {
+		listener net.Listener
+		server   *http.Server
 	}
+	endpoints := []endpoint{{listener, newHTTPServer(gateway(manager, auth, *trial))}}
+	if !*trial && config.LocalDashboardPort != 0 {
+		dashboardListener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", config.LocalDashboardPort))
+		if err != nil {
+			return fmt.Errorf("listen for local dashboard: %w", err)
+		}
+		defer dashboardListener.Close()
+		endpoints = append(endpoints, endpoint{dashboardListener, newHTTPServer(localDashboardGateway(manager, config.LocalDashboardPort))})
+	}
+	if !*trial && config.TailnetDashboard != nil {
+		settings := *config.TailnetDashboard
+		dashboardListener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", settings.Port))
+		if err != nil {
+			return fmt.Errorf("listen for Tailscale dashboard: %w", err)
+		}
+		defer dashboardListener.Close()
+		endpoints = append(endpoints, endpoint{dashboardListener, newHTTPServer(tailnetDashboardGateway(manager, settings))})
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go func() {
-		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		_ = server.Shutdown(shutdown)
-	}()
-	log.Printf("AgentRelay Go listening on %s", listener.Addr())
-	err = server.Serve(listener)
+	serverErrors := make(chan error, len(endpoints))
+	for _, service := range endpoints {
+		log.Printf("AgentRelay listening on %s", service.listener.Addr())
+		go func() { serverErrors <- service.server.Serve(service.listener) }()
+	}
+	select {
+	case <-ctx.Done():
+		err = nil
+	case err = <-serverErrors:
+	}
+	shutdown, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	for _, service := range endpoints {
+		_ = service.server.Shutdown(shutdown)
+	}
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
 	return err
+}
+
+func newHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second,
+		WriteTimeout: 25 * time.Second, IdleTimeout: 40 * time.Second, MaxHeaderBytes: 32 << 10,
+	}
 }
 
 func main() {

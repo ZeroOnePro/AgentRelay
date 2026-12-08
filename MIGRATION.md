@@ -1,19 +1,29 @@
 # AgentRelay installation and migration
 
-AgentRelay uses a separate WSL user service, workspace registry, port and data directory. The optional WSL Dev Harness compatibility service keeps its existing installation path, stored approvals and MCP contract. Existing migrations can keep the legacy service while the workflows that depend on it are retired.
+AgentRelay uses a separate WSL user service, workspace registry, port and data directory.
 
 ## Install or update
 
 Run the installer from the confirmed WSL checkout. It builds the Go server from the exact Git commit at `HEAD` with locked Go modules, the Linux C compiler and the minimum Go version declared in [go.mod](agentrelay-go/go.mod). A local Go installation can be selected with `AGENTRELAY_GO=/absolute/path/to/go`. Compilation includes the Tree-sitter libraries.
 
 1. Run `bash install-agentrelay.sh --stage`.
-2. Create the owner-only `~/.config/agentrelay/config.json` from `agentrelay.config.example.json`. Set the connector credential policy, optional reviewed snapshot sources and npm registry access. Leave the existing Harness config in place.
+2. Create the owner-only `~/.config/agentrelay/config.json` from `agentrelay.config.example.json`. Set the connector credential policy, optional reviewed snapshot sources and npm registry access.
 3. Run `bash install-agentrelay.sh --activate`. The installer rejects an update while jobs hold the activation lock. It switches to the selected release, verifies that the local MCP endpoint returns 401 without a credential and enables the service in the WSL user's systemd session.
-4. To return to the previous release, run `bash install-agentrelay.sh --rollback`. The launcher can start the previous pre-Go release when it is still installed. Both versions read the same workspace, checkpoint and job records.
+4. To return to the previous release, run `bash install-agentrelay.sh --rollback`. Rollback requires a previously staged Go release.
 
-After a runtime change, use existing job IDs to follow previous results. For a deliberate new execution, supply a fresh request ID. A persisted request from the other runtime may use a different input encoding and will be rejected if resubmitted with its old request ID.
+After an update, use existing job IDs to follow previous results. For a deliberate new execution, supply a fresh request ID.
+
+After activating a reviewed release with new MCP tools, refresh the ChatGPT app's tool discovery if it still shows the old catalog. Verify that it advertises `chat_processes` and `chat_terminal_attach` before using those tools. Existing open, input, resize and job calls still work through their existing names.
 
 The local dashboard is available at `http://127.0.0.1:8771/dashboard`. Enter a dedicated bearer or a valid AgentRelay OAuth access token. Select a project and a recent job to see its client, execution status, exit code and paginated log.
+
+For a token-free read-only dashboard on a trusted local PC, set `"local_dashboard_port": 8772` in the local configuration and open `http://127.0.0.1:8772/dashboard`. The separate loopback listener serves only the dashboard, and the MCP listener continues to require its configured authentication. Keep the dashboard port out of tunnel and reverse-proxy routes. The setting defaults to `0`, which disables the extra listener.
+
+## Open the dashboard from an iPhone on Tailscale
+
+Set the optional `tailnet_dashboard` configuration to a free `backend_port` on loopback, the exact Serve `https_host` including any nondefault port, and the allowed Tailscale `user_login`. Point a dedicated private HTTPS Tailscale Serve route at that backend. The backend checks the login supplied by Serve and only exposes read-only dashboard routes. Reserve a separate HTTPS port from existing MCP or Funnel routes.
+
+On iPhone, connect Tailscale using the configured account, open the dashboard HTTPS URL in Safari, and choose **Share → Add to Home Screen → Open as Web App**.
 
 ## Enable Go code navigation
 
@@ -37,7 +47,3 @@ ingress:
 ```
 
 An OAuth deployment also routes the protected-resource discovery endpoint. The bearer ingress above keeps the dashboard local. Creating the named tunnel requires a Cloudflare-managed hostname and credentials scoped to that tunnel. [Cloudflare named tunnel](https://developers.cloudflare.com/tunnel/get-started/)
-
-## Retire an independent Harness installation
-
-Verify a normal Chat client against AgentRelay before switching. Check for active legacy jobs and confirm where any remaining deployment, host or iOS workflows will run. Disconnect the legacy Chat plugin and disable its service, tunnel and instance-specific timers. Preserve the legacy checkout, workspace state and a private copy of the service definitions and configuration for rollback. A reviewed AgentRelay import creates a separate copy of a source checkout. Restore the saved unit and configuration files before re-enabling a legacy workflow. Production deployment, Git publication, privileged operations and host operations continue under their own authority.

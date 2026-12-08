@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -129,13 +130,22 @@ func TestWSLMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	port := listener.Addr().(*net.TCPAddr).Port
+	dashboardListener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		listener.Close()
+		t.Fatal(err)
+	}
+	dashboardPort := dashboardListener.Addr().(*net.TCPAddr).Port
+	dashboardListener.Close()
 	listener.Close()
 	base := "http://127.0.0.1:" + strconv.Itoa(port)
+	localDashboard := "http://127.0.0.1:" + strconv.Itoa(dashboardPort)
 	token := base64.RawURLEncoding.EncodeToString([]byte(newID() + newID()))
+	peerToken := base64.RawURLEncoding.EncodeToString([]byte(newID() + newID()))
 	config := Config{Workspace: work, State: state, Sources: map[string]string{"reference": source}, ReadOnly: []string{"reference"},
-		Workers: 2, Registry: true, Browser: os.Getenv("AGENTRELAY_E2E_BROWSER"),
+		Workers: 2, Registry: true, Browser: os.Getenv("AGENTRELAY_E2E_BROWSER"), LocalDashboardPort: dashboardPort,
 		Gopls: os.Getenv("AGENTRELAY_E2E_GOPLS"), GoToolchain: os.Getenv("AGENTRELAY_E2E_GOROOT"),
-		Auth: AuthConfig{Mode: "bearer", PublicURL: "https://test-relay.invalid/mcp", Tokens: map[string]string{"e2e": token}}}
+		Auth: AuthConfig{Mode: "bearer", PublicURL: "https://test-relay.invalid/mcp", Tokens: map[string]string{"e2e": token, "peer": peerToken}}}
 	cfg, _ := json.Marshal(config)
 	file(cfgPath, string(cfg))
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -157,8 +167,14 @@ func TestWSLMCP(t *testing.T) {
 			resp, err := http.Get(base + "/dashboard/state")
 			if err == nil {
 				resp.Body.Close()
-				if resp.StatusCode == 401 {
-					return
+				if resp.StatusCode == http.StatusUnauthorized {
+					dash, err := http.Get(localDashboard + "/dashboard/state")
+					if err == nil {
+						dash.Body.Close()
+						if dash.StatusCode == http.StatusOK {
+							return
+						}
+					}
 				}
 			}
 			time.Sleep(50 * time.Millisecond)
@@ -172,12 +188,12 @@ func TestWSLMCP(t *testing.T) {
 			_ = process.Wait()
 		}
 	})
-	connect := func() *relayTest {
+	connect := func(credential string) *relayTest {
 		t.Helper()
 		client := mcp.NewClient(&mcp.Implementation{Name: "AgentRelay Go E2E", Version: "1"}, nil)
 		session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 			Endpoint: base + "/mcp", DisableStandaloneSSE: true, MaxRetries: -1,
-			HTTPClient: &http.Client{Transport: authenticatedTransport(token), Timeout: 20 * time.Second},
+			HTTPClient: &http.Client{Transport: authenticatedTransport(credential), Timeout: 20 * time.Second},
 		}, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -213,14 +229,17 @@ func TestWSLMCP(t *testing.T) {
 		}
 		resp.Body.Close()
 	}
-	r := connect()
+	r := connect(token)
 	defer r.session.Close()
+	peer := connect(peerToken)
+	defer peer.session.Close()
 	tools, err := r.session.ListTools(ctx, nil)
-	if err != nil || len(tools.Tools) != 19 {
+	if err != nil || len(tools.Tools) != 21 {
 		t.Fatalf("unexpected MCP discovery: %v, %v", tools, err)
 	}
 	r.call("chat_create", map[string]any{"project": "app"}, nil, false)
 	r.call("chat_create", map[string]any{"project": "other"}, nil, false)
+	verifyCrossIdentityWrites(t, r, peer)
 	r.call("chat_create", map[string]any{"project": "reference", "source": "reference"}, nil, false)
 	for _, path := range []string{".env.local", "outside-link", "outside-hardlink", "../app/package.json"} {
 		r.call("chat_read", map[string]any{"project": "reference", "path": path}, nil, true)
@@ -316,20 +335,27 @@ test('numeric strings',()=>assert.equal(require('./value.cjs')('2'), true));`+"\
 		t.Fatalf("invalid Git commit evidence: %q", git.Log)
 	}
 	t.Logf("synthetic project commit %s", commit)
+	verifyTerminalResume(t, connect(token), r, failed.ID)
+	r.write("scratch.txt", "relay scratch\n")
+	var deletion Job
+	r.call("chat_patch", map[string]any{"project": "app", "request_id": "delete-scratch",
+		"patch": "diff --git a/scratch.txt b/scratch.txt\ndeleted file mode 100644\n--- a/scratch.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-relay scratch\n"}, &deletion, false)
+	r.require("app", deletion, "succeeded", "")
+	r.call("chat_read", map[string]any{"project": "app", "path": "scratch.txt"}, nil, true)
 	var tty Job
 	r.call("chat_terminal_open", map[string]any{"project": "app", "request_id": "pty", "argv": []string{
 		"bash", "-ec", `test -t 0; echo 'PTY READY'; IFS= read -r line; printf 'received=%s\n' "$line"; stty size < /dev/tty`,
 	}}, &tty, false)
-	parallel := r.command("other", "parallel", "bash", "-ec", "echo PEER READY; sleep 4")
+	parallel := peer.command("other", "parallel", "bash", "-ec", "echo PEER READY; sleep 4")
 	r.running("app", tty.ID, "PTY READY")
 	r.running("other", parallel.ID, "PEER READY")
 	pointers := []jobPointer{{Project: "app", JobID: tty.ID}, {Project: "other", JobID: parallel.ID}}
 	var overlap batchPage
 	r.call("chat_jobs", map[string]any{"jobs": pointers}, &overlap, false)
-	if len(overlap.Pending) != 2 || overlap.Jobs[0].Status != "running" || overlap.Jobs[1].Status != "running" {
+	if len(overlap.Pending) != 2 || overlap.Jobs[0].Status != "running" || overlap.Jobs[1].Status != "running" || overlap.Jobs[1].Client != "peer" {
 		t.Fatalf("jobs did not overlap: %+v", overlap)
 	}
-	r.call("chat_run", map[string]any{"project": "app", "request_id": "overlap", "argv": []string{"true"}}, nil, true)
+	peer.call("chat_run", map[string]any{"project": "app", "request_id": "overlap", "argv": []string{"true"}}, nil, true)
 	r.call("chat_terminal_resize", map[string]any{"project": "app", "job_id": tty.ID, "rows": 32, "columns": 120}, nil, false)
 	var sent map[string]any
 	r.call("chat_terminal_input", map[string]any{"project": "app", "job_id": tty.ID, "text": "hello\n"}, &sent, false)
@@ -345,7 +371,12 @@ test('numeric strings',()=>assert.equal(require('./value.cjs')('2'), true));`+"\
 		t.Fatal("concurrent job did not complete")
 	}
 	child := r.command("app", "cancel", "bash", "-ec", "sleep 300 & echo CHILD READY; wait")
-	r.running("app", child.ID, "CHILD READY")
+	var live JobPage
+	r.call("chat_job", map[string]any{"project": "app", "job_id": child.ID,
+		"wait_seconds": 10, "wait_for_output": true}, &live, false)
+	if live.Status != "running" || !strings.Contains(live.Log, "CHILD READY") {
+		t.Fatalf("live command output did not return before exit: %+v", live)
+	}
 	r.call("chat_cancel", map[string]any{"project": "app", "job_id": child.ID}, nil, false)
 	r.require("app", child, "cancelled", "")
 	if !scopeGone(child.ID) {
@@ -360,7 +391,14 @@ test('numeric strings',()=>assert.equal(require('./value.cjs')('2'), true));`+"\
 	logCommand := "process.stdout.write('x'.repeat(16383) + '🚀 <em>literal output</em>\\n')"
 	logJob := r.command("app", "dashboard-log-page", "node", "-e", logCommand)
 	r.require("app", logJob, "succeeded", "xxxxxxxx")
+	var beforeRune, runePage JobPage
+	r.call("chat_job", map[string]any{"project": "app", "job_id": logJob.ID, "offset": 16382, "limit": 4}, &beforeRune, false)
+	r.call("chat_job", map[string]any{"project": "app", "job_id": logJob.ID, "offset": beforeRune.NextOffset, "limit": 4}, &runePage, false)
+	if beforeRune.Log != "x" || beforeRune.NextOffset != 16383 || runePage.Log != "🚀" || runePage.NextOffset != 16387 {
+		t.Fatalf("log cursor split a UTF-8 character: %+v %+v", beforeRune, runePage)
+	}
 	verifyDashboardLog(t, base, token, logJob, logText)
+	verifyLocalDashboard(t, localDashboard, logJob, logText)
 	if err := os.Link(outside, filepath.Join(work, "other", "linked")); err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +406,16 @@ test('numeric strings',()=>assert.equal(require('./value.cjs')('2'), true));`+"\
 	r.require("other", blocked, "failed", "hardlink outside")
 	checkpoint := fmt.Sprintf("Passed %s and committed %s", passed.ID, commit)
 	r.call("chat_checkpoint", map[string]any{"project": "app", "text": checkpoint, "expected_revision": 0}, nil, false)
-	crash := r.command("app", "crash", "bash", "-ec", "echo CRASH READY; sleep 300")
+	var handoff WorkspaceStatus
+	peer.call("chat_workspace", map[string]any{"project": "app"}, &handoff, false)
+	if handoff.Context.Text != checkpoint || handoff.Context.Revision != 1 {
+		t.Fatalf("second identity did not recover checkpoint: %+v", handoff.Context)
+	}
+	peer.call("chat_checkpoint", map[string]any{"project": "app", "text": "stale", "expected_revision": 0}, nil, true)
+	peer.session.Close()
+	var crash Job
+	r.call("chat_terminal_open", map[string]any{"project": "app", "request_id": "crash",
+		"argv": []string{"bash", "-ec", "echo CRASH READY; sleep 300"}}, &crash, false)
 	r.running("app", crash.ID, "CRASH READY")
 	r.session.Close()
 	if err := process.Process.Kill(); err != nil {
@@ -376,9 +423,14 @@ test('numeric strings',()=>assert.equal(require('./value.cjs')('2'), true));`+"\
 	}
 	_ = process.Wait()
 	start()
-	recovered := connect()
+	recovered := connect(token)
 	defer recovered.session.Close()
 	recovered.require("app", crash, "interrupted", "CRASH READY")
+	var interrupted terminalPage
+	recovered.call("chat_terminal_attach", map[string]any{"project": "app", "job_id": crash.ID}, &interrupted, false)
+	if interrupted.TerminalReady || !strings.Contains(interrupted.Log, "CRASH READY") {
+		t.Fatalf("interrupted terminal could not be read after service restart: %+v", interrupted)
+	}
 	var workspace WorkspaceStatus
 	recovered.call("chat_workspace", map[string]any{"project": "app"}, &workspace, false)
 	if workspace.Context.Text != checkpoint || workspace.Context.Revision != 1 || !scopeGone(crash.ID) {
@@ -387,6 +439,157 @@ test('numeric strings',()=>assert.equal(require('./value.cjs')('2'), true));`+"\
 	recovered.require("app", recovered.command("app", "post-restart", "git", "rev-parse", "HEAD"), "succeeded", commit)
 	recovered.call("chat_inspect", map[string]any{"project": "reference", "request_id": "recovered-index", "symbol": "Target"}, &inspection, false)
 	assertIndex(t, recovered.require("reference", inspection, "succeeded", "Target"), 0, 4)
+}
+
+func verifyCrossIdentityWrites(t *testing.T, first, second *relayTest) {
+	t.Helper()
+	const path = "handoff.txt"
+	first.call("chat_write", map[string]any{"project": "other", "path": path, "text": "base", "expected_sha256": "NEW"}, nil, false)
+	var original FileResult
+	second.call("chat_read", map[string]any{"project": "other", "path": path}, &original, false)
+	if original.Text == nil || *original.Text != "base" {
+		t.Fatal("second identity cannot read shared workspace")
+	}
+	type result struct {
+		reply *mcp.CallToolResult
+		err   error
+		value string
+	}
+	results := make(chan result, 2)
+	for i, client := range []*relayTest{first, second} {
+		value := fmt.Sprintf("writer-%d", i)
+		go func(client *relayTest, value string) {
+			reply, err := client.session.CallTool(client.ctx, &mcp.CallToolParams{
+				Name: "chat_write", Arguments: map[string]any{
+					"project": "other", "path": path, "text": value, "expected_sha256": original.SHA,
+				},
+			})
+			results <- result{reply: reply, err: err, value: value}
+		}(client, value)
+	}
+	successes := 0
+	var winner string
+	for i := 0; i < 2; i++ {
+		got := <-results
+		if got.err != nil || got.reply == nil {
+			t.Fatalf("write transport error: %v", got.err)
+		}
+		if !got.reply.IsError {
+			successes++
+			winner = got.value
+		}
+	}
+	var current FileResult
+	first.call("chat_read", map[string]any{"project": "other", "path": path}, &current, false)
+	if successes != 1 || current.Text == nil || *current.Text != winner {
+		t.Fatalf("expected one successful compare-and-swap, got %d; file: %+v", successes, current)
+	}
+}
+
+func verifyTerminalResume(t *testing.T, opener, resumed *relayTest, commandID string) {
+	t.Helper()
+	var tty Job
+	opener.call("chat_terminal_open", map[string]any{"project": "app", "request_id": "resume-bash"}, &tty, false)
+	if err := opener.session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		resumed.call("chat_cancel", map[string]any{"project": "app", "job_id": tty.ID}, nil, false)
+	}()
+
+	var initial terminalPage
+	resumed.call("chat_terminal_attach", map[string]any{"project": "app", "job_id": tty.ID,
+		"limit": 0, "wait_seconds": 5}, &initial, false)
+	if initial.Status != "running" || !initial.TerminalReady {
+		t.Fatalf("terminal not ready after reconnect: %+v", initial)
+	}
+	var listing struct{ Processes []managedProcess }
+	resumed.call("chat_processes", map[string]any{"project": "app"}, &listing, false)
+	if len(listing.Processes) != 1 || listing.Processes[0].ID != tty.ID ||
+		listing.Processes[0].Kind != "terminal" || !listing.Processes[0].TerminalReady {
+		t.Fatalf("unable to recover the active terminal ID: %+v", listing)
+	}
+	resumed.call("chat_terminal_attach", map[string]any{"project": "other", "job_id": tty.ID}, nil, true)
+	resumed.call("chat_terminal_attach", map[string]any{"project": "app", "job_id": commandID}, nil, true)
+	resumed.call("chat_terminal_open", map[string]any{"project": "reference", "request_id": "readonly-pty"}, nil, true)
+
+	send := func(id, text string, expectError bool) {
+		t.Helper()
+		var receipt terminalInputResult
+		resumed.call("chat_terminal_input", map[string]any{"project": "app", "job_id": tty.ID,
+			"text": text, "request_id": id}, &receipt, expectError)
+		if !expectError && receipt.BytesWritten != len(text) {
+			t.Fatalf("incomplete input: %+v", receipt)
+		}
+	}
+	readUntil := func(offset int64, marker string) int64 {
+		t.Helper()
+		var output strings.Builder
+		ctx, cancel := context.WithTimeout(resumed.ctx, 7*time.Second)
+		defer cancel()
+		reader := *resumed
+		reader.ctx = ctx
+		for {
+			var page terminalPage
+			reader.call("chat_terminal_attach", map[string]any{"project": "app", "job_id": tty.ID,
+				"offset": offset, "wait_seconds": 2}, &page, false)
+			if !page.TerminalReady || page.Status != "running" {
+				t.Fatalf("terminal exited before %q: %+v", marker, page)
+			}
+			output.WriteString(page.Log)
+			offset = page.NextOffset
+			if strings.Contains(output.String(), marker) {
+				return offset
+			}
+		}
+	}
+	increment := "relay_count=$((relay_count+1))\n"
+	send("increment-once", increment, false)
+	send("increment-once", increment, false)
+	send("increment-once", "exit\n", true)
+	send("foreground", "printf 'RECEIVED=%s\\n' \"$relay_count\"; sleep 300\n", false)
+	offset := readUntil(0, "RECEIVED=1\r\n")
+	send("interrupt", "\x03", false)
+	send("after-interrupt", "printf 'AFTER-%s\\n' interrupt\n", false)
+	readUntil(offset, "AFTER-interrupt\r\n")
+	send("exit", "exit\n", false)
+	resumed.require("app", tty, "succeeded", "AFTER-interrupt")
+	resumed.call("chat_processes", map[string]any{"project": "app"}, &listing, false)
+	if listing.Processes == nil || len(listing.Processes) != 0 || !scopeGone(tty.ID) {
+		t.Fatalf("closed terminal still listed or running: %+v", listing)
+	}
+}
+
+func TestTerminalInputResumesPartialUTF8(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	manager := &Manager{config: Config{State: t.TempDir()}}
+	id := newID()
+	input := "🚀\n"
+	project := &Project{name: "fixture", active: &operation{
+		job: Job{ID: id}, tty: writer, pendingInput: "partial",
+		inputReceipts: map[string]terminalInputReceipt{"partial": {digest: digest([]byte(input)), bytes: 1}},
+	}}
+	if _, err := manager.inputTerminal(project, id, "test", "new", "other\n"); err == nil {
+		t.Fatal("accepted new terminal input while a previous write was incomplete")
+	}
+	for range 2 {
+		receipt, err := manager.inputTerminal(project, id, "test", "partial", input)
+		if err != nil || receipt.BytesWritten != len(input) {
+			t.Fatalf("partial retry: %+v %v", receipt, err)
+		}
+	}
+	if _, err := manager.inputTerminal(project, id, "test", "new", "done\n"); err != nil {
+		t.Fatal(err)
+	}
+	writer.Close()
+	if rest, err := io.ReadAll(reader); err != nil || string(rest) != input[1:]+"done\n" {
+		t.Fatalf("unexpected bytes after resuming the original write: %q %v", rest, err)
+	}
 }
 
 func verifyDashboardLog(t *testing.T, base, token string, job Job, expected string) {
@@ -432,6 +635,58 @@ func verifyDashboardLog(t *testing.T, base, token string, job Job, expected stri
 	}
 	if string(first.Chunk)+string(second.Chunk) != expected {
 		t.Fatal("dashboard log bytes were not preserved across pages")
+	}
+}
+
+func verifyLocalDashboard(t *testing.T, base string, job Job, logText string) {
+	t.Helper()
+	jobPath := "/dashboard/job?project=app&id=" + job.ID
+	for _, probe := range []struct {
+		name, method, path, host, header, value string
+		status                                  int
+	}{
+		{name: "local HTML", method: http.MethodGet, path: "/dashboard", status: http.StatusOK},
+		{name: "local log", method: http.MethodGet, path: jobPath, status: http.StatusOK},
+		{name: "other workspace", method: http.MethodGet, path: "/dashboard/job?project=other&id=" + job.ID, status: http.StatusNotFound},
+		{name: "no MCP", method: http.MethodPost, path: "/mcp", status: http.StatusNotFound},
+		{name: "wrong host", method: http.MethodGet, path: jobPath, host: "test-relay.invalid", status: http.StatusForbidden},
+		{name: "wrong origin", method: http.MethodGet, path: jobPath, header: "Origin", value: "https://test-relay.invalid", status: http.StatusForbidden},
+		{name: "cross-site fetch", method: http.MethodGet, path: jobPath, header: "Sec-Fetch-Site", value: "cross-site", status: http.StatusForbidden},
+		{name: "forwarded request", method: http.MethodGet, path: jobPath, header: "X-Forwarded-For", value: "127.0.0.1", status: http.StatusForbidden},
+	} {
+		t.Run(probe.name, func(t *testing.T) {
+			req, err := http.NewRequest(probe.method, base+probe.path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if probe.host != "" {
+				req.Host = probe.host
+			}
+			if probe.header != "" {
+				req.Header.Set(probe.header, probe.value)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != probe.status {
+				t.Fatalf("got HTTP %d, want %d", resp.StatusCode, probe.status)
+			}
+			switch probe.name {
+			case "local HTML":
+				body, err := io.ReadAll(resp.Body)
+				if err != nil || !strings.Contains(string(body), "data-local-dashboard") || !strings.Contains(string(body), `<form id="connect" hidden>`) {
+					t.Fatal("local dashboard did not disable its login form")
+				}
+			case "local log":
+				var page dashboardLogPage
+				err := json.NewDecoder(resp.Body).Decode(&page)
+				if err != nil || page.ID != job.ID || !page.HasMore || len(page.Chunk) != dashboardLogPageSize || !strings.HasPrefix(logText, string(page.Chunk)) {
+					t.Fatal("local dashboard did not return the scoped log page")
+				}
+			}
+		})
 	}
 }
 
@@ -496,8 +751,13 @@ func verifyModernDiscovery(t *testing.T, base, token string) {
 	}
 	var listing struct{ Tools []struct{ Name string } }
 	post("tools/list", "", true, http.StatusOK, &listing)
-	if len(listing.Tools) != 19 {
+	if len(listing.Tools) != 21 {
 		t.Fatalf("new protocol returned %d tools", len(listing.Tools))
+	}
+	for _, name := range []string{"chat_processes", "chat_terminal_attach", "chat_terminal_open", "chat_job"} {
+		if !slices.ContainsFunc(listing.Tools, func(tool struct{ Name string }) bool { return tool.Name == name }) {
+			t.Fatalf("new protocol did not discover %s", name)
+		}
 	}
 	params["name"] = "chat_projects"
 	var result struct {
