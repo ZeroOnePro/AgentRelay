@@ -65,35 +65,81 @@ func TestHostDashboardSeparateIdentity(t *testing.T) {
 }
 
 func TestAlwaysAllowPolicy(t *testing.T) {
- op:=HostOperation{Argv:[]string{"/usr/bin/systemctl","--user","is-active","agentrelay.service"},Cwd:"/tmp",Timeout:15,AllowAlways:true}
- if !op.alwaysEligible(){t.Fatal("fixed status rejected")}
- for _,args:=range [][]string{{"/usr/bin/systemctl","--user","restart","agentrelay.service"},{"/usr/bin/bash","-c","true"},{"/usr/bin/systemctl","--user","is-active","other.service"},{"/usr/bin/systemctl","--user","is-active","--all"},{"/usr/bin/systemctl","--user","is-active","agentrelay.service","agentrelay.service"}} {
-  invalid:=op;invalid.Argv=args
-  if invalid.alwaysEligible(){t.Fatalf("unsafe always allow: %v",args)}
- }
- disabled:=op;disabled.AllowAlways=false
- if disabled.alwaysEligible(){t.Fatal("opt-in bypassed")}
- dir:=t.TempDir()
- work,state,cwd:=filepath.Join(dir,"work"),filepath.Join(dir,"state"),filepath.Join(dir,"trusted")
- if err:=os.Mkdir(cwd,0700);err!=nil{t.Fatal(err)}
- op.Cwd=cwd
- cfg:=Config{Workspace:work,State:state,Workers:1,TailnetDashboard:&TailnetDashboardConfig{Port:8773,Host:"relay.example.ts.net",UserLogin:"owner@example.invalid"},HostOperations:&HostOperationsConfig{TailnetApproval:true,Operations:map[string]HostOperation{"status":op}}}
- m,err:=openManager(cfg);if err!=nil{t.Fatal(err)}
- a:=HostAction{HostOperation:op,Operation:"status",Client:"e2e"}
- operator:="tailnet:"+cfg.TailnetDashboard.UserLogin
- if err:=m.saveHostGrant(a,"peer");err==nil{t.Fatal("nonoperator grant")}
- if err:=m.saveHostGrant(a,operator);err!=nil{t.Fatal(err)}
- if err:=m.saveHostGrant(a,operator);err!=nil{t.Fatal(err)}
- grants,err:=m.hostGrants();if err!=nil||len(grants)!=1{t.Fatalf("grants: %+v %v",grants,err)}
- m.Close()
- m,err=openManager(cfg);if err!=nil{t.Fatal(err)};defer m.Close()
- grants,err=m.hostGrants();if err!=nil||len(grants)!=1{t.Fatalf("persisted grants: %+v %v",grants,err)}
- if _,ok:=m.matchHostGrant(a,grants);!ok{t.Fatal("grant lost on restart")}
- peer:=a;peer.Client="peer";if _,ok:=m.matchHostGrant(peer,grants);ok{t.Fatal("cross identity grant")}
- changed:=op;changed.Timeout=16;cfg.HostOperations.Operations["status"]=changed
- if _,ok:=m.matchHostGrant(a,grants);ok{t.Fatal("changed definition accepted")}
- cfg.HostOperations.Operations["status"]=op
- if err:=m.revokeHostGrant(grants[0].ID,"peer");err==nil{t.Fatal("nonoperator revocation")}
- if err:=m.revokeHostGrant(grants[0].ID,operator);err!=nil{t.Fatal(err)}
- grants,err=m.hostGrants();if err!=nil||len(grants)!=0{t.Fatalf("revoked grant: %+v %v",grants,err)}
+	op := HostOperation{Argv: []string{"/usr/bin/systemctl", "--user", "is-active", "agentrelay.service"}, Cwd: "/tmp", Timeout: 15, AllowAlways: true}
+	if !op.alwaysEligible() {
+		t.Fatal("fixed status rejected")
+	}
+	for _, args := range [][]string{{"/usr/bin/systemctl", "--user", "restart", "agentrelay.service"}, {"/usr/bin/bash", "-c", "true"}, {"/usr/bin/systemctl", "--user", "is-active", "other.service"}, {"/usr/bin/systemctl", "--user", "is-active", "--all"}, {"/usr/bin/systemctl", "--user", "is-active", "agentrelay.service", "agentrelay.service"}} {
+		invalid := op
+		invalid.Argv = args
+		if invalid.alwaysEligible() {
+			t.Fatalf("unsafe always allow: %v", args)
+		}
+	}
+	disabled := op
+	disabled.AllowAlways = false
+	if disabled.alwaysEligible() {
+		t.Fatal("opt-in bypassed")
+	}
+	dir := t.TempDir()
+	work, state, cwd := filepath.Join(dir, "work"), filepath.Join(dir, "state"), filepath.Join(dir, "trusted")
+	if err := os.Mkdir(cwd, 0700); err != nil {
+		t.Fatal(err)
+	}
+	op.Cwd = cwd
+	cfg := Config{Workspace: work, State: state, Workers: 1, TailnetDashboard: &TailnetDashboardConfig{Port: 8773, Host: "relay.example.ts.net", UserLogin: "owner@example.invalid"}, HostOperations: &HostOperationsConfig{TailnetApproval: true, Operations: map[string]HostOperation{"status": op}}}
+	m, err := openManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := HostAction{HostOperation: op, Operation: "status", Client: "e2e"}
+	operator := "tailnet:" + cfg.TailnetDashboard.UserLogin
+	if err := m.saveHostGrant(a, "peer"); err == nil {
+		t.Fatal("nonoperator grant")
+	}
+	if err := m.saveHostGrant(a, operator); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.saveHostGrant(a, operator); err != nil {
+		t.Fatal(err)
+	}
+	grants, err := m.hostGrants()
+	if err != nil || len(grants) != 1 {
+		t.Fatalf("grants: %+v %v", grants, err)
+	}
+	m.Close()
+	m, err = openManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	grants, err = m.hostGrants()
+	if err != nil || len(grants) != 1 {
+		t.Fatalf("persisted grants: %+v %v", grants, err)
+	}
+	if _, ok := m.matchHostGrant(a, grants); !ok {
+		t.Fatal("grant lost on restart")
+	}
+	peer := a
+	peer.Client = "peer"
+	if _, ok := m.matchHostGrant(peer, grants); ok {
+		t.Fatal("cross identity grant")
+	}
+	changed := op
+	changed.Timeout = 16
+	cfg.HostOperations.Operations["status"] = changed
+	if _, ok := m.matchHostGrant(a, grants); ok {
+		t.Fatal("changed definition accepted")
+	}
+	cfg.HostOperations.Operations["status"] = op
+	if err := m.revokeHostGrant(grants[0].ID, "peer"); err == nil {
+		t.Fatal("nonoperator revocation")
+	}
+	if err := m.revokeHostGrant(grants[0].ID, operator); err != nil {
+		t.Fatal(err)
+	}
+	grants, err = m.hostGrants()
+	if err != nil || len(grants) != 0 {
+		t.Fatalf("revoked grant: %+v %v", grants, err)
+	}
 }

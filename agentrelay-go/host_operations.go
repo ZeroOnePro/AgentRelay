@@ -21,10 +21,10 @@ import (
 )
 
 type HostOperation struct {
-	Argv    []string `json:"argv"`
-	Cwd     string   `json:"cwd"`
-	Timeout int      `json:"timeout_seconds"`
-	AllowAlways bool `json:"allow_always,omitempty"`
+	Argv        []string `json:"argv"`
+	Cwd         string   `json:"cwd"`
+	Timeout     int      `json:"timeout_seconds"`
+	AllowAlways bool     `json:"allow_always,omitempty"`
 }
 
 type HostOperationsConfig struct {
@@ -72,7 +72,7 @@ type HostAction struct {
 	Created   float64 `json:"created_at"`
 	Decided   float64 `json:"decided_at,omitempty"`
 	DecidedBy string  `json:"decided_by,omitempty"`
-	Approval string `json:"approval,omitempty"`
+	Approval  string  `json:"approval,omitempty"`
 	Finished  float64 `json:"finished_at,omitempty"`
 	ExitCode  *int    `json:"exit_code,omitempty"`
 	Output    string  `json:"output,omitempty"`
@@ -160,7 +160,9 @@ func (m *Manager) hostRequest(name, request, client, reason string) (HostAction,
 	hash := hostDigest(op, name, request, client, reason)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if m.lifetime.Err() != nil { return zero, errors.New("AgentRelay is stopping") }
+	if m.lifetime.Err() != nil {
+		return zero, errors.New("AgentRelay is stopping")
+	}
 	m.hostMu.Lock()
 	defer m.hostMu.Unlock()
 	rows, err := m.hostList()
@@ -182,14 +184,21 @@ func (m *Manager) hostRequest(name, request, client, reason string) (HostAction,
 	a := HostAction{HostOperation: op, ID: newID(), Request: request, Operation: name, Client: client, Reason: reason, Digest: hash, Status: "pending", Created: timestamp()}
 	if op.alwaysEligible() {
 		grants, err := m.hostGrants()
-		if err != nil { return zero, err }
+		if err != nil {
+			return zero, err
+		}
 		if grant, ok := m.matchHostGrant(a, grants); ok {
 			guard, err := m.hostGuard(a)
-			if err != nil { return zero, err }
+			if err != nil {
+				return zero, err
+			}
 			a.Decided, a.DecidedBy, a.Approval, a.Status = timestamp(), grant.Operator, "automatic", "running"
-			if err := writeJSON(m.hostPath(a.ID), a); err != nil { guard.Close(); return zero, err }
-			m.audit("", client, "host_requested", map[string]any{"id":a.ID,"operation":name,"digest":hash})
-			m.audit("", grant.Operator, "host_auto_approved", map[string]any{"id":a.ID,"grant":grant.ID})
+			if err := writeJSON(m.hostPath(a.ID), a); err != nil {
+				guard.Close()
+				return zero, err
+			}
+			m.audit("", client, "host_requested", map[string]any{"id": a.ID, "operation": name, "digest": hash})
+			m.audit("", grant.Operator, "host_auto_approved", map[string]any{"id": a.ID, "grant": grant.ID})
 			m.jobs.Add(1)
 			go m.runHost(a, guard)
 			return a, nil
@@ -210,51 +219,81 @@ func (m *Manager) hostGet(id, client string) (HostAction, error) {
 	}
 	return a, nil
 }
+
 // hostGuard is called with m.mu read-locked and hostMu held.
 func (m *Manager) hostGuard(a HostAction) (*os.File, error) {
 	current, ok := m.config.HostOperations.Operations[a.Operation]
-	if !ok || hostDigest(a.HostOperation,a.Operation,a.Request,a.Client,a.Reason)!=a.Digest ||
-		hostDigest(current,a.Operation,a.Request,a.Client,a.Reason)!=a.Digest ||
-		m.config.HostOperations.validate(m.config.Workspace,m.config.State)!=nil {
+	if !ok || hostDigest(a.HostOperation, a.Operation, a.Request, a.Client, a.Reason) != a.Digest ||
+		hostDigest(current, a.Operation, a.Request, a.Client, a.Reason) != a.Digest ||
+		m.config.HostOperations.validate(m.config.Workspace, m.config.State) != nil {
 		return nil, errors.New("operation definition changed; request again")
 	}
-	rows,err:=m.hostList()
-	if err!=nil{return nil,err}
-	for _,row:=range rows {if row.Status=="running"||row.Status=="cleanup_pending"{return nil,errors.New("another host operation is running or needs cleanup")}}
-	guard,err:=os.OpenFile(filepath.Join(m.config.State,"upgrade.lock"),os.O_CREATE|os.O_RDWR,0600)
-	if err!=nil{return nil,err}
-	if err:=unix.Flock(int(guard.Fd()),unix.LOCK_SH|unix.LOCK_NB);err!=nil{guard.Close();return nil,errors.New("AgentRelay is draining for an upgrade")}
-	return guard,nil
+	rows, err := m.hostList()
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		if row.Status == "running" || row.Status == "cleanup_pending" {
+			return nil, errors.New("another host operation is running or needs cleanup")
+		}
+	}
+	guard, err := os.OpenFile(filepath.Join(m.config.State, "upgrade.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(guard.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+		guard.Close()
+		return nil, errors.New("AgentRelay is draining for an upgrade")
+	}
+	return guard, nil
 }
 func (m *Manager) hostDecide(id, hash, operator, approval string) (HostAction, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	m.hostMu.Lock()
 	defer m.hostMu.Unlock()
-	a,err:=m.hostRead(id)
-	if m.config.HostOperations==nil || err!=nil || a.Status!="pending" || a.Digest!=hash || m.lifetime.Err()!=nil || !m.hostOperator(operator) {
-		return HostAction{},errors.New("request is unavailable or changed")
+	a, err := m.hostRead(id)
+	if m.config.HostOperations == nil || err != nil || a.Status != "pending" || a.Digest != hash || m.lifetime.Err() != nil || !m.hostOperator(operator) {
+		return HostAction{}, errors.New("request is unavailable or changed")
 	}
-	if approval!="once" && approval!="always" && approval!="deny" {return HostAction{},errors.New("invalid approval mode")}
+	if approval != "once" && approval != "always" && approval != "deny" {
+		return HostAction{}, errors.New("invalid approval mode")
+	}
 	var guard *os.File
-	if approval!="deny" {
-		if approval=="always" && !a.alwaysEligible() {return HostAction{},errors.New("always allow is unavailable for this operation")}
-		guard,err=m.hostGuard(a)
-		if err!=nil{return HostAction{},err}
-		if approval=="always" {
-			if err:=m.saveHostGrant(a,operator);err!=nil{guard.Close();return HostAction{},err}
+	if approval != "deny" {
+		if approval == "always" && !a.alwaysEligible() {
+			return HostAction{}, errors.New("always allow is unavailable for this operation")
+		}
+		guard, err = m.hostGuard(a)
+		if err != nil {
+			return HostAction{}, err
+		}
+		if approval == "always" {
+			if err := m.saveHostGrant(a, operator); err != nil {
+				guard.Close()
+				return HostAction{}, err
+			}
 		}
 	}
-	a.Decided,a.DecidedBy,a.Approval=timestamp(),operator,approval
-	a.Status="denied"
-	if guard!=nil {a.Status="running"} else {a.Finished=a.Decided}
-	if err:=writeJSON(m.hostPath(a.ID),a);err!=nil{
-		if guard!=nil{guard.Close()}
-		return HostAction{},err
+	a.Decided, a.DecidedBy, a.Approval = timestamp(), operator, approval
+	a.Status = "denied"
+	if guard != nil {
+		a.Status = "running"
+	} else {
+		a.Finished = a.Decided
 	}
-	m.audit("",operator,"host_decided",map[string]any{"id":id,"approval":approval,"digest":hash})
-	if guard!=nil{m.jobs.Add(1);go m.runHost(a,guard)}
-	return a,nil
+	if err := writeJSON(m.hostPath(a.ID), a); err != nil {
+		if guard != nil {
+			guard.Close()
+		}
+		return HostAction{}, err
+	}
+	m.audit("", operator, "host_decided", map[string]any{"id": id, "approval": approval, "digest": hash})
+	if guard != nil {
+		m.jobs.Add(1)
+		go m.runHost(a, guard)
+	}
+	return a, nil
 }
 
 type hostOutput struct {
@@ -385,7 +424,7 @@ func hostDashboard(w http.ResponseWriter, r *http.Request, m *Manager, origin, o
 		}
 		// Pending and recent results; cap response size without discarding history.
 		sort.SliceStable(rows, func(i, j int) bool { return rows[i].Status == "pending" && rows[j].Status != "pending" })
-		sendJSON(w, map[string]any{"actions": rows[:min(len(rows), 32)], "grants":m.hostGrantViews(grants)})
+		sendJSON(w, map[string]any{"actions": rows[:min(len(rows), 32)], "grants": m.hostGrantViews(grants)})
 	case "/dashboard/host-decision":
 		origins := r.Header.Values("Origin")
 		if r.Method != http.MethodPost || len(origins) != 1 || origins[0] != origin || r.Header.Get("Content-Type") != "application/json" {
@@ -396,16 +435,21 @@ func hostDashboard(w http.ResponseWriter, r *http.Request, m *Manager, origin, o
 			ID      string `json:"id"`
 			Digest  string `json:"digest"`
 			Approve *bool  `json:"approve"`
-			Mode string `json:"mode,omitempty"`
+			Mode    string `json:"mode,omitempty"`
 		}
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
 		decoder.DisallowUnknownFields()
-		if decoder.Decode(&decision) != nil || decoder.Decode(new(any)) != io.EOF || (decision.Approve==nil)==(decision.Mode=="") {
+		if decoder.Decode(&decision) != nil || decoder.Decode(new(any)) != io.EOF || (decision.Approve == nil) == (decision.Mode == "") {
 			http.Error(w, "Invalid decision", 400)
 			return
 		}
-		mode:=decision.Mode
-		if decision.Approve!=nil {mode="deny";if *decision.Approve{mode="once"}}
+		mode := decision.Mode
+		if decision.Approve != nil {
+			mode = "deny"
+			if *decision.Approve {
+				mode = "once"
+			}
+		}
 		value, err := m.hostDecide(decision.ID, decision.Digest, operator, mode)
 		if err != nil {
 			http.Error(w, fmt.Sprint(err), 409)
@@ -413,12 +457,24 @@ func hostDashboard(w http.ResponseWriter, r *http.Request, m *Manager, origin, o
 		}
 		sendJSON(w, value)
 	case "/dashboard/host-revoke":
-		if r.Method!=http.MethodPost || len(r.Header.Values("Origin"))!=1 || r.Header.Get("Origin")!=origin || r.Header.Get("Content-Type")!="application/json" {http.Error(w,"Decision origin or method rejected",403);return}
-		var request struct{ID string `json:"id"`}
-		decoder:=json.NewDecoder(http.MaxBytesReader(w,r.Body,2048));decoder.DisallowUnknownFields()
-		if decoder.Decode(&request)!=nil||decoder.Decode(new(any))!=io.EOF {http.Error(w,"Invalid revocation",400);return}
-		if err:=m.revokeHostGrant(request.ID,operator);err!=nil{http.Error(w,err.Error(),409);return}
-		sendJSON(w,map[string]bool{"revoked":true})
+		if r.Method != http.MethodPost || len(r.Header.Values("Origin")) != 1 || r.Header.Get("Origin") != origin || r.Header.Get("Content-Type") != "application/json" {
+			http.Error(w, "Decision origin or method rejected", 403)
+			return
+		}
+		var request struct {
+			ID string `json:"id"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&request) != nil || decoder.Decode(new(any)) != io.EOF {
+			http.Error(w, "Invalid revocation", 400)
+			return
+		}
+		if err := m.revokeHostGrant(request.ID, operator); err != nil {
+			http.Error(w, err.Error(), 409)
+			return
+		}
+		sendJSON(w, map[string]bool{"revoked": true})
 	default:
 		http.NotFound(w, r)
 	}
