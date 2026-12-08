@@ -151,7 +151,7 @@ func TestWSLMCP(t *testing.T) {
 	token := base64.RawURLEncoding.EncodeToString([]byte(newID() + newID()))
 	peerToken := base64.RawURLEncoding.EncodeToString([]byte(newID() + newID()))
 	tailConfig := TailnetDashboardConfig{Port: tailPort, Host: "relay.fixture.ts.net", UserLogin: "owner@example.invalid"}
-	config := Config{TailnetDashboard: &tailConfig, HostOperations: &HostOperationsConfig{TailnetApproval: true, Operations: map[string]HostOperation{"fixture-status": {Argv: []string{"/usr/bin/printf", "HOST_APPROVED_OK"}, Cwd: source, Timeout: 10}}}, Workspace: work, State: state, Sources: map[string]string{"reference": source}, ReadOnly: []string{"reference"},
+	config := Config{TailnetDashboard: &tailConfig, HostOperations: &HostOperationsConfig{TailnetApproval: true, Operations: map[string]HostOperation{"fixture-status": {Argv: []string{"/usr/bin/printf", "HOST_APPROVED_OK"}, Cwd: source, Timeout: 10}, "relay-status": {Argv: []string{"/usr/bin/systemctl", "--user", "is-active", "agentrelay.service"}, Cwd: source, Timeout: 15, AllowAlways: true}}}, Workspace: work, State: state, Sources: map[string]string{"reference": source}, ReadOnly: []string{"reference"},
 		Workers: 2, Registry: true, Browser: os.Getenv("AGENTRELAY_E2E_BROWSER"), LocalDashboardPort: dashboardPort,
 		Gopls: os.Getenv("AGENTRELAY_E2E_GOPLS"), GoToolchain: os.Getenv("AGENTRELAY_E2E_GOROOT"),
 		GoBuildToolchain: os.Getenv("AGENTRELAY_E2E_BUILD_GOROOT"),
@@ -251,6 +251,7 @@ func TestWSLMCP(t *testing.T) {
 	r.call("chat_create", map[string]any{"project": "other"}, nil, false)
 	verifyCrossIdentityWrites(t, r, peer)
 	verifyHostApproval(t, r, peer, base, localDashboard, token, tailConfig)
+	verifyHostGrant(t, r, peer, tailConfig)
 	r.call("chat_create", map[string]any{"project": "reference", "source": "reference"}, nil, false)
 	for _, path := range []string{".env.local", "outside-link", "outside-hardlink", "../app/package.json"} {
 		r.call("chat_read", map[string]any{"project": "reference", "path": path}, nil, true)
@@ -914,7 +915,7 @@ func verifyHostApproval(t *testing.T, r, peer *relayTest, mcpBase, dashboardBase
 	t.Helper()
 	var catalog map[string]HostOperation
 	r.call("chat_host_operations", map[string]any{}, &catalog, false)
-	if len(catalog) != 1 || catalog["fixture-status"].Argv[1] != "HOST_APPROVED_OK" {
+	if len(catalog) != 2 || catalog["fixture-status"].Argv[1] != "HOST_APPROVED_OK" || !catalog["relay-status"].AllowAlways {
 		t.Fatal("missing fixed operation")
 	}
 	var a, retry HostAction
@@ -982,4 +983,97 @@ func verifyHostApproval(t *testing.T, r, peer *relayTest, mcpBase, dashboardBase
 	if denied.ID != a.ID || denied.Status != "denied" || denied.ExitCode != nil || denied.Output != "" || denied.Finished == 0 || denied.DecidedBy != "tailnet:"+tail.UserLogin {
 		t.Fatalf("denied request executed: %+v", denied)
 	}
+}
+
+func verifyHostGrant(t *testing.T, r, peer *relayTest, tail TailnetDashboardConfig) {
+	t.Helper()
+	base := "http://127.0.0.1:" + strconv.Itoa(tail.Port)
+	origin := "https://" + tail.Host
+	request := func(client *relayTest, op, id string) HostAction {
+		var a HostAction
+		client.call("chat_host_request", map[string]any{"operation": op, "request_id": id, "reason": "always approval fixture"}, &a, false)
+		return a
+	}
+	get := func(client *relayTest, a HostAction) HostAction {
+		var result HostAction
+		client.call("chat_host_get", map[string]any{"id": a.ID, "wait_seconds": 15}, &result, false)
+		return result
+	}
+	post := func(path string, body map[string]any, login, from string, want int) {
+		t.Helper()
+		payload, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPost, base+path, bytes.NewReader(payload))
+		req.Host = tail.Host
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("Tailscale-User-Login", login)
+		req.Header.Set("Origin", from)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != want {
+			raw, _ := io.ReadAll(resp.Body)
+			t.Fatalf("grant endpoint %s: %d expected %d: %s", path, resp.StatusCode, want, raw)
+		}
+	}
+	decide := func(a HostAction, mode string, want int) {
+		post("/dashboard/host-decision", map[string]any{"id": a.ID, "digest": a.Digest, "mode": mode}, tail.UserLogin, origin, want)
+	}
+	unsafe := request(r, "fixture-status", "always-unsafe")
+	decide(unsafe, "always", 409)
+	decide(unsafe, "deny", 200)
+	a := request(r, "relay-status", "always-first")
+	if a.Status != "pending" {
+		t.Fatalf("new permission bypassed: %+v", a)
+	}
+	decide(a, "always", 200)
+	first := get(r, a)
+	if first.Approval != "always" || first.ExitCode == nil || first.Status == "pending" || first.Status == "running" {
+		t.Fatalf("grant not executed: %+v", first)
+	}
+	auto := request(r, "relay-status", "always-next")
+	if auto.Approval != "automatic" || auto.Status != "running" {
+		t.Fatalf("grant not reused: %+v", auto)
+	}
+	final := get(r, auto)
+	if final.ExitCode == nil || final.Approval != "automatic" {
+		t.Fatalf("automatic result missing: %+v", final)
+	}
+	replay := request(r, "relay-status", "always-next")
+	if replay.ID != auto.ID {
+		t.Fatal("automatic retry duplicated")
+	}
+	other := request(peer, "relay-status", "always-peer")
+	if other.Status != "pending" {
+		t.Fatal("cross identity automatic approval")
+	}
+	decide(other, "deny", 200)
+	req, _ := http.NewRequest(http.MethodGet, base+"/dashboard/host-actions", nil)
+	req.Host = tail.Host
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("Tailscale-User-Login", tail.UserLogin)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listing struct {
+		Grants []hostGrantView `json:"grants"`
+	}
+	err = json.NewDecoder(resp.Body).Decode(&listing)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != 200 || len(listing.Grants) != 1 || !listing.Grants[0].Active {
+		t.Fatalf("missing grant listing: %+v %v", listing, err)
+	}
+	revocation := map[string]any{"id": listing.Grants[0].ID}
+	post("/dashboard/host-revoke", revocation, "other@example.invalid", origin, 403)
+	post("/dashboard/host-revoke", revocation, tail.UserLogin, "https://other.invalid", 403)
+	post("/dashboard/host-revoke", revocation, tail.UserLogin, origin, 200)
+	after := request(r, "relay-status", "always-revoked")
+	if after.Status != "pending" {
+		t.Fatal("revocation ineffective")
+	}
+	decide(after, "deny", 200)
+	t.Log("always allow, exact requester, replay, unsafe denial, revocation verified")
 }

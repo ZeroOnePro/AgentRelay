@@ -280,3 +280,6 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .host-row p { margin:.4rem 0; color:var(--muted); }
 .host-row pre { white-space:pre-wrap; overflow-wrap:anywhere; background:var(--canvas); padding:.6rem; max-height:12rem; overflow:auto; }
 .host-row button { margin-right:.5rem; }
+
+#host-permissions { margin: .75rem; }
+.host-row button { margin-top: .45rem; }

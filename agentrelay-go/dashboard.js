@@ -225,7 +225,7 @@ function hostRow(value) {
   const item = document.createElement('article');
   item.className = 'host-row';
   const title = document.createElement('h3');
-  title.textContent = value.operation + ' · ' + value.status;
+  title.textContent = value.operation + ' · ' + (statusLabels[value.status] || value.status) + (value.approval === 'automatic' ? ' · 자동 승인' : '');
   const meta = document.createElement('p');
   meta.textContent = value.client + ' · ' + new Date(value.created_at * 1000).toLocaleString();
   const reason = document.createElement('p');
@@ -239,16 +239,18 @@ function hostRow(value) {
     item.append(log);
   }
   if (value.status === 'pending') {
-    for (const [label, approve] of [['허용', true], ['거부', false]]) {
+    const choices = [['한 번 허용', 'once'], ...(value.allow_always ? [['항상 허용', 'always']] : []), ['거부', 'deny']];
+    for (const [label, mode] of choices) {
       const button = document.createElement('button');
       button.type = 'button';
-      button.className = approve ? 'primary-button' : 'secondary-button';
+      button.className = mode === 'once' ? 'primary-button' : 'secondary-button';
       button.textContent = label;
       button.addEventListener('click', async () => {
-        if (approve && !window.confirm('표시된 호스트 작업을 한 번 허용하시겠습니까?')) return;
+        if (mode === 'once' && !window.confirm('표시된 호스트 작업을 한 번 허용하시겠습니까?')) return;
+        if (mode === 'always' && !window.confirm(value.client + '의 동일한 서비스 상태 조회를 이후 자동 허용하시겠습니까? 권한 관리에서 철회할 수 있습니다.')) return;
         for (const b of item.querySelectorAll('button')) b.disabled = true;
         try {
-          await hostAPI('/dashboard/host-decision', {id: value.id, digest: value.digest, approve});
+          await hostAPI('/dashboard/host-decision', {id: value.id, digest: value.digest, mode});
           await refreshHost();
         } catch (error) {
           $('host-message').textContent = error.message;
@@ -260,12 +262,40 @@ function hostRow(value) {
   }
   return item;
 }
+function hostGrantRow(value) {
+  const row = document.createElement('article');
+  row.className = 'host-row';
+  const title = document.createElement('h3');
+  title.textContent = value.operation + (value.active ? ' · 항상 허용' : ' · 구성 변경으로 비활성');
+  const who = document.createElement('p');
+  who.textContent = value.client;
+  row.append(title, who);
+  if (value.argv) {
+    const command = document.createElement('pre');
+    command.textContent = JSON.stringify(value.argv);
+    row.append(command);
+  }
+  const button = document.createElement('button');
+  button.type = 'button'; button.className = 'secondary-button';
+  button.textContent = '허용 철회';
+  button.addEventListener('click', async () => {
+    if (!window.confirm('이 작업의 이후 자동 허용을 철회하시겠습니까?')) return;
+    button.disabled = true;
+    try { await hostAPI('/dashboard/host-revoke', {id: value.id}); await refreshHost(); }
+    catch (error) { $('host-message').textContent = error.message; button.disabled = false; }
+  });
+  row.append(button);
+  return row;
+}
 async function refreshHost() {
   if (hostPanel.hidden || hostLoading) return;
   hostLoading = true;
   try {
     const result = await hostAPI('/dashboard/host-actions');
     $('host-list').replaceChildren(...result.actions.map(hostRow));
+    const grants = result.grants || [];
+    $('host-grants').replaceChildren(...grants.map(hostGrantRow));
+    $('host-grants-empty').hidden = grants.length > 0;
     $('host-message').textContent = result.actions.length ? '' : '등록된 운영 요청이 없습니다.';
   } catch (error) {
     $('host-message').textContent = error.message;
