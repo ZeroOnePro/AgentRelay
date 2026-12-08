@@ -31,6 +31,7 @@
     <section id="host-panel" class="surface" hidden aria-labelledby="host-title">
       <div class="panel-heading"><h2 id="host-title">운영 승인함</h2><button id="host-refresh" class="secondary-button" type="button">새로고침</button></div>
       <p class="empty-message" id="host-message" role="status">Tailscale 계정으로 인증되었습니다.</p><div id="host-list"></div>
+      <details class="checkpoint-panel" id="release-maintenance" hidden><summary>릴리스 관리 · 업데이트 / 롤백</summary><div id="release-list"></div></details>
       <details class="checkpoint-panel" id="host-permissions"><summary>권한 관리 · 항상 허용</summary><p id="host-grants-empty" class="empty-message">항상 허용한 작업이 없습니다.</p><div id="host-grants"></div></details>
     </section>
     <section id="workspace" aria-labelledby="workspace-title" hidden>

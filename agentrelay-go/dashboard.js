@@ -211,6 +211,7 @@ moreLog.addEventListener('click', loadLog);
 if (tokenlessDashboard) connect();
 
 const hostPanel = $('host-panel');
+const releaseLabels = {activate:'업데이트',rollback:'롤백'};
 let hostLoading = false;
 async function hostAPI(path, body) {
   const response = await fetch(path, {
@@ -225,13 +226,13 @@ function hostRow(value) {
   const item = document.createElement('article');
   item.className = 'host-row';
   const title = document.createElement('h3');
-  title.textContent = value.operation + ' · ' + (statusLabels[value.status] || value.status) + (value.approval === 'automatic' ? ' · 자동 승인' : '');
+  title.textContent = value.operation + ' · ' + (value.status === 'release_running' ? '릴리스 전환 중' : (statusLabels[value.status] || value.status)) + (value.approval === 'automatic' ? ' · 자동 승인' : '');
   const meta = document.createElement('p');
   meta.textContent = value.client + ' · ' + new Date(value.created_at * 1000).toLocaleString();
   const reason = document.createElement('p');
   reason.textContent = value.reason;
   const details = document.createElement('pre');
-  details.textContent = '호스트 작업 · ' + value.cwd + '\n' + JSON.stringify(value.argv) + '\n시간 제한: ' + value.timeout_seconds + '초';
+  details.textContent = value.release ? ('릴리스 변경 · ' + value.release.kind + '\n현재: ' + value.release.from + '\n대상: ' + value.release.to + '\nSHA-256: ' + value.release.sha256) : ('호스트 작업 · ' + value.cwd + '\n' + JSON.stringify(value.argv) + '\n시간 제한: ' + value.timeout_seconds + '초');
   item.append(title, meta, reason, details);
   if (value.output) {
     const log = document.createElement('pre');
@@ -287,6 +288,25 @@ function hostGrantRow(value) {
   row.append(button);
   return row;
 }
+function releaseRow([name,value]) {
+  const row = document.createElement('article');
+  row.className = 'host-row';
+  const title = document.createElement('h3');
+  title.textContent = (releaseLabels[value.release.kind] || value.release.kind) + ' · ' + value.release.to.slice(0,12);
+  const info = document.createElement('p');
+  info.textContent = '현재 ' + value.release.from.slice(0,12) + ' → 대상 ' + value.release.to.slice(0,12);
+  const button = document.createElement('button');
+  button.type = 'button'; button.className = 'secondary-button'; button.textContent = '승인 요청';
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    try {
+      const id = 'release-' + Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2,'0')).join('');
+      await hostAPI('/dashboard/host-release-request', {operation:name,request_id:id});
+      await refreshHost();
+    } catch (error) { $('host-message').textContent = error.message; button.disabled = false; }
+  });
+  row.append(title,info,button);return row;
+}
 async function refreshHost() {
   if (hostPanel.hidden || hostLoading) return;
   hostLoading = true;
@@ -296,6 +316,9 @@ async function refreshHost() {
     const grants = result.grants || [];
     $('host-grants').replaceChildren(...grants.map(hostGrantRow));
     $('host-grants-empty').hidden = grants.length > 0;
+    const releases = Object.entries(result.releases || {});
+    $('release-maintenance').hidden = releases.length === 0;
+    $('release-list').replaceChildren(...releases.map(releaseRow));
     $('host-message').textContent = result.actions.length ? '' : '등록된 운영 요청이 없습니다.';
   } catch (error) {
     $('host-message').textContent = error.message;

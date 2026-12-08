@@ -10,7 +10,7 @@ import (
 // Automatic permission is intentionally narrower than the manually reviewed catalog.
 // Host builds/tests may execute arbitrary project code; they never qualify here.
 func (op HostOperation) alwaysEligible() bool {
-	if !op.AllowAlways || len(op.Argv) < 4 || len(op.Argv) > 5 || op.Argv[0] != "/usr/bin/systemctl" || op.Argv[1] != "--user" || op.Argv[2] != "is-active" {
+	if op.Release!=nil || !op.AllowAlways || len(op.Argv) < 4 || len(op.Argv) > 5 || op.Argv[0] != "/usr/bin/systemctl" || op.Argv[1] != "--user" || op.Argv[2] != "is-active" {
 		return false
 	}
 	seen := map[string]bool{}
