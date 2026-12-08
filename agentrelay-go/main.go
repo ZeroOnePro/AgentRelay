@@ -27,6 +27,7 @@ var (
 )
 
 type Config struct {
+	HostOperations     *HostOperationsConfig   `json:"host_operations,omitempty"`
 	Workspace          string                  `json:"workspace"`
 	State              string                  `json:"state"`
 	Sources            map[string]string       `json:"source_projects"`
@@ -166,6 +167,21 @@ func validateLayout(config Config) (Config, error) {
 		for _, root := range []string{config.Workspace, config.State} {
 			if within(config.GoBuildToolchain, root) || within(root, config.GoBuildToolchain) {
 				return config, errors.New("Go build tooling must be separate from workspace and state")
+			}
+		}
+	}
+	if config.HostOperations != nil {
+		if err := config.HostOperations.validate(config.Workspace, config.State); err != nil {
+			return config, err
+		}
+		if config.Auth.Mode == "bearer" {
+			if config.Auth.Token != "" && strings.EqualFold(digest([]byte(config.Auth.Token)), config.HostOperations.TokenHash) {
+				return config, errors.New("operator token must differ from connector tokens")
+			}
+			for _, token := range config.Auth.Tokens {
+				if strings.EqualFold(digest([]byte(token)), config.HostOperations.TokenHash) {
+					return config, errors.New("operator token must differ from connector tokens")
+				}
 			}
 		}
 	}

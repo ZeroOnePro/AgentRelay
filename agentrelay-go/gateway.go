@@ -280,11 +280,15 @@ func localDashboardGateway(manager *Manager, port int) http.Handler {
 			http.Error(w, "Origin rejected", http.StatusForbidden)
 			return
 		}
+		path := r.URL.EscapedPath()
+		if strings.HasPrefix(path, "/dashboard/host-") {
+			hostDashboard(w, r, manager, "http://"+host)
+			return
+		}
 		if r.Method != http.MethodGet {
 			http.NotFound(w, r)
 			return
 		}
-		path := r.URL.EscapedPath()
 		if crossSiteDashboardRequest(r) {
 			http.Error(w, "Cross-origin dashboard access rejected", http.StatusForbidden)
 			return

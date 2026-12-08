@@ -98,6 +98,7 @@ type Project struct {
 }
 
 type Manager struct {
+	hostMu    sync.Mutex
 	config    Config
 	mu        sync.RWMutex
 	projects  map[string]*Project
@@ -132,6 +133,10 @@ func openManager(config Config) (*Manager, error) {
 		workers: make(chan struct{}, config.Workers), admission: make(chan struct{}, config.Workers*2),
 	}
 	if err := manager.recover(); err != nil {
+		manager.Close()
+		return nil, err
+	}
+	if err := manager.recoverHostOperations(); err != nil {
 		manager.Close()
 		return nil, err
 	}

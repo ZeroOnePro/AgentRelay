@@ -209,3 +209,78 @@ project.addEventListener('change', () => {
 $('refresh').addEventListener('click', refresh);
 moreLog.addEventListener('click', loadLog);
 if (tokenlessDashboard) connect();
+
+const hostPanel = $('host-panel');
+let operatorToken = '';
+let hostLoading = false;
+async function hostAPI(path, body) {
+  const response = await fetch(path, {
+    method: body ? 'POST' : 'GET',
+    headers: {'X-AgentRelay-Operator': operatorToken, ...(body ? {'Content-Type': 'application/json'} : {})},
+    body: body ? JSON.stringify(body) : undefined, cache: 'no-store',
+  });
+  if (!response.ok) throw new Error('운영 승인함 요청 실패 (' + response.status + ')');
+  return response.json();
+}
+function hostRow(value) {
+  const item = document.createElement('article');
+  item.className = 'host-row';
+  const title = document.createElement('h3');
+  title.textContent = value.operation + ' · ' + value.status;
+  const meta = document.createElement('p');
+  meta.textContent = value.client + ' · ' + new Date(value.created_at * 1000).toLocaleString();
+  const reason = document.createElement('p');
+  reason.textContent = value.reason;
+  const details = document.createElement('pre');
+  details.textContent = '호스트 작업 · ' + value.cwd + '\n' + JSON.stringify(value.argv) + '\n시간 제한: ' + value.timeout_seconds + '초';
+  item.append(title, meta, reason, details);
+  if (value.output) {
+    const log = document.createElement('pre');
+    log.textContent = value.output;
+    item.append(log);
+  }
+  if (value.status === 'pending') {
+    for (const [label, approve] of [['허용', true], ['거부', false]]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = approve ? 'primary-button' : 'secondary-button';
+      button.textContent = label;
+      button.addEventListener('click', async () => {
+        if (approve && !window.confirm('표시된 호스트 작업을 한 번 허용하시겠습니까?')) return;
+        for (const b of item.querySelectorAll('button')) b.disabled = true;
+        try {
+          await hostAPI('/dashboard/host-decision', {id: value.id, digest: value.digest, approve});
+          await refreshHost();
+        } catch (error) {
+          $('host-message').textContent = error.message;
+          for (const b of item.querySelectorAll('button')) b.disabled = false;
+        }
+      });
+      item.append(button);
+    }
+  }
+  return item;
+}
+async function refreshHost() {
+  if (!operatorToken || hostLoading) return;
+  hostLoading = true;
+  try {
+    const result = await hostAPI('/dashboard/host-actions');
+    $('host-list').replaceChildren(...result.actions.map(hostRow));
+    $('host-message').textContent = result.actions.length ? '' : '등록된 운영 요청이 없습니다.';
+  } catch (error) {
+    $('host-message').textContent = error.message;
+  } finally { hostLoading = false; }
+}
+if (tokenlessDashboard) {
+  fetch('/dashboard/host-enabled', {cache:'no-store'}).then(r => r.ok ? r.json() : null).then(r => {
+    hostPanel.hidden = !r?.enabled;
+  }).catch(() => {});
+  $('host-connect').addEventListener('click', () => {
+    operatorToken = $('operator-token').value.trim();
+    $('operator-token').value = '';
+    refreshHost();
+  });
+  $('host-refresh').addEventListener('click', refreshHost);
+  window.setInterval(refreshHost, 3000);
+}
