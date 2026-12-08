@@ -132,10 +132,11 @@ func TestWSLMCP(t *testing.T) {
 	listener.Close()
 	base := "http://127.0.0.1:" + strconv.Itoa(port)
 	token := base64.RawURLEncoding.EncodeToString([]byte(newID() + newID()))
+	peerToken := base64.RawURLEncoding.EncodeToString([]byte(newID() + newID()))
 	config := Config{Workspace: work, State: state, Sources: map[string]string{"reference": source}, ReadOnly: []string{"reference"},
 		Workers: 2, Registry: true, Browser: os.Getenv("AGENTRELAY_E2E_BROWSER"),
 		Gopls: os.Getenv("AGENTRELAY_E2E_GOPLS"), GoToolchain: os.Getenv("AGENTRELAY_E2E_GOROOT"),
-		Auth: AuthConfig{Mode: "bearer", PublicURL: "https://test-relay.invalid/mcp", Tokens: map[string]string{"e2e": token}}}
+		Auth: AuthConfig{Mode: "bearer", PublicURL: "https://test-relay.invalid/mcp", Tokens: map[string]string{"e2e": token, "peer": peerToken}}}
 	cfg, _ := json.Marshal(config)
 	file(cfgPath, string(cfg))
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -172,12 +173,12 @@ func TestWSLMCP(t *testing.T) {
 			_ = process.Wait()
 		}
 	})
-	connect := func() *relayTest {
+	connect := func(credential string) *relayTest {
 		t.Helper()
 		client := mcp.NewClient(&mcp.Implementation{Name: "AgentRelay Go E2E", Version: "1"}, nil)
 		session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 			Endpoint: base + "/mcp", DisableStandaloneSSE: true, MaxRetries: -1,
-			HTTPClient: &http.Client{Transport: authenticatedTransport(token), Timeout: 20 * time.Second},
+			HTTPClient: &http.Client{Transport: authenticatedTransport(credential), Timeout: 20 * time.Second},
 		}, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -213,14 +214,17 @@ func TestWSLMCP(t *testing.T) {
 		}
 		resp.Body.Close()
 	}
-	r := connect()
+	r := connect(token)
 	defer r.session.Close()
+	peer := connect(peerToken)
+	defer peer.session.Close()
 	tools, err := r.session.ListTools(ctx, nil)
 	if err != nil || len(tools.Tools) != 19 {
 		t.Fatalf("unexpected MCP discovery: %v, %v", tools, err)
 	}
 	r.call("chat_create", map[string]any{"project": "app"}, nil, false)
 	r.call("chat_create", map[string]any{"project": "other"}, nil, false)
+	verifyCrossIdentityWrites(t, r, peer)
 	r.call("chat_create", map[string]any{"project": "reference", "source": "reference"}, nil, false)
 	for _, path := range []string{".env.local", "outside-link", "outside-hardlink", "../app/package.json"} {
 		r.call("chat_read", map[string]any{"project": "reference", "path": path}, nil, true)
@@ -320,16 +324,16 @@ test('numeric strings',()=>assert.equal(require('./value.cjs')('2'), true));`+"\
 	r.call("chat_terminal_open", map[string]any{"project": "app", "request_id": "pty", "argv": []string{
 		"bash", "-ec", `test -t 0; echo 'PTY READY'; IFS= read -r line; printf 'received=%s\n' "$line"; stty size < /dev/tty`,
 	}}, &tty, false)
-	parallel := r.command("other", "parallel", "bash", "-ec", "echo PEER READY; sleep 4")
+	parallel := peer.command("other", "parallel", "bash", "-ec", "echo PEER READY; sleep 4")
 	r.running("app", tty.ID, "PTY READY")
 	r.running("other", parallel.ID, "PEER READY")
 	pointers := []jobPointer{{Project: "app", JobID: tty.ID}, {Project: "other", JobID: parallel.ID}}
 	var overlap batchPage
 	r.call("chat_jobs", map[string]any{"jobs": pointers}, &overlap, false)
-	if len(overlap.Pending) != 2 || overlap.Jobs[0].Status != "running" || overlap.Jobs[1].Status != "running" {
+	if len(overlap.Pending) != 2 || overlap.Jobs[0].Status != "running" || overlap.Jobs[1].Status != "running" || overlap.Jobs[1].Client != "peer" {
 		t.Fatalf("jobs did not overlap: %+v", overlap)
 	}
-	r.call("chat_run", map[string]any{"project": "app", "request_id": "overlap", "argv": []string{"true"}}, nil, true)
+	peer.call("chat_run", map[string]any{"project": "app", "request_id": "overlap", "argv": []string{"true"}}, nil, true)
 	r.call("chat_terminal_resize", map[string]any{"project": "app", "job_id": tty.ID, "rows": 32, "columns": 120}, nil, false)
 	var sent map[string]any
 	r.call("chat_terminal_input", map[string]any{"project": "app", "job_id": tty.ID, "text": "hello\n"}, &sent, false)
@@ -368,6 +372,13 @@ test('numeric strings',()=>assert.equal(require('./value.cjs')('2'), true));`+"\
 	r.require("other", blocked, "failed", "hardlink outside")
 	checkpoint := fmt.Sprintf("Passed %s and committed %s", passed.ID, commit)
 	r.call("chat_checkpoint", map[string]any{"project": "app", "text": checkpoint, "expected_revision": 0}, nil, false)
+	var handoff WorkspaceStatus
+	peer.call("chat_workspace", map[string]any{"project": "app"}, &handoff, false)
+	if handoff.Context.Text != checkpoint || handoff.Context.Revision != 1 {
+		t.Fatalf("second identity did not recover checkpoint: %+v", handoff.Context)
+	}
+	peer.call("chat_checkpoint", map[string]any{"project": "app", "text": "stale", "expected_revision": 0}, nil, true)
+	peer.session.Close()
 	crash := r.command("app", "crash", "bash", "-ec", "echo CRASH READY; sleep 300")
 	r.running("app", crash.ID, "CRASH READY")
 	r.session.Close()
@@ -376,7 +387,7 @@ test('numeric strings',()=>assert.equal(require('./value.cjs')('2'), true));`+"\
 	}
 	_ = process.Wait()
 	start()
-	recovered := connect()
+	recovered := connect(token)
 	defer recovered.session.Close()
 	recovered.require("app", crash, "interrupted", "CRASH READY")
 	var workspace WorkspaceStatus
@@ -387,6 +398,51 @@ test('numeric strings',()=>assert.equal(require('./value.cjs')('2'), true));`+"\
 	recovered.require("app", recovered.command("app", "post-restart", "git", "rev-parse", "HEAD"), "succeeded", commit)
 	recovered.call("chat_inspect", map[string]any{"project": "reference", "request_id": "recovered-index", "symbol": "Target"}, &inspection, false)
 	assertIndex(t, recovered.require("reference", inspection, "succeeded", "Target"), 0, 4)
+}
+
+func verifyCrossIdentityWrites(t *testing.T, first, second *relayTest) {
+	t.Helper()
+	const path = "handoff.txt"
+	first.call("chat_write", map[string]any{"project": "other", "path": path, "text": "base", "expected_sha256": "NEW"}, nil, false)
+	var original FileResult
+	second.call("chat_read", map[string]any{"project": "other", "path": path}, &original, false)
+	if original.Text == nil || *original.Text != "base" {
+		t.Fatal("second identity cannot read shared workspace")
+	}
+	type result struct {
+		reply *mcp.CallToolResult
+		err error
+		value string
+	}
+	results := make(chan result, 2)
+	for i, client := range []*relayTest{first, second} {
+		value := fmt.Sprintf("writer-%d", i)
+		go func(client *relayTest, value string) {
+			reply, err := client.session.CallTool(client.ctx, &mcp.CallToolParams{
+				Name: "chat_write", Arguments: map[string]any{
+					"project": "other", "path": path, "text": value, "expected_sha256": original.SHA,
+				},
+			})
+			results <- result{reply: reply, err: err, value: value}
+		}(client, value)
+	}
+	successes := 0
+	var winner string
+	for i := 0; i < 2; i++ {
+		got := <-results
+		if got.err != nil || got.reply == nil {
+			t.Fatalf("write transport error: %v", got.err)
+		}
+		if !got.reply.IsError {
+			successes++
+			winner = got.value
+		}
+	}
+	var current FileResult
+	first.call("chat_read", map[string]any{"project": "other", "path": path}, &current, false)
+	if successes != 1 || current.Text == nil || *current.Text != winner {
+		t.Fatalf("expected one successful compare-and-swap, got %d; file: %+v", successes, current)
+	}
 }
 
 func verifyDashboardLog(t *testing.T, base, token string, job Job, expected string) {
