@@ -171,6 +171,9 @@ func (m *Manager) run(ctx context.Context, p *Project, op *operation, opts Setti
 		settings.Gopls = m.config.Gopls
 		settings.GoToolchain = m.config.GoToolchain
 	}
+	if opts.Kind == "command" || opts.Kind == "terminal" {
+		settings.GoBuildToolchain = m.config.GoBuildToolchain
+	}
 	if m.config.Browser != "" {
 		settings.Browser = filepath.Dir(m.config.Browser)
 	}

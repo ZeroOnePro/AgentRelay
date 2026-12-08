@@ -16,5 +16,6 @@
     "introspection_client_id": "",
     "introspection_client_secret": "",
     "subject": ""
-  }
+  },
+  "go_build_toolchain": ""
 }

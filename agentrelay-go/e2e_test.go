@@ -145,6 +145,7 @@ func TestWSLMCP(t *testing.T) {
 	config := Config{Workspace: work, State: state, Sources: map[string]string{"reference": source}, ReadOnly: []string{"reference"},
 		Workers: 2, Registry: true, Browser: os.Getenv("AGENTRELAY_E2E_BROWSER"), LocalDashboardPort: dashboardPort,
 		Gopls: os.Getenv("AGENTRELAY_E2E_GOPLS"), GoToolchain: os.Getenv("AGENTRELAY_E2E_GOROOT"),
+		GoBuildToolchain: os.Getenv("AGENTRELAY_E2E_BUILD_GOROOT"),
 		Auth: AuthConfig{Mode: "bearer", PublicURL: "https://test-relay.invalid/mcp", Tokens: map[string]string{"e2e": token, "peer": peerToken}}}
 	cfg, _ := json.Marshal(config)
 	file(cfgPath, string(cfg))
@@ -257,6 +258,11 @@ func TestWSLMCP(t *testing.T) {
 	assertIndex(t, symbols, 0, 4)
 	verifyIncrementalEdits(t, r)
 	verifyGoNavigation(t, r, callLine, config.Gopls != "")
+	if config.GoBuildToolchain != "" {
+		r.call("chat_write", map[string]any{"project": "other", "path": "main.go", "text": "package main\nfunc main() { println(\"OFFLINE_GO_OK\") }\n", "expected_sha256": "NEW"}, nil, false)
+		r.require("other", r.command("other", "go-build-runtime", "bash", "-ec", `test "$(go env GOROOT)" = /go-toolchain; test "$(go env GOTOOLCHAIN)" = local; test "$(go env GOPROXY)" = off; test ! -w /go-toolchain; go build -o /tmp/go-probe main.go; /tmp/go-probe`), "succeeded", "OFFLINE_GO_OK")
+	}
+
 	var metadata map[string]any
 	r.call("chat_npm_metadata", map[string]any{"project": "app", "name": "is-number", "version": "7.0.0"}, &metadata, false)
 	const integrity = "sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng=="
