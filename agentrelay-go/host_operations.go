@@ -27,8 +27,8 @@ type HostOperation struct {
 }
 
 type HostOperationsConfig struct {
-	TailnetApproval bool `json:"tailnet_approval"`
-	Operations map[string]HostOperation `json:"operations"`
+	TailnetApproval bool                     `json:"tailnet_approval"`
+	Operations      map[string]HostOperation `json:"operations"`
 }
 
 func (c *HostOperationsConfig) validate(work, state string) error {
@@ -67,7 +67,7 @@ type HostAction struct {
 	Status    string  `json:"status"`
 	Created   float64 `json:"created_at"`
 	Decided   float64 `json:"decided_at,omitempty"`
-	DecidedBy string `json:"decided_by,omitempty"`
+	DecidedBy string  `json:"decided_by,omitempty"`
 	Finished  float64 `json:"finished_at,omitempty"`
 	ExitCode  *int    `json:"exit_code,omitempty"`
 	Output    string  `json:"output,omitempty"`
@@ -326,14 +326,18 @@ func registerHostTools(s *mcp.Server, m *Manager) {
 		Operation string `json:"operation"`
 		Request   string `json:"request_id"`
 		Reason    string `json:"reason"`
-	}) (HostAction, error) { return m.hostRequest(a.Operation, a.Request, actor(ctx), a.Reason) })
+	}) (HostAction, error) {
+		return m.hostRequest(a.Operation, a.Request, actor(ctx), a.Reason)
+	})
 	register(s, "chat_host_get", "Read your host action. Wait 0–15 seconds for approval and execution result; repeat using the same ID during active chat.", func(ctx context.Context, a struct {
 		ID   string `json:"id"`
 		Wait int    `json:"wait_seconds,omitempty"`
-	}) (HostAction, error) { return waitUntil(ctx, a.Wait, func() (HostAction, bool, error) {
-		v, err := m.hostGet(a.ID, actor(ctx))
-		return v, v.Status == "pending" || v.Status == "running", err
-	}) })
+	}) (HostAction, error) {
+		return waitUntil(ctx, a.Wait, func() (HostAction, bool, error) {
+			v, err := m.hostGet(a.ID, actor(ctx))
+			return v, v.Status == "pending" || v.Status == "running", err
+		})
+	})
 }
 
 func hostDashboard(w http.ResponseWriter, r *http.Request, m *Manager, origin, operator string) {

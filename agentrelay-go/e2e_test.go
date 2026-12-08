@@ -139,7 +139,10 @@ func TestWSLMCP(t *testing.T) {
 	dashboardPort := dashboardListener.Addr().(*net.TCPAddr).Port
 	dashboardListener.Close()
 	tailListener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil { listener.Close(); t.Fatal(err) }
+	if err != nil {
+		listener.Close()
+		t.Fatal(err)
+	}
 	tailPort := tailListener.Addr().(*net.TCPAddr).Port
 	tailListener.Close()
 	listener.Close()
@@ -147,8 +150,8 @@ func TestWSLMCP(t *testing.T) {
 	localDashboard := "http://127.0.0.1:" + strconv.Itoa(dashboardPort)
 	token := base64.RawURLEncoding.EncodeToString([]byte(newID() + newID()))
 	peerToken := base64.RawURLEncoding.EncodeToString([]byte(newID() + newID()))
-	tailConfig := TailnetDashboardConfig{Port:tailPort, Host:"relay.fixture.ts.net", UserLogin:"owner@example.invalid"}
-	config := Config{TailnetDashboard:&tailConfig, HostOperations: &HostOperationsConfig{TailnetApproval:true, Operations: map[string]HostOperation{"fixture-status": {Argv: []string{"/usr/bin/printf", "HOST_APPROVED_OK"}, Cwd: source, Timeout: 10}}}, Workspace: work, State: state, Sources: map[string]string{"reference": source}, ReadOnly: []string{"reference"},
+	tailConfig := TailnetDashboardConfig{Port: tailPort, Host: "relay.fixture.ts.net", UserLogin: "owner@example.invalid"}
+	config := Config{TailnetDashboard: &tailConfig, HostOperations: &HostOperationsConfig{TailnetApproval: true, Operations: map[string]HostOperation{"fixture-status": {Argv: []string{"/usr/bin/printf", "HOST_APPROVED_OK"}, Cwd: source, Timeout: 10}}}, Workspace: work, State: state, Sources: map[string]string{"reference": source}, ReadOnly: []string{"reference"},
 		Workers: 2, Registry: true, Browser: os.Getenv("AGENTRELAY_E2E_BROWSER"), LocalDashboardPort: dashboardPort,
 		Gopls: os.Getenv("AGENTRELAY_E2E_GOPLS"), GoToolchain: os.Getenv("AGENTRELAY_E2E_GOROOT"),
 		GoBuildToolchain: os.Getenv("AGENTRELAY_E2E_BUILD_GOROOT"),
@@ -924,16 +927,24 @@ func verifyHostApproval(t *testing.T, r, peer *relayTest, mcpBase, dashboardBase
 	r.call("chat_host_request", map[string]any{"operation": "fixture-status", "request_id": "host-proof", "reason": "changed"}, nil, true)
 	r.call("chat_host_request", map[string]any{"operation": "unknown", "request_id": "not-approved", "reason": "fixture"}, nil, true)
 	peer.call("chat_host_get", map[string]any{"id": a.ID}, nil, true)
-	tailBase := "http://127.0.0.1:"+strconv.Itoa(tail.Port)
-	origin := "https://"+tail.Host
+	tailBase := "http://127.0.0.1:" + strconv.Itoa(tail.Port)
+	origin := "https://" + tail.Host
 	decision := func(base, login, from, hash string, approve bool, status int) {
 		t.Helper()
 		payload, _ := json.Marshal(map[string]any{"id": a.ID, "digest": hash, "approve": approve})
 		req, _ := http.NewRequest(http.MethodPost, base+"/dashboard/host-decision", bytes.NewReader(payload))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+connectorToken)
-		if base==tailBase {req.Host=tail.Host;req.Header.Set("X-Forwarded-Proto","https");if login!=""{req.Header.Set("Tailscale-User-Login",login)}}
-		if from != "" { req.Header.Set("Origin", from) }
+		if base == tailBase {
+			req.Host = tail.Host
+			req.Header.Set("X-Forwarded-Proto", "https")
+			if login != "" {
+				req.Header.Set("Tailscale-User-Login", login)
+			}
+		}
+		if from != "" {
+			req.Header.Set("Origin", from)
+		}
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
