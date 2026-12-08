@@ -48,7 +48,7 @@ func tailnetDashboardGateway(manager *Manager, cfg TailnetDashboardConfig) http.
 			return
 		}
 		if strings.HasPrefix(r.URL.EscapedPath(), "/dashboard/host-") {
-			hostDashboard(w, r, manager, "https://"+cfg.Host)
+			hostDashboard(w, r, manager, "https://"+cfg.Host, "tailnet:"+identity[0])
 			return
 		}
 		if r.Method != http.MethodGet {

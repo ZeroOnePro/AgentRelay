@@ -18,15 +18,14 @@ func TestHostOperationPolicy(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	token := strings.Repeat("x", 43)
-	cfg := Config{Workspace: work, State: state, Workers: 1, HostOperations: &HostOperationsConfig{TokenHash: digest([]byte(token)), Operations: map[string]HostOperation{"status": {Argv: []string{"/usr/bin/printf", "ok"}, Cwd: cwd, Timeout: 5}}}}
+	cfg := Config{Workspace: work, State: state, Workers: 1, TailnetDashboard: &TailnetDashboardConfig{Port: 8773, Host: "relay.example.ts.net", UserLogin: "owner@example.invalid"}, HostOperations: &HostOperationsConfig{TailnetApproval: true, Operations: map[string]HostOperation{"status": {Argv: []string{"/usr/bin/printf", "ok"}, Cwd: cwd, Timeout: 5}}}}
 	if _, err := validateLayout(cfg); err != nil {
 		t.Fatal(err)
 	}
-	same := cfg
-	same.Auth = AuthConfig{Mode: "bearer", Token: token}
-	if _, err := validateLayout(same); err == nil {
-		t.Fatal("connector token reused as operator token")
+	withoutTailnet := cfg
+	withoutTailnet.TailnetDashboard = nil
+	if _, err := validateLayout(withoutTailnet); err == nil {
+		t.Fatal("approval without private dashboard accepted")
 	}
 	op := cfg.HostOperations.Operations["status"]
 	op.Cwd = work

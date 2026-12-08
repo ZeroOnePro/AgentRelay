@@ -3,9 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,14 +27,13 @@ type HostOperation struct {
 }
 
 type HostOperationsConfig struct {
-	TokenHash  string                   `json:"operator_token_sha256"`
-	Operations map[string]HostOperation `json:"operations"`
+	TailnetApproval bool                     `json:"tailnet_approval"`
+	Operations      map[string]HostOperation `json:"operations"`
 }
 
 func (c *HostOperationsConfig) validate(work, state string) error {
-	decoded, err := hex.DecodeString(c.TokenHash)
-	if err != nil || len(decoded) != 32 || len(c.Operations) == 0 || len(c.Operations) > 16 {
-		return errors.New("configure separate operator token hash and 1–16 fixed host operations")
+	if !c.TailnetApproval || len(c.Operations) == 0 || len(c.Operations) > 16 {
+		return errors.New("explicitly enable Tailscale approval and configure 1–16 fixed host operations")
 	}
 	for name, op := range c.Operations {
 		if !projectPattern.MatchString(name) || checkArgs(op.Argv) != nil || len(op.Argv) > 16 || op.Timeout < 1 || op.Timeout > 120 {
@@ -71,6 +67,7 @@ type HostAction struct {
 	Status    string  `json:"status"`
 	Created   float64 `json:"created_at"`
 	Decided   float64 `json:"decided_at,omitempty"`
+	DecidedBy string  `json:"decided_by,omitempty"`
 	Finished  float64 `json:"finished_at,omitempty"`
 	ExitCode  *int    `json:"exit_code,omitempty"`
 	Output    string  `json:"output,omitempty"`
@@ -190,7 +187,7 @@ func (m *Manager) hostGet(id, client string) (HostAction, error) {
 	}
 	return a, nil
 }
-func (m *Manager) hostDecide(id, hash string, approve bool) (HostAction, error) {
+func (m *Manager) hostDecide(id, hash, operator string, approve bool) (HostAction, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	m.hostMu.Lock()
@@ -225,6 +222,7 @@ func (m *Manager) hostDecide(id, hash string, approve bool) (HostAction, error) 
 		}
 	}
 	a.Decided = timestamp()
+	a.DecidedBy = operator
 	a.Status = "denied"
 	if approve {
 		a.Status = "running"
@@ -237,7 +235,7 @@ func (m *Manager) hostDecide(id, hash string, approve bool) (HostAction, error) 
 		}
 		return HostAction{}, err
 	}
-	m.audit("", "operator", "host_decided", map[string]any{"id": id, "approve": approve, "digest": hash})
+	m.audit("", operator, "host_decided", map[string]any{"id": id, "approve": approve, "digest": hash})
 	if approve {
 		m.jobs.Add(1)
 		go m.runHost(a, guard)
@@ -328,40 +326,33 @@ func registerHostTools(s *mcp.Server, m *Manager) {
 		Operation string `json:"operation"`
 		Request   string `json:"request_id"`
 		Reason    string `json:"reason"`
-	}) (HostAction, error) { return m.hostRequest(a.Operation, a.Request, actor(ctx), a.Reason) })
+	}) (HostAction, error) {
+		return m.hostRequest(a.Operation, a.Request, actor(ctx), a.Reason)
+	})
 	register(s, "chat_host_get", "Read your host action. Wait 0–15 seconds for approval and execution result; repeat using the same ID during active chat.", func(ctx context.Context, a struct {
 		ID   string `json:"id"`
 		Wait int    `json:"wait_seconds,omitempty"`
-	}) (HostAction, error) { return waitUntil(ctx, a.Wait, func() (HostAction, bool, error) {
-		v, err := m.hostGet(a.ID, actor(ctx))
-		return v, v.Status == "pending" || v.Status == "running", err
-	}) })
+	}) (HostAction, error) {
+		return waitUntil(ctx, a.Wait, func() (HostAction, bool, error) {
+			v, err := m.hostGet(a.ID, actor(ctx))
+			return v, v.Status == "pending" || v.Status == "running", err
+		})
+	})
 }
 
-func hostDashboard(w http.ResponseWriter, r *http.Request, m *Manager, origin string) {
+func hostDashboard(w http.ResponseWriter, r *http.Request, m *Manager, origin, operator string) {
 	dashboardCSP(w)
-	if m == nil || crossSiteDashboardRequest(r) {
+	if m == nil || operator == "" || crossSiteDashboardRequest(r) {
 		http.NotFound(w, r)
 		return
 	}
 	cfg := m.config.HostOperations
 	if r.URL.EscapedPath() == "/dashboard/host-enabled" && r.Method == http.MethodGet {
-		sendJSON(w, map[string]bool{"enabled": cfg != nil})
+		sendJSON(w, map[string]bool{"enabled": cfg != nil && cfg.TailnetApproval})
 		return
 	}
-	if cfg == nil || crossSiteDashboardRequest(r) || r.URL.RawQuery != "" || r.URL.ForceQuery {
+	if cfg == nil || !cfg.TailnetApproval || r.URL.RawQuery != "" || r.URL.ForceQuery {
 		http.NotFound(w, r)
-		return
-	}
-	headers := r.Header.Values("X-AgentRelay-Operator")
-	expected, _ := hex.DecodeString(cfg.TokenHash)
-	if len(headers) != 1 || !bearerPattern.MatchString(headers[0]) {
-		http.Error(w, "Operator authentication required", 401)
-		return
-	}
-	hash := sha256.Sum256([]byte(headers[0]))
-	if subtle.ConstantTimeCompare(expected, hash[:]) != 1 {
-		http.Error(w, "Operator authentication required", 401)
 		return
 	}
 	switch r.URL.EscapedPath() {
@@ -397,7 +388,7 @@ func hostDashboard(w http.ResponseWriter, r *http.Request, m *Manager, origin st
 			http.Error(w, "Invalid decision", 400)
 			return
 		}
-		value, err := m.hostDecide(decision.ID, decision.Digest, *decision.Approve)
+		value, err := m.hostDecide(decision.ID, decision.Digest, operator, *decision.Approve)
 		if err != nil {
 			http.Error(w, fmt.Sprint(err), 409)
 			return
