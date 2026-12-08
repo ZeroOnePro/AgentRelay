@@ -150,7 +150,7 @@ func (m *Manager) hostDecide(id,hash string,approve bool)(HostAction,error){
  var guard *os.File
  if approve {
   current,ok:=m.config.HostOperations.Operations[a.Operation]
-  if !ok || hostDigest(current,a.Operation,a.Request,a.Client,a.Reason)!=a.Digest ||
+  if !ok || hostDigest(a.HostOperation,a.Operation,a.Request,a.Client,a.Reason)!=a.Digest || hostDigest(current,a.Operation,a.Request,a.Client,a.Reason)!=a.Digest ||
    m.config.HostOperations.validate(m.config.Workspace,m.config.State)!=nil {
    return HostAction{},errors.New("operation definition changed; request again")
   }
