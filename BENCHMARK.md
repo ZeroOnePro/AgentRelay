@@ -24,7 +24,7 @@ Claude reported synthetic commit `a0e92062a922afc5fa417d03f2bfbec7b57e5fdf` and 
 
 ## ChatGPT Chat over Secure MCP Tunnel
 
-In ordinary Chat, the AgentRelay MCP tools installed `is-number@7.0.0` in a new synthetic workspace, observed the intended `npm test` assertion failure, repaired the function and then passed both tests. The workspace recorded a local Git commit and checkpoint revision 1. A later read-only Chat tool call recovered the checkpoint with the legacy service stopped. The local records confirmed the relevant package, test and Git jobs.
+In ordinary Chat, the AgentRelay MCP tools installed `is-number@7.0.0` in a new synthetic workspace, observed the intended `npm test` assertion failure, repaired the function and then passed both tests. The workspace recorded a local Git commit and checkpoint revision 1. A later read-only Chat tool call recovered the checkpoint. The local records confirmed the relevant package, test and Git jobs.
 
 ## AgentRelay operations verification on 2026-12-07
 
@@ -41,9 +41,9 @@ Two independent synthetic workspaces ran concurrently for 26.4 seconds and passe
 
 Cross-client Claude handoff and concurrent writes across separate client identities remain open.
 
-## Measurement boundary
+## Historical measurement boundary
 
-The reply-size and legacy regression figures below are from the pre-Go preview.
+These figures describe earlier verification, not a fresh run of the standalone source.
 
 | Metric | Status |
 | --- | --- |
@@ -52,10 +52,6 @@ The reply-size and legacy regression figures below are from the pre-Go preview.
 | Intentional Node test failure, then successful retry | Exit 1 then exit 0 |
 | Fixture dependency installation | Real npm download under registry policy, followed by offline install |
 | Real browser | Playwright and locally staged Chromium, inside the offline namespace |
-| Successful MCP replies in the WSL fixture | 45 replies and 62,366 UTF-8 bytes in one recorded run, measured from serialized MCP results. Negative transport checks and rejected tool calls are outside this count. |
-| Regression tests | 317 passed after incorporating the concurrent host-automation changes in current main |
-| Pre-Go side-by-side local service | Local MCP rejected anonymous requests and discovered 14 tools with authentication. The existing Harness service and tunnel remained active. |
-| Existing deployment | WSL Dev Harness 0.11.30 before the parallel AgentRelay release |
 | Comparative ChatGPT, Claude, Codex and Claude Code latency/tokens | Unmeasured |
 
 Performance comparisons and model token-use measurements remain open.

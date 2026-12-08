@@ -1,6 +1,6 @@
 # AgentRelay MCP tools
 
-The AgentRelay MCP endpoint uses Streamable HTTP at `/mcp`. The existing WSL Dev Harness server still publishes its original tools and capability schema.
+The AgentRelay MCP endpoint uses Streamable HTTP at `/mcp`.
 
 | Tool | Use |
 | --- | --- |

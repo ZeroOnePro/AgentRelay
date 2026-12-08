@@ -1,4 +1,4 @@
-module github.com/ZeroOnePro/WSL-Dev-Harness/agentrelay
+module github.com/ZeroOnePro/AgentRelay/agentrelay
 
 go 1.25.0
 
