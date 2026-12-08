@@ -27,7 +27,99 @@ type Diagnostics struct {
 
 var (
 	tapCount = regexp.MustCompile(`^# (tests|suites|pass|fail|cancelled|skipped|todo)\s+(\d+)$`)
-	location = regexp.MustCompile(`^([^[:space:]:]+):(\d+)(?::(\d+))?:\s*(.{1,400})$`)
+	location = regexp.MustCompile(`^([^[:space:]:]+):(\d+)(?::(\d+))?:\s*(.{1,400})package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/creack/pty"
+	"golang.org/x/sys/unix"
+)
+
+type Diagnostics struct {
+	Issues []map[string]string `json:"issues"`
+	Counts map[string]int      `json:"tap_counts"`
+}
+
+var (
+	tapCount = regexp.MustCompile(`^# (tests|suites|pass|fail|cancelled|skipped|todo)\s+(\d+)$`)
+	)
+	goFailure = regexp.MustCompile(`^--- FAIL: \S+`)
+	cargoFailure = regexp.MustCompile(`^test .+ \.\.\. FAILEDpackage main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/creack/pty"
+	"golang.org/x/sys/unix"
+)
+
+type Diagnostics struct {
+	Issues []map[string]string `json:"issues"`
+	Counts map[string]int      `json:"tap_counts"`
+}
+
+var (
+	tapCount = regexp.MustCompile(`^# (tests|suites|pass|fail|cancelled|skipped|todo)\s+(\d+)$`)
+	)
+	pytestFailure = regexp.MustCompile(`^FAILED \S+`)
+	gradleFailure = regexp.MustCompile(`^> Task \S+ FAILEDpackage main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/creack/pty"
+	"golang.org/x/sys/unix"
+)
+
+type Diagnostics struct {
+	Issues []map[string]string `json:"issues"`
+	Counts map[string]int      `json:"tap_counts"`
+}
+
+var (
+	tapCount = regexp.MustCompile(`^# (tests|suites|pass|fail|cancelled|skipped|todo)\s+(\d+)$`)
+	)
+	unittestFailure = regexp.MustCompile(`^(FAIL|ERROR): \S+`)
 )
 
 func diagnostics(path string) Diagnostics {
@@ -57,7 +149,9 @@ func diagnostics(path string) Diagnostics {
 			result.Issues = append(result.Issues, map[string]string{
 				"path": fields[1], "line": fields[2], "column": fields[3], "message": fields[4]})
 		} else if strings.HasPrefix(line, "not ok ") || strings.HasPrefix(line, "AssertionError") ||
-			strings.HasPrefix(line, "Error [") || strings.HasPrefix(line, "npm ERR!") {
+			strings.HasPrefix(line, "Error [") || strings.HasPrefix(line, "npm ERR!") ||
+			goFailure.MatchString(line) || cargoFailure.MatchString(line) || pytestFailure.MatchString(line) ||
+			gradleFailure.MatchString(line) || unittestFailure.MatchString(line) {
 			runes := []rune(line)
 			result.Issues = append(result.Issues, map[string]string{"message": string(runes[:min(len(runes), 400)])})
 		}

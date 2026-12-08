@@ -20,3 +20,5 @@ Supply a unique `request_id` per operation. Reuse it with identical inputs if th
 For Go navigation, send a workspace-relative `path`, one-based `line` and `column` in UTF-16 code units, and a `mode`. Use the function declaration for call hierarchy and a declaration or usage for references. Locations are workspace-relative. A partial result can reflect excluded files or output limits. Call hierarchy covers static calls. Retrieve the structured JSON from the job log.
 
 Start with `chat_workspace` for known work, then use the latest checkpoint revision and actual job status. For a new task, inspect `AGENTS.md` and related files, run the shortest useful checks, and verify the final Git state and test exit codes. Use `git diff --` with relevant paths to narrow output. A Chat connection may require its own confirmation for write tools depending on client configuration.
+
+Diagnostic summaries identify TAP counts and common Go, Rust/Cargo, pytest, Python unittest and Gradle failure lines. Summaries are bounded hints, not a replacement for the command exit status or test evidence. They do not infer a test pass from absent failure lines.
