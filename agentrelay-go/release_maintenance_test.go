@@ -67,3 +67,11 @@ func TestReleaseResultSurvivesRestart(t *testing.T){
  if err:=writeJSON(filepath.Join(m.hostDir(),a.ID+".release-result"),result);err!=nil{t.Fatal(err)}
  if got:=m.releaseResult(a);got.Status!="succeeded"||got.ExitCode==nil||*got.ExitCode!=0{t.Fatalf("result not restored: %+v",got)}
 }
+
+func TestReleaseCandidatesExplicit(t *testing.T){
+ a,b:=strings.Repeat("a",40),strings.Repeat("b",40)
+ cfg:=Config{ReleaseMaintenance:true,ReleaseCandidates:[]string{a}}
+ if !releaseAllowed(cfg,a)||releaseAllowed(cfg,b)||releaseAllowed(cfg,"../outside"){t.Fatal("release allowlist failed")}
+ cfg.ReleaseMaintenance=false
+ if releaseAllowed(cfg,a){t.Fatal("disabled broker allowed candidate")}
+}

@@ -12,8 +12,8 @@ import (
  "os/exec"
  "path/filepath"
  "regexp"
- "sort"
  "strings"
+ "syscall"
  "time"
 
  "golang.org/x/sys/unix"
@@ -36,7 +36,7 @@ func releaseHome() (app,config string,err error) {
 func releaseFileHash(path string, limit int64)(string,error){
  real,err:=filepath.EvalSymlinks(path);if err!=nil||real!=path{return "",errors.New("release file is not canonical")}
  f,err:=os.Open(path);if err!=nil{return "",err};defer f.Close()
- info,err:=f.Stat();if err!=nil||!info.Mode().IsRegular()||info.Mode().Perm()&0022!=0||info.Size()>limit||info.Size()<1{return "",errors.New("untrusted or oversized release file")}
+ info,err:=f.Stat();if err!=nil||!info.Mode().IsRegular()||info.Mode().Perm()&0022!=0||info.Size()>limit||info.Size()<1||info.Sys().(*syscall.Stat_t).Nlink!=1||info.Sys().(*syscall.Stat_t).Uid!=uint32(os.Getuid()){return "",errors.New("untrusted or oversized release file")}
  // private release directories are locally controlled, never mounted in chat workspaces.
  h:=sha256.New();n,err:=io.Copy(h,io.LimitReader(f,limit+1));if err!=nil||n!=info.Size(){return "",errors.New("release file changed")}
  return hex.EncodeToString(h.Sum(nil)),nil
@@ -48,8 +48,8 @@ func releasePath(app,sha string)(string,error){
  for _,p:=range []string{app,filepath.Join(app,"releases"),dir} {
   info,err:=os.Lstat(p);if err!=nil||!info.IsDir()||info.Mode().Perm()&0077!=0||!localToolPath(p,true){return "",errors.New("release directory not private")}
  }
- marker,err:=os.ReadFile(filepath.Join(dir,"commit"))
- if err!=nil||string(marker)!=sha+"\n"||!localToolPath(filepath.Join(dir,"agentrelay"),false){return "",errors.New("release not locally staged")}
+ marker,err:=releaseFileHash(filepath.Join(dir,"commit"),41)
+ if err!=nil||marker!=digest([]byte(sha+"\n"))||!localToolPath(filepath.Join(dir,"agentrelay"),false){return "",errors.New("release not locally staged")}
  return dir,nil
 }
 func releaseLink(app,name string)(string,error){
@@ -75,23 +75,20 @@ func releaseTarget(app,kind,to string)(ReleaseTarget,error){
  hash,err:=releaseFileHash(filepath.Join(target,"agentrelay"),128<<20);if err!=nil{return zero,err}
  return ReleaseTarget{Kind:kind,From:from,To:to,SHA256:hash},nil
 }
+func releaseAllowed(cfg Config,sha string)bool{
+ if !cfg.ReleaseMaintenance || !releaseSHA.MatchString(sha){return false}
+ for _,candidate:=range cfg.ReleaseCandidates{if candidate==sha{return true}}
+ return false
+}
 func (m *Manager) releaseCatalog()map[string]HostOperation{
  out:=map[string]HostOperation{}
  if !m.config.ReleaseMaintenance{return out}
  app,_,err:=releaseHome();if err!=nil{return out}
  from,err:=releaseLink(app,"current");if err!=nil{return out}
  previous,_:=releaseLink(app,"previous")
- entries,err:=os.ReadDir(filepath.Join(app,"releases"));if err!=nil{return out}
- // Bound hashing work. Only owner-staged releases are candidates.
- sort.Slice(entries,func(i,j int)bool{return entries[i].Name()<entries[j].Name()})
- candidates:=[]string{}
- if previous!=""&&previous!=from{candidates=append(candidates,previous)}
- for _,entry:=range entries{
-  if len(candidates)>=8{break}
-  sha:=entry.Name();if sha==from||sha==previous||!entry.IsDir()||!releaseSHA.MatchString(sha){continue}
-  candidates=append(candidates,sha)
- }
+ candidates:=m.config.ReleaseCandidates
  for _,sha:=range candidates{
+  if sha==from{continue}
   kind:="activate";if sha==previous{kind="rollback"}
   if t,err:=releaseTarget(app,kind,sha);err==nil{
    out["relay-release-"+sha]=HostOperation{Release:&t,Timeout:150,Cwd:app,Argv:[]string{"agentrelay-release",kind,sha}}
@@ -102,6 +99,7 @@ func (m *Manager) releaseCatalog()map[string]HostOperation{
 func (m *Manager) releaseOperation(name string)(HostOperation,bool){
  app,_,err:=releaseHome();if err!=nil||!strings.HasPrefix(name,"relay-release-"){return HostOperation{},false}
  sha:=strings.TrimPrefix(name,"relay-release-")
+ if !releaseAllowed(m.config,sha){return HostOperation{},false}
  kind:="activate";if prev,_:=releaseLink(app,"previous");prev==sha{kind="rollback"}
  t,err:=releaseTarget(app,kind,sha);if err!=nil{return HostOperation{},false}
  return HostOperation{Release:&t,Timeout:150,Cwd:app,Argv:[]string{"agentrelay-release",kind,sha}},true
@@ -135,7 +133,7 @@ func (m *Manager) startRelease(a HostAction,operator,approval string)(HostAction
   if row.Status=="release_running"||row.Status=="recovery_required"||row.Status=="running"||row.Status=="cleanup_pending"{return HostAction{},errors.New("another host or release operation is active or needs recovery")}
  }
  app,cfgPath,err:=releaseHome();if err!=nil{return HostAction{},err}
- cfg,err:=loadConfig(cfgPath);if err!=nil||!cfg.ReleaseMaintenance||cfg.State!=m.config.State||cfg.Workspace!=m.config.Workspace{return HostAction{},errors.New("production release config unavailable")}
+ cfg,err:=loadConfig(cfgPath);if err!=nil||!releaseAllowed(cfg,a.Release.To)||cfg.State!=m.config.State||cfg.Workspace!=m.config.Workspace{return HostAction{},errors.New("production release config unavailable")}
  executable,err:=os.Executable()
  expected:=filepath.Join(app,"releases",a.Release.From,"agentrelay")
  if err!=nil||executable!=expected||!localToolPath(expected,false){return HostAction{},errors.New("release broker must run from installed current release")}
@@ -180,7 +178,7 @@ func releaseCommand(timeout time.Duration,argv ...string)(string,error){
  var out hostOutput;cmd.Stdout=&out;cmd.Stderr=&out
  err:=cmd.Run();return strings.TrimSpace(out.buffer.String()),err
 }
-func restartRelease(path string)error{
+func restartRelease(path string,cfg Config)error{
  if _,err:=releaseCommand(38*time.Second,"/usr/bin/systemctl","--user","restart","agentrelay.service");err!=nil{return err}
  deadline:=time.Now().Add(12*time.Second)
  client:=&http.Client{Timeout:time.Second,CheckRedirect:func(*http.Request,[]*http.Request)error{return http.ErrUseLastResponse}}
@@ -189,11 +187,21 @@ func restartRelease(path string)error{
   actual,linkErr:=os.Readlink("/proc/"+pid+"/exe")
   if err==nil&&linkErr==nil&&actual==filepath.Join(path,"agentrelay"){
    response,err:=client.Post("http://127.0.0.1:8771/mcp","application/json",strings.NewReader("{}"))
-   if err==nil{response.Body.Close();if response.StatusCode==401{return nil}}
+   if err==nil{response.Body.Close();if response.StatusCode==401 && releaseDashboardHealthy(client,cfg){return nil}}
   }
   time.Sleep(300*time.Millisecond)
  }
  return errors.New("release process or anonymous MCP rejection not healthy")
+}
+func releaseDashboardHealthy(client *http.Client,cfg Config)bool{
+ if cfg.LocalDashboardPort!=0 {
+  resp,err:=client.Get(fmt.Sprintf("http://127.0.0.1:%d/dashboard",cfg.LocalDashboardPort));if err!=nil{return false};resp.Body.Close();if resp.StatusCode!=200{return false}
+ }
+ if cfg.TailnetDashboard!=nil {
+  // No forged proxy identity: the unauthenticated backend must reject.
+  resp,err:=client.Get(fmt.Sprintf("http://127.0.0.1:%d/dashboard",cfg.TailnetDashboard.Port));if err!=nil{return false};resp.Body.Close();if resp.StatusCode!=403{return false}
+ }
+ return true
 }
 func releaseWorker(cfgPath,id string)error{
  app,expected,err:=releaseHome();if err!=nil||cfgPath!=expected||!idPattern.MatchString(id)||os.Geteuid()==0{return errors.New("invalid release worker configuration")}
@@ -218,9 +226,9 @@ func releaseWorker(cfgPath,id string)error{
  // Serialize even retries against the local installer.
  install,err:=os.OpenFile(filepath.Join(app,"install.lock"),os.O_CREATE|os.O_RDWR,0600);if err!=nil{return finish(err)};defer install.Close()
  if err:=unix.Flock(int(install.Fd()),unix.LOCK_EX|unix.LOCK_NB);err!=nil{return finish(errors.New("local installer active; no release changed"))}
- target,err:=releaseTarget(app,a.Release.Kind,a.Release.To);if err!=nil||target!=*a.Release{return finish(errors.New("approved release no longer matches"))}
+ target,err:=releaseTarget(app,a.Release.Kind,a.Release.To);if err!=nil||!releaseAllowed(cfg,a.Release.To)||target!=*a.Release{return finish(errors.New("approved release no longer matches"))}
  targetBinary:=filepath.Join(app,"releases",target.To,"agentrelay")
  state,err:=releaseCommand(8*time.Second,targetBinary,"--config",cfgPath,"--print-state")
  if err!=nil||state!=cfg.State{return finish(errors.New("target release configuration incompatible"))}
- return finish(switchRelease(app,target,restartRelease))
+ return finish(switchRelease(app,target,func(path string)error{return restartRelease(path,cfg)}))
 }

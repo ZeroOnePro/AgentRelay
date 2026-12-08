@@ -29,6 +29,7 @@ var (
 type Config struct {
 	HostOperations     *HostOperationsConfig   `json:"host_operations,omitempty"`
 	ReleaseMaintenance bool `json:"release_maintenance,omitempty"`
+	ReleaseCandidates []string `json:"release_candidates,omitempty"`
 	Workspace          string                  `json:"workspace"`
 	State              string                  `json:"state"`
 	Sources            map[string]string       `json:"source_projects"`
@@ -172,6 +173,9 @@ func validateLayout(config Config) (Config, error) {
 		}
 	}
 	if config.ReleaseMaintenance && config.HostOperations == nil {return config,errors.New("release maintenance requires private operator approvals")}
+	if len(config.ReleaseCandidates)>8 || (!config.ReleaseMaintenance && len(config.ReleaseCandidates)>0){return config,errors.New("configure at most eight locally reviewed release candidates")}
+	seenReleases:=map[string]bool{}
+	for _,sha:=range config.ReleaseCandidates{if !releaseSHA.MatchString(sha)||seenReleases[sha]{return config,errors.New("invalid or duplicate release candidate")};seenReleases[sha]=true}
 	if config.HostOperations != nil {
 		if err := config.HostOperations.validate(config.Workspace, config.State); err != nil {
 			return config, err
