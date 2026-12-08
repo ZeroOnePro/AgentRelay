@@ -282,7 +282,7 @@ func localDashboardGateway(manager *Manager, port int) http.Handler {
 		}
 		path := r.URL.EscapedPath()
 		if strings.HasPrefix(path, "/dashboard/host-") {
-			hostDashboard(w, r, manager, "http://"+host)
+			http.NotFound(w, r)
 			return
 		}
 		if r.Method != http.MethodGet {

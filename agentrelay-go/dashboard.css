@@ -276,8 +276,6 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 }
 
 #host-panel { margin-bottom: 1rem; }
-.host-controls { display:flex; flex-wrap:wrap; gap:.6rem; align-items:center; padding:.85rem; }
-#operator-token { min-width:0; flex:1; background:var(--canvas); color:var(--ink); border:1px solid var(--line); padding:.5rem; border-radius:.4rem; }
 .host-row { padding: .9rem; border-top:1px solid var(--line); overflow-wrap:anywhere; }
 .host-row p { margin:.4rem 0; color:var(--muted); }
 .host-row pre { white-space:pre-wrap; overflow-wrap:anywhere; background:var(--canvas); padding:.6rem; max-height:12rem; overflow:auto; }

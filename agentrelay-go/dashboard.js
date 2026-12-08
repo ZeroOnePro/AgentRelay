@@ -211,12 +211,11 @@ moreLog.addEventListener('click', loadLog);
 if (tokenlessDashboard) connect();
 
 const hostPanel = $('host-panel');
-let operatorToken = '';
 let hostLoading = false;
 async function hostAPI(path, body) {
   const response = await fetch(path, {
     method: body ? 'POST' : 'GET',
-    headers: {'X-AgentRelay-Operator': operatorToken, ...(body ? {'Content-Type': 'application/json'} : {})},
+    headers: body ? {'Content-Type': 'application/json'} : {},
     body: body ? JSON.stringify(body) : undefined, cache: 'no-store',
   });
   if (!response.ok) throw new Error('운영 승인함 요청 실패 (' + response.status + ')');
@@ -262,7 +261,7 @@ function hostRow(value) {
   return item;
 }
 async function refreshHost() {
-  if (!operatorToken || hostLoading) return;
+  if (hostPanel.hidden || hostLoading) return;
   hostLoading = true;
   try {
     const result = await hostAPI('/dashboard/host-actions');
@@ -272,15 +271,11 @@ async function refreshHost() {
     $('host-message').textContent = error.message;
   } finally { hostLoading = false; }
 }
-if (tokenlessDashboard) {
+if (document.body.hasAttribute('data-tailnet-dashboard')) {
   fetch('/dashboard/host-enabled', {cache:'no-store'}).then(r => r.ok ? r.json() : null).then(r => {
     hostPanel.hidden = !r?.enabled;
-  }).catch(() => {});
-  $('host-connect').addEventListener('click', () => {
-    operatorToken = $('operator-token').value.trim();
-    $('operator-token').value = '';
     refreshHost();
-  });
+  }).catch(() => {});
   $('host-refresh').addEventListener('click', refreshHost);
   window.setInterval(refreshHost, 3000);
 }
