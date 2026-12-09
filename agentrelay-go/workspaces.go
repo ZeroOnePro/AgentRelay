@@ -64,6 +64,7 @@ type WorkspaceStatus struct {
 	Browser      *string    `json:"browser_executable"`
 	GoNavigation bool       `json:"go_navigation_available"`
 	GoBuild      bool       `json:"go_build_toolchain_available"`
+	BuildRuntimes []string `json:"build_runtimes"`
 	Jobs         []Job      `json:"recent_jobs"`
 	Context      Checkpoint `json:"context"`
 	LocalReview  bool       `json:"requires_local_review"`
@@ -328,7 +329,7 @@ func (m *Manager) status(p *Project) (WorkspaceStatus, error) {
 	defer p.mu.Unlock()
 	value := WorkspaceStatus{Project: p.name, Execution: "isolated, offline, Chat-controlled Go workers",
 		Profile: "development", Registry: m.config.Registry && !p.readOnly, LocalReview: p.quarantined,
-		GoNavigation: m.config.Gopls != "", GoBuild: m.config.GoBuildToolchain != ""}
+		GoNavigation: m.config.Gopls != "", GoBuild: m.config.GoBuildToolchain != "", BuildRuntimes: m.config.BuildRuntimes.available()}
 	if p.readOnly {
 		value.Profile = "read_only"
 	}

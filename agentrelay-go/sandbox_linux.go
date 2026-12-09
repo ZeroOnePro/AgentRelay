@@ -41,6 +41,7 @@ type sandboxRequest struct {
 	Job, Workspace, Cwd, Cache, Browser string
 	IndexCache, GoToolchain, Gopls      string
 	GoBuildToolchain                    string
+	BuildRuntimes BuildRuntimes
 	Identity                            identity
 	Argv                                []string
 	ReadOnly, Terminal, Internal        bool
@@ -254,10 +255,11 @@ func launch(encoded string) error {
 	}
 	if request.GoBuildToolchain != "" {
 		command = append(command, "--ro-bind", request.GoBuildToolchain, "/go-toolchain",
-			"--setenv", "PATH", "/go-toolchain/bin:/usr/bin:/bin", "--setenv", "GOROOT", "/go-toolchain",
+			"--setenv", "GOROOT", "/go-toolchain",
 			"--setenv", "GOTOOLCHAIN", "local", "--setenv", "GOPROXY", "off",
 			"--setenv", "GOSUMDB", "off", "--setenv", "GOTELEMETRY", "off", "--setenv", "GOVCS", "*:off")
 	}
+	command = append(command, request.BuildRuntimes.sandboxArgs(request.GoBuildToolchain != "")...)
 	if request.Gopls != "" {
 		command = append(command, "--ro-bind", request.Gopls, "/lsp/gopls", "--ro-bind", request.GoToolchain, "/lsp/go")
 	}
