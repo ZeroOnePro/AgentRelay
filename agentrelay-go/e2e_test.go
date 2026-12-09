@@ -155,6 +155,7 @@ func TestWSLMCP(t *testing.T) {
 		Workers: 2, Registry: true, Browser: os.Getenv("AGENTRELAY_E2E_BROWSER"), LocalDashboardPort: dashboardPort,
 		Gopls: os.Getenv("AGENTRELAY_E2E_GOPLS"), GoToolchain: os.Getenv("AGENTRELAY_E2E_GOROOT"),
 		GoBuildToolchain: os.Getenv("AGENTRELAY_E2E_BUILD_GOROOT"),
+		BuildRuntimes: BuildRuntimes{Node:os.Getenv("AGENTRELAY_E2E_NODE"),Rust:os.Getenv("AGENTRELAY_E2E_RUST"),Java:os.Getenv("AGENTRELAY_E2E_JAVA")},
 		Auth:             AuthConfig{Mode: "bearer", PublicURL: "https://test-relay.invalid/mcp", Tokens: map[string]string{"e2e": token, "peer": peerToken}}}
 	cfg, _ := json.Marshal(config)
 	file(cfgPath, string(cfg))
@@ -272,6 +273,16 @@ func TestWSLMCP(t *testing.T) {
 	if config.GoBuildToolchain != "" {
 		r.call("chat_write", map[string]any{"project": "other", "path": "main.go", "text": "package main\nfunc main() { println(\"OFFLINE_GO_OK\") }\n", "expected_sha256": "NEW"}, nil, false)
 		r.require("other", r.command("other", "go-build-runtime", "bash", "-ec", `test "$(go env GOROOT)" = /go-toolchain; test "$(go env GOTOOLCHAIN)" = local; test "$(go env GOPROXY)" = off; test ! -w /go-toolchain; go build -o /tmp/go-probe main.go; /tmp/go-probe`), "succeeded", "OFFLINE_GO_OK")
+	}
+
+	if config.BuildRuntimes.Node != "" {
+		r.require("other", r.command("other", "node-runtime", "bash", "-ec", `test "$(command -v node)" = /node-toolchain/bin/node; test "$(command -v npm)" = /node-toolchain/bin/npm; test ! -w /node-toolchain; node -e 'if(+process.versions.node.split(".")[0]<20)process.exit(1);console.log("NODE_RUNTIME_OK")'`), "succeeded", "NODE_RUNTIME_OK")
+	}
+	if config.BuildRuntimes.Rust != "" {
+		r.require("other", r.command("other", "rust-runtime", "bash", "-ec", `test "$(command -v cargo)" = /rust-toolchain/bin/cargo; test "$CARGO_NET_OFFLINE" = true; test ! -w /rust-toolchain; d=$(mktemp -d /work/.rust-probe.XXXXXX); trap 'rm -rf -- "$d"' EXIT; cd "$d"; cargo init --quiet --bin --name relay_probe; printf 'fn main(){println!("RUST_RUNTIME_OK");}' >src/main.rs; cargo run --quiet --offline`), "succeeded", "RUST_RUNTIME_OK")
+	}
+	if config.BuildRuntimes.Java != "" {
+		r.require("other", r.command("other", "java-runtime", "bash", "-ec", `test "$JAVA_HOME" = /java-toolchain; test ! -w /java-toolchain; d=$(mktemp -d /work/.java-probe.XXXXXX); trap 'rm -rf -- "$d"' EXIT; cd "$d"; printf 'class RelayProbe {public static void main(String[] a){System.out.println("JAVA_RUNTIME_OK");}}' >RelayProbe.java; javac RelayProbe.java; java -cp . RelayProbe`), "succeeded", "JAVA_RUNTIME_OK")
 	}
 
 	var metadata map[string]any

@@ -39,6 +39,7 @@ type Config struct {
 	Gopls              string                  `json:"go_lsp_executable,omitempty"`
 	GoToolchain        string                  `json:"go_lsp_toolchain,omitempty"`
 	GoBuildToolchain   string                  `json:"go_build_toolchain,omitempty"`
+	BuildRuntimes BuildRuntimes `json:"build_runtimes,omitempty"`
 	Workers            int                     `json:"workers"`
 	Auth               AuthConfig              `json:"auth"`
 	LocalDashboardPort int                     `json:"local_dashboard_port,omitempty"`
@@ -172,6 +173,7 @@ func validateLayout(config Config) (Config, error) {
 			}
 		}
 	}
+	if err := config.BuildRuntimes.validate(config.Workspace,config.State,config.Sources); err != nil { return config,err }
 	if config.ReleaseMaintenance && config.HostOperations == nil {
 		return config, errors.New("release maintenance requires private operator approvals")
 	}

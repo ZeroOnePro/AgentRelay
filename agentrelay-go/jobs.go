@@ -173,7 +173,9 @@ func (m *Manager) run(ctx context.Context, p *Project, op *operation, opts Setti
 	}
 	if opts.Kind == "command" || opts.Kind == "terminal" {
 		settings.GoBuildToolchain = m.config.GoBuildToolchain
+		settings.BuildRuntimes = m.config.BuildRuntimes
 	}
+	if opts.Kind == "npm_install" { settings.BuildRuntimes.Node = m.config.BuildRuntimes.Node }
 	if m.config.Browser != "" {
 		settings.Browser = filepath.Dir(m.config.Browser)
 	}
