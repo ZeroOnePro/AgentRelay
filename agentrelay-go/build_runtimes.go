@@ -49,7 +49,7 @@ func (r *BuildRuntimes) validateRoot(root,work,state string,sources map[string]s
 		// npm relative links remain usable; absolute links do not survive relocation.
 		if err:=filepath.WalkDir(p,func(path string,d os.DirEntry,err error)error{
 			if err!=nil{return err}
-			if path!=p && restricted(d.Name()) && !(e.name=="node" && d.IsDir() && d.Name()=="node_modules"){return errors.New("restricted file in runtime distribution")}
+			if path!=p && restricted(d.Name()) && !(e.name=="node" && d.IsDir() && d.Name()=="node_modules"){rel, _ := filepath.Rel(p, path); return fmt.Errorf("restricted runtime path %q", rel)}
 			if d.Type()&os.ModeSymlink!=0{
 				link,err:=os.Readlink(path)
 				if err!=nil || filepath.IsAbs(link){return errors.New("runtime contains absolute or invalid symlink")}
