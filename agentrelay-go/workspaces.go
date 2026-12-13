@@ -335,6 +335,11 @@ func (m *Manager) status(p *Project) (WorkspaceStatus, error) {
 	} else if _, ok := m.config.artifactPolicy(p.name); ok {
 		value.Artifacts = "Read /artifacts in chat_run. Export a new /work file with chat_run argv [agentrelay-export, basename, lowercase_sha256]."
 	}
+	if m.config.Personal {
+		value.Execution = "Private WSL user session with normal filesystem and network access. Run chat_run, chat_pipeline and chat_terminal_open directly. Use pwd and real host paths. No Baton."
+		value.Profile = "personal"
+		value.Artifacts = ""
+	}
 	if m.config.Browser != "" {
 		browser := "/browser/" + filepath.Base(m.config.Browser)
 		value.Browser = &browser

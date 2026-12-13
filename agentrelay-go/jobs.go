@@ -211,11 +211,16 @@ func (m *Manager) run(ctx context.Context, p *Project, op *operation, opts Setti
 		}
 		fmt.Fprintln(output, "Verified registry tarballs against package-lock.json")
 	}
-	job.Status, job.ExitCode = runSandbox(ctx, p, op, settings, opts, output)
+	personal := m.config.Personal && job.Client == "chatgpt-tunnel" && !p.readOnly && (opts.Kind == "command" || opts.Kind == "terminal")
+	job.Status, job.ExitCode = runManagedJob(ctx, p, op, settings, opts, output, personal)
 }
 
-func runSandbox(ctx context.Context, p *Project, op *operation, request sandboxRequest, opts Settings, output *boundedLog) (string, *int) {
-	cmd, err := sandboxCommand(request, opts.Limits)
+func runManagedJob(ctx context.Context, p *Project, op *operation, request sandboxRequest, opts Settings, output *boundedLog, personal bool) (string, *int) {
+	launch := sandboxCommand
+	if personal {
+		launch = personalCommand
+	}
+	cmd, err := launch(request, opts.Limits)
 	if err != nil {
 		fmt.Fprintln(output, err)
 		return "failed", nil
@@ -281,6 +286,9 @@ func runSandbox(ctx context.Context, p *Project, op *operation, request sandboxR
 		case <-output.full:
 			status = "log_limit"
 		case <-tick.C:
+			if personal {
+				continue
+			}
 			if err := checkSize(p.work); err != nil {
 				status = storageStatus(err)
 			}
@@ -315,8 +323,10 @@ func runSandbox(ctx context.Context, p *Project, op *operation, request sandboxR
 		master.Close()
 		<-ready
 	}
-	if err := checkSize(p.work); err != nil {
-		return storageStatus(err), nil
+	if !personal {
+		if err := checkSize(p.work); err != nil {
+			return storageStatus(err), nil
+		}
 	}
 	select {
 	case <-output.full:

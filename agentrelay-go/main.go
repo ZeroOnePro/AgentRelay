@@ -27,6 +27,7 @@ var (
 )
 
 type Config struct {
+	Personal           bool                      `json:"personal_instance,omitempty"`
 	ArtifactRoot       string                    `json:"artifact_root,omitempty"`
 	Artifacts          map[string]ArtifactPolicy `json:"project_artifacts,omitempty"`
 	HostOperations     *HostOperationsConfig     `json:"host_operations,omitempty"`
@@ -70,6 +71,9 @@ func within(path, root string) bool {
 }
 
 func validateLayout(config Config) (Config, error) {
+	if err := config.validatePersonal(); err != nil {
+		return config, err
+	}
 	if port := config.LocalDashboardPort; port != 0 && (port < 1024 || port > 65535) {
 		return config, errors.New("local dashboard port must be 0 or between 1024 and 65535")
 	}
@@ -304,6 +308,9 @@ func runMain(args []string) error {
 	if !*trial && (config.LocalDashboardPort == *port ||
 		(config.TailnetDashboard != nil && config.TailnetDashboard.Port == *port)) {
 		return errors.New("dashboard listeners require ports separate from MCP")
+	}
+	if config.Personal && (!*trial || *port == 8771) {
+		return errors.New("personal service requires a dedicated MCP-only port")
 	}
 	auth, err := newAuth(config.Auth, *port)
 	if err != nil {

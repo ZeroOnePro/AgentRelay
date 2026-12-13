@@ -215,6 +215,10 @@ func gateway(manager *Manager, auth *verifier, mcpOnly bool) http.Handler {
 		})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		responseHeaders(w)
+		if manager.config.Personal && !personalRequest(r) {
+			http.Error(w, "Private endpoint", http.StatusForbidden)
+			return
+		}
 		host := strings.ToLower(r.Host)
 		if !slices.Contains(auth.hosts, host) {
 			http.Error(w, "Host rejected", http.StatusForbidden)

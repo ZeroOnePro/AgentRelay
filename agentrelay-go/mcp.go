@@ -97,8 +97,12 @@ func queue(ctx context.Context, m *Manager, input commandInput, defaults int, se
 }
 
 func newMCP(m *Manager) *mcp.Server {
+	intro := "AgentRelay executes your tool calls inside the selected project. "
+	if m.config.Personal {
+		intro = "Private WSL user session. Commands and terminals run directly as the desktop user with normal filesystem and network permissions. Use pwd and real paths, respect the requested project scope, and do not disclose credentials. "
+	}
 	s := mcp.NewServer(&mcp.Implementation{Name: "AgentRelay", Version: releaseVersion}, &mcp.ServerOptions{
-		Instructions: "You are the developer. AgentRelay executes your tool calls inside the selected project. " +
+		Instructions: "You are the developer. " + intro +
 			"Resume with chat_workspace. Read or inspect code, edit, run tests, inspect failures, fix and verify. " +
 			"For all existing and new projects use AgentRelay directly. Call chat_projects, then chat_workspace or chat_create for a new project. Run commands yourself, read chat_job exit codes and logs, fix failures, retry and verify. Never send development commands to Baton or ask the user to run them. Use chat_install_npm for locked dependencies. On artifact-enabled projects read /artifacts, build a new file in /work, then chat_run argv [agentrelay-export, basename, lowercase_sha256]. Verify success before removing your temporary build. Use chat_run or chat_pipeline for ordinary commands. For interactive work, open a terminal, then use " +
 			"chat_processes to find it and chat_terminal_attach to resume output by byte offset. " +
@@ -162,7 +166,7 @@ func newMCP(m *Manager) *mcp.Server {
 		}) (Job, error) {
 			return queue(ctx, m, a.commandInput, 120, Settings{Argv: a.Argv, Kind: "command"})
 		})
-	register(s, "chat_pipeline", "Run 1–16 commands in order inside the selected project, stopping at the first error.",
+	register(s, "chat_pipeline", "Run 1–16 commands in order from the selected project, stopping at the first error.",
 		func(ctx context.Context, a struct {
 			commandInput
 			Commands [][]string `json:"commands"`
@@ -265,7 +269,7 @@ func newMCP(m *Manager) *mcp.Server {
 				return m.cancel(p, a.JobID, actor(ctx))
 			})
 		})
-	register(s, "chat_terminal_open", "Open a project-isolated WSL terminal. Omit argv for Bash. Use chat_terminal_attach to read output or chat_job for the compatible job interface.",
+	register(s, "chat_terminal_open", "Open a WSL terminal using the chat_workspace execution profile. Omit argv for Bash. Use chat_terminal_attach to read output or chat_job for the compatible job interface.",
 		func(ctx context.Context, a struct {
 			commandInput
 			Argv    []string `json:"argv,omitempty"`
