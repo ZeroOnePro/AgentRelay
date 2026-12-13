@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"syscall"
 
@@ -21,11 +22,11 @@ type ArtifactPolicy struct {
 	Pattern   string `json:"pattern"`
 }
 
-var artifactLeaf = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,125}\.(ipa|verification\.json)$`)
+var artifactLeaf = regexp.MustCompile(`(?i)^[a-z0-9][a-z0-9_.-]{0,150}\.(ipa|apk|aab|aar|jar|war|zip|tar|gz|tgz|bz2|xz|zst|whl|wasm|json|jsonl|csv|tsv|txt|log|md|xml|yaml|yml|toml|patch|diff|pdf|png|jpg|jpeg|webp|gif|mp4|webm|wav|mp3|woff2|ttf|bin|deb|rpm|dmg|msix|html|css|js|map|sql|parquet)$`)
 
 func (a ArtifactPolicy) allows(name string) bool {
 	ok, err := regexp.MatchString("^(?:"+a.Pattern+")$", name)
-	return err == nil && ok && artifactLeaf.MatchString(name)
+	return err == nil && ok && artifactLeaf.MatchString(name) && !restricted(name) && !reservedLeaf(name)
 }
 
 func artifactFile(dir *os.File, name string) (*os.File, error) {
@@ -51,17 +52,32 @@ func (a ArtifactPolicy) mounts(cmd []string) ([]string, []*os.File, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	// Prefer newest entries when the input set exceeds the per-job descriptor budget.
+	times := map[string]int64{}
+	for _, n := range names {
+		if a.allows(n) {
+			if st, e := os.Lstat(filepath.Join(a.Directory, n)); e == nil && st.Mode().IsRegular() {
+				times[n] = st.ModTime().UnixNano()
+			}
+		}
+	}
+	sort.Slice(names, func(i, j int) bool {
+		if times[names[i]] == times[names[j]] {
+			return names[i] < names[j]
+		}
+		return times[names[i]] > times[names[j]]
+	})
 	var files []*os.File
 	for _, name := range names {
-		if !a.allows(name) {
+		if _, ok := times[name]; !ok {
 			continue
 		}
 		if len(files) >= 128 {
-			return nil, files, errors.New("too many artifact inputs")
+			break
 		}
 		f, err := artifactFile(dir, name)
 		if err != nil {
-			return nil, files, err
+			continue
 		}
 		files = append(files, f)
 		if _, err = unix.FcntlInt(f.Fd(), unix.F_SETFD, 0); err != nil {
@@ -127,3 +143,33 @@ func (a ArtifactPolicy) export(ctx context.Context, p *Project, args []string) e
 }
 
 var idSHA = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// An explicit project policy overrides the shared default. Never mount the parent.
+func (c Config) artifactPolicy(name string) (ArtifactPolicy, bool) {
+	if a, ok := c.Artifacts[name]; ok {
+		return a, true
+	}
+	if c.ArtifactRoot == "" || !projectPattern.MatchString(name) || reservedLeaf(name) {
+		return ArtifactPolicy{}, false
+	}
+	return ArtifactPolicy{Directory: filepath.Join(c.ArtifactRoot, name), Pattern: ".+"}, true
+}
+
+var deviceName = regexp.MustCompile(`(?i)^(con|prn|aux|nul|com[0-9]|lpt[0-9])([.]|$)`)
+
+func reservedLeaf(name string) bool { return deviceName.MatchString(name) }
+
+func (a ArtifactPolicy) prepare() error {
+	if err := os.Mkdir(a.Directory, 0700); err != nil && !os.IsExist(err) {
+		return err
+	}
+	real, err := filepath.EvalSymlinks(a.Directory)
+	if err != nil || real != a.Directory {
+		return errors.New("unsafe artifact directory")
+	}
+	st, err := os.Lstat(real)
+	if err != nil || !st.IsDir() {
+		return errors.New("artifact directory unavailable")
+	}
+	return nil
+}

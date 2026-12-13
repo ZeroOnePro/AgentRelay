@@ -57,6 +57,7 @@ type JobPage struct {
 }
 
 type WorkspaceStatus struct {
+	Artifacts    string     `json:"artifacts,omitempty"`
 	Project      string     `json:"project"`
 	Execution    string     `json:"execution"`
 	Profile      string     `json:"profile"`
@@ -235,7 +236,7 @@ func (m *Manager) create(name, source, client string) (*Project, error) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.lifetime.Err() != nil || len(m.projects) >= 16 || m.projects[name] != nil {
+	if m.lifetime.Err() != nil || len(m.projects) >= 128 || m.projects[name] != nil {
 		return nil, errors.New("workspace already exists or workspace limit reached")
 	}
 	p := m.projectPaths(name)
@@ -326,11 +327,13 @@ func (p *Project) save(job Job) error { return writeJSON(filepath.Join(p.state, 
 func (m *Manager) status(p *Project) (WorkspaceStatus, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	value := WorkspaceStatus{Project: p.name, Execution: "isolated, offline, Chat-controlled Go workers",
+	value := WorkspaceStatus{Project: p.name, Execution: "Direct chat_run / chat_pipeline in this offline workspace. Inspect chat_job, repair and retest. No Baton approval.",
 		Profile: "development", Registry: m.config.Registry && !p.readOnly, LocalReview: p.quarantined,
 		GoNavigation: m.config.Gopls != "", GoBuild: m.config.GoBuildToolchain != ""}
 	if p.readOnly {
 		value.Profile = "read_only"
+	} else if _, ok := m.config.artifactPolicy(p.name); ok {
+		value.Artifacts = "Read /artifacts in chat_run. Export a new /work file with chat_run argv [agentrelay-export, basename, lowercase_sha256]."
 	}
 	if m.config.Browser != "" {
 		browser := "/browser/" + filepath.Base(m.config.Browser)

@@ -63,3 +63,35 @@ func TestArtifactTransfer(t *testing.T) {
 		t.Fatal(cmd, err)
 	}
 }
+
+func TestGeneralDevelopment(t *testing.T) {
+	c := Config{ArtifactRoot: t.TempDir()}
+	for _, name := range []string{"app", "new-project", "client_3"} {
+		a, ok := c.artifactPolicy(name)
+		if !ok || a.Directory != filepath.Join(c.ArtifactRoot, name) || a.prepare() != nil {
+			t.Fatal(name)
+		}
+		for _, file := range []string{"app-debug.apk", "report.json", "my.lib-1.2.tar.gz", "build.zip", "results.csv", "project.patch"} {
+			if !a.allows(file) {
+				t.Fatal(file)
+			}
+		}
+		for _, file := range []string{"../x.zip", "token.key", "secret.json", "con.txt", "aux.zip", "x.lnk", "x.exe", ".env.json", "x:stream.txt"} {
+			if a.allows(file) {
+				t.Fatal(file)
+			}
+		}
+	}
+	for _, bad := range []string{"../a", "nul", "a/b"} {
+		if _, ok := c.artifactPolicy(bad); ok {
+			t.Fatal(bad)
+		}
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(c.ArtifactRoot, "redirect")); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := c.artifactPolicy("redirect")
+	if a.prepare() == nil {
+		t.Fatal("directory symlink")
+	}
+}

@@ -22,8 +22,14 @@ Optional host operations are disabled by default. The owner explicitly configure
 
 Optional `release_maintenance: true` exposes only explicitly allowlisted, locally staged AgentRelay releases through the existing host approval catalog. Each request pins current/target revision and target binary SHA-256; only one-time approval is permitted. The independent systemd worker takes the exclusive upgrade lock, verifies the exact executable and anonymous MCP rejection, and restores the old release on a failed switch. No remote fetch, build, arbitrary shell, service-unit changes, or automatic release approval is authorized by this broker. A missing durable result is recovery-required rather than success. The previous version must support this UI/API for results to be visible after rollback; otherwise the private result file remains available locally.
 
-## Project IPA artifacts
+## Direct project development
 
-An operator can set `project_artifacts` in the private config to a map keyed by managed project ID. Each entry requires a dedicated absolute `directory` outside state and workspace, and a full-name RE2 `pattern`, e.g. `Demo_Test[0-9]+[.]ipa`. Use a trusted directory supporting hard links. All clients with project execution access can read matching regular single-link IPA and verification JSON files under `/artifacts` (128 maximum). The project file limit rises to 2 GiB, with the existing aggregate workspace quota unchanged. Stream large archives.
+Use chat_projects and chat_workspace, or chat_create for a new project. Up to 128 workspaces are supported. Run commands with chat_run or chat_pipeline, inspect chat_job output, repair failures and retest. No Baton queue or command registration is involved. Use chat_install_npm for supported lockfiles. Host access and publication retain their separate permissions.
+
+## Project artifacts
+
+Set `artifact_root` to a dedicated absolute directory to enable automatic per-project output directories for current and future writable projects. Each project sees only its own subdirectory. Keep other files and credentials out of this root. Names use ASCII letters, digits, dots, hyphens and underscores. Common build, archive, data, patch and media formats are supported. See artifactLeaf in agentrelay-go/artifacts.go. The most recent 128 eligible files are mounted read-only. A project-specific pattern and directory override this default.
+
+An operator can set `project_artifacts` in the private config to a map keyed by managed project ID. Each entry requires a dedicated absolute `directory` outside state and workspace, and a full-name RE2 `pattern`, e.g. `Demo_Test[0-9]+[.]ipa`. Use a trusted directory supporting hard links. All clients with project execution access can read matching regular single-link artifact files under `/artifacts` (128 maximum). The project file limit rises to 2 GiB, with the existing aggregate workspace quota unchanged. Stream large archives.
 
 For export, create the new file at the project root. Submit a separate chat_run with argv `["agentrelay-export","Demo_Test2.ipa","<lowercase SHA-256>"]`. The service checks the project identity and hash and creates a new file without replacement. No host command runs. Check the job result and verify the next read-only mount before cleaning up your own workspace copy. Existing files cannot be deleted through this interface.

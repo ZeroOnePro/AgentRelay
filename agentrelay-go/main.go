@@ -27,6 +27,7 @@ var (
 )
 
 type Config struct {
+	ArtifactRoot       string                    `json:"artifact_root,omitempty"`
 	Artifacts          map[string]ArtifactPolicy `json:"project_artifacts,omitempty"`
 	HostOperations     *HostOperationsConfig     `json:"host_operations,omitempty"`
 	ReleaseMaintenance bool                      `json:"release_maintenance,omitempty"`
@@ -89,6 +90,13 @@ func validateLayout(config Config) (Config, error) {
 	}
 	if within(config.Workspace, config.State) || within(config.State, config.Workspace) {
 		return config, errors.New("workspace and private state must be separate")
+	}
+	if config.ArtifactRoot != "" {
+		root := config.ArtifactRoot
+		real, err := filepath.EvalSymlinks(root)
+		if err != nil || root != real || !filepath.IsAbs(root) || within(root, config.Workspace) || within(config.Workspace, root) || within(root, config.State) || within(config.State, root) {
+			return config, errors.New("invalid dedicated artifact root")
+		}
 	}
 	for name, a := range config.Artifacts {
 		real, err := filepath.EvalSymlinks(a.Directory)

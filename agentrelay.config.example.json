@@ -2,6 +2,7 @@
   "workspace": "~/workspace/.agentrelay",
   "state": "~/.local/state/agentrelay",
   "source_projects": {},
+  "artifact_root": "",
   "read_only_projects": [],
   "npm_registry": false,
   "local_dashboard_port": 0,

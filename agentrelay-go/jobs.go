@@ -173,12 +173,17 @@ func (m *Manager) run(ctx context.Context, p *Project, op *operation, opts Setti
 	}
 	if opts.Kind == "command" || opts.Kind == "terminal" {
 		settings.GoBuildToolchain = m.config.GoBuildToolchain
-		if policy, ok := m.config.Artifacts[p.name]; ok {
-			settings.Artifacts = policy
+		if policy, ok := m.config.artifactPolicy(p.name); ok && !p.readOnly {
+			prepErr := policy.prepare()
+			if prepErr == nil {
+				settings.Artifacts = policy
+			}
 			if opts.Kind == "command" && !opts.Internal && len(opts.Argv) > 0 && opts.Argv[0] == "agentrelay-export" {
 				code := 1
 				job.Status = "failed"
-				if err := policy.export(ctx, p, opts.Argv); err != nil {
+				if prepErr != nil {
+					fmt.Fprintln(output, "Artifact directory unavailable")
+				} else if err := policy.export(ctx, p, opts.Argv); err != nil {
 					fmt.Fprintln(output, "Export failed:", err)
 				} else {
 					code = 0

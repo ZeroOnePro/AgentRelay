@@ -156,6 +156,7 @@ func TestWSLMCP(t *testing.T) {
 		Gopls: os.Getenv("AGENTRELAY_E2E_GOPLS"), GoToolchain: os.Getenv("AGENTRELAY_E2E_GOROOT"),
 		GoBuildToolchain: os.Getenv("AGENTRELAY_E2E_BUILD_GOROOT"),
 		Auth:             AuthConfig{Mode: "bearer", PublicURL: "https://test-relay.invalid/mcp", Tokens: map[string]string{"e2e": token, "peer": peerToken}}}
+	config.ArtifactRoot = t.TempDir()
 	cfg, _ := json.Marshal(config)
 	file(cfgPath, string(cfg))
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -249,6 +250,10 @@ func TestWSLMCP(t *testing.T) {
 	}
 	r.call("chat_create", map[string]any{"project": "app"}, nil, false)
 	r.call("chat_create", map[string]any{"project": "other"}, nil, false)
+	r.require("app", r.command("app", "direct-create", "sh", "-ec", "printf sample > demo-1.0.zip"), "succeeded", "")
+	r.require("app", r.command("app", "direct-export", "agentrelay-export", "demo-1.0.zip", digest([]byte("sample"))), "succeeded", "Published")
+	r.require("app", r.command("app", "direct-verify", "sh", "-ec", "test ! -w /artifacts/demo-1.0.zip; cat /artifacts/demo-1.0.zip; rm demo-1.0.zip"), "succeeded", "sample")
+	r.require("other", r.command("other", "direct-isolation", "test", "!", "-e", "/artifacts/demo-1.0.zip"), "succeeded", "")
 	verifyCrossIdentityWrites(t, r, peer)
 	verifyHostApproval(t, r, peer, base, localDashboard, token, tailConfig)
 	verifyHostGrant(t, r, peer, tailConfig)
