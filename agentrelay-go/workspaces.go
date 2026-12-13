@@ -57,17 +57,18 @@ type JobPage struct {
 }
 
 type WorkspaceStatus struct {
-	Artifacts    string     `json:"artifacts,omitempty"`
-	Project      string     `json:"project"`
-	Execution    string     `json:"execution"`
-	Profile      string     `json:"profile"`
-	Registry     bool       `json:"npm_registry_enabled"`
-	Browser      *string    `json:"browser_executable"`
-	GoNavigation bool       `json:"go_navigation_available"`
-	GoBuild      bool       `json:"go_build_toolchain_available"`
-	Jobs         []Job      `json:"recent_jobs"`
-	Context      Checkpoint `json:"context"`
-	LocalReview  bool       `json:"requires_local_review"`
+	Artifacts     string     `json:"artifacts,omitempty"`
+	Project       string     `json:"project"`
+	Execution     string     `json:"execution"`
+	Profile       string     `json:"profile"`
+	Registry      bool       `json:"npm_registry_enabled"`
+	Browser       *string    `json:"browser_executable"`
+	GoNavigation  bool       `json:"go_navigation_available"`
+	GoBuild       bool       `json:"go_build_toolchain_available"`
+	BuildRuntimes []string   `json:"build_runtimes"`
+	Jobs          []Job      `json:"recent_jobs"`
+	Context       Checkpoint `json:"context"`
+	LocalReview   bool       `json:"requires_local_review"`
 }
 
 type Settings struct {
@@ -329,7 +330,7 @@ func (m *Manager) status(p *Project) (WorkspaceStatus, error) {
 	defer p.mu.Unlock()
 	value := WorkspaceStatus{Project: p.name, Execution: "Direct chat_run / chat_pipeline in this offline workspace. Inspect chat_job, repair and retest. No Baton approval.",
 		Profile: "development", Registry: m.config.Registry && !p.readOnly, LocalReview: p.quarantined,
-		GoNavigation: m.config.Gopls != "", GoBuild: m.config.GoBuildToolchain != ""}
+		GoNavigation: m.config.Gopls != "", GoBuild: m.config.GoBuildToolchain != "", BuildRuntimes: m.config.BuildRuntimes.available()}
 	if p.readOnly {
 		value.Profile = "read_only"
 	} else if _, ok := m.config.artifactPolicy(p.name); ok {
@@ -338,6 +339,7 @@ func (m *Manager) status(p *Project) (WorkspaceStatus, error) {
 	if m.config.Personal {
 		value.Execution = "Private WSL user session with normal filesystem and network access. Run chat_run, chat_pipeline and chat_terminal_open directly. Use pwd and real host paths. No Baton."
 		value.Profile = "personal"
+		value.BuildRuntimes = []string{}
 		value.Artifacts = ""
 	}
 	if m.config.Browser != "" {

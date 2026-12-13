@@ -19,5 +19,6 @@
     "subject": ""
   },
   "go_build_toolchain": "",
+  "build_runtimes": {"node": "", "rust": "", "java": ""},
   "host_operations": null
 }

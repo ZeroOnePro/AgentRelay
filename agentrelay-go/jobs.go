@@ -26,7 +26,7 @@ type Diagnostics struct {
 }
 
 var (
-	tapCount        = regexp.MustCompile(`^# (tests|suites|pass|fail|cancelled|skipped|todo)\s+(\d+)$`)
+	tapCount        = regexp.MustCompile(`^[#ℹ] (tests|suites|pass|fail|cancelled|skipped|todo)\s+(\d+)$`)
 	location        = regexp.MustCompile(`^([^[:space:]:]+):(\d+)(?::(\d+))?:\s*(.{1,400})$`)
 	goFailure       = regexp.MustCompile(`^--- FAIL: \S+`)
 	cargoFailure    = regexp.MustCompile(`^test .+ \.\.\. FAILED$`)
@@ -194,6 +194,10 @@ func (m *Manager) run(ctx context.Context, p *Project, op *operation, opts Setti
 				return
 			}
 		}
+		settings.BuildRuntimes = m.config.BuildRuntimes
+	}
+	if opts.Kind == "npm_install" {
+		settings.BuildRuntimes.Node = m.config.BuildRuntimes.Node
 	}
 	if m.config.Browser != "" {
 		settings.Browser = filepath.Dir(m.config.Browser)

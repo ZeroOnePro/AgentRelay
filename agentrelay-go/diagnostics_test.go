@@ -17,7 +17,7 @@ func TestDiagnosticsRecognizesCommonTestFailures(t *testing.T) {
 		"ERROR: test_other (example.Tests)",
 		"not ok 1 - example",
 	}
-	lines := append(append([]string{}, failures...), "--- PASS: TestExample (0.00s)", "test tests::example ... ok", "> Task :app:test UP-TO-DATE", "# fail 1")
+	lines := append(append([]string{}, failures...), "--- PASS: TestExample (0.00s)", "test tests::example ... ok", "> Task :app:test UP-TO-DATE", "# fail 1", "ℹ pass 9")
 	path := filepath.Join(t.TempDir(), "job.log")
 	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0600); err != nil {
 		t.Fatal(err)
@@ -31,7 +31,7 @@ func TestDiagnosticsRecognizesCommonTestFailures(t *testing.T) {
 			t.Errorf("issue %d = %#v; expected %q", i, got.Issues[i], want)
 		}
 	}
-	if got.Counts["fail"] != 1 {
+	if got.Counts["fail"] != 1 || got.Counts["pass"] != 9 {
 		t.Fatalf("TAP counts = %#v", got.Counts)
 	}
 }
