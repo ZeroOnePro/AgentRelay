@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -16,22 +17,45 @@ import (
 // gateway, dashboard or other connectors.
 func (c Config) validatePersonal() error {
 	if !c.Personal {
+		if len(c.PersonalProjects) > 0 {
+			return errors.New("direct projects require personal mode")
+		}
 		return nil
 	}
-	if c.Auth.Mode != "bearer" || len(c.Auth.Tokens) != 1 || c.Auth.Tokens["chatgpt-tunnel"] == "" || c.Auth.Token != "" ||
+	if c.Auth.Mode != "bearer" || (len(c.Auth.Tokens) != 1 && (len(c.Auth.Tokens) != 2 || c.Auth.Tokens["claude-local"] == "")) || c.Auth.Tokens["chatgpt-tunnel"] == "" || c.Auth.Token != "" ||
 		c.Auth.PublicURL != "" || c.LocalDashboardPort != 0 || c.TailnetDashboard != nil || c.HostOperations != nil || len(c.ReadOnly) > 0 {
-		return errors.New("personal mode requires a dedicated single-identity loopback instance without a public endpoint or dashboard")
+		return errors.New("personal mode requires a dedicated single-owner loopback instance without a public endpoint or dashboard")
+	}
+	for id, leaf := range c.PersonalProjects {
+		if !projectPattern.MatchString(id) || strings.ToLower(leaf) != id {
+			return errors.New("invalid personal project basename")
+		}
+	}
+	return nil
+}
+
+func personalRoot(root string) error {
+	st, err := os.Lstat(root)
+	real, e := filepath.EvalSymlinks(root)
+	if err != nil || e != nil || real != root || !st.IsDir() || st.Mode().Perm()&0022 != 0 || int(st.Sys().(*syscall.Stat_t).Uid) != os.Getuid() {
+		return errors.New("personal root must be canonical, owner-controlled and not group or world writable")
 	}
 	return nil
 }
 
 func personalRequest(r *http.Request) bool {
 	if r.Method != http.MethodPost || r.URL.EscapedPath() != "/mcp" || r.URL.RawQuery != "" || r.URL.ForceQuery {
+		log.Print("Private endpoint rejected method or path")
 		return false
 	}
 	for key := range r.Header {
 		k := strings.ToLower(key)
+		// The private ChatGPT tunnel forwards client certificate metadata. It is never used for authentication.
+		if k == "x-forwarded-client-cert" {
+			continue
+		}
 		if k == "origin" || k == "forwarded" || strings.HasPrefix(k, "x-forwarded-") || strings.HasPrefix(k, "sec-fetch-") {
+			log.Printf("Private endpoint rejected header %q", k)
 			return false
 		}
 	}

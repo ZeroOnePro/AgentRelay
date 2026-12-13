@@ -1,0 +1,15 @@
+[Unit]
+Description=AgentRelay single-owner WSL development
+After=network-online.target
+
+[Service]
+Type=simple
+UMask=0077
+ExecStart=%h/.local/share/agentrelay-owner/current/agentrelay --config %h/.config/agentrelay-owner/config.json --port 18771 --mcp-only
+Environment=PATH=%h/.local/go/bin:%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/mnt/c/Windows/System32:/mnt/c/Windows/System32/WindowsPowerShell/v1.0
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

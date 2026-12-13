@@ -27,6 +27,7 @@ var (
 )
 
 type Config struct {
+	PersonalProjects   map[string]string         `json:"personal_projects,omitempty"`
 	Personal           bool                      `json:"personal_instance,omitempty"`
 	ArtifactRoot       string                    `json:"artifact_root,omitempty"`
 	Artifacts          map[string]ArtifactPolicy `json:"project_artifacts,omitempty"`

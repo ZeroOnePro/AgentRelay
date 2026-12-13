@@ -38,6 +38,7 @@ func TestPersonalIsolation(t *testing.T) {
 		}
 	}
 	r := httptest.NewRequest("POST", "http://127.0.0.1:18900/mcp", nil)
+	r.Header.Set("X-Forwarded-Client-Cert", "unused")
 	if !personalRequest(r) {
 		t.Fatal("local request rejected")
 	}
@@ -56,6 +57,9 @@ func TestPersonalWSL(t *testing.T) {
 		t.Skip("WSL integration")
 	}
 	base := t.TempDir()
+	if err := os.Mkdir(filepath.Join(base, "work"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	token := newID() + newID()
 	cfg := Config{Personal: true, Workspace: filepath.Join(base, "work"), State: filepath.Join(base, "state"), Auth: AuthConfig{Mode: "bearer", Tokens: map[string]string{"chatgpt-tunnel": token}}}
 	data, err := json.Marshal(cfg)
@@ -124,5 +128,31 @@ func TestPersonalWSL(t *testing.T) {
 	verify(j)
 	if os.Getenv("AGENTRELAY_INTEROP_TEST") == "1" {
 		verify(r.command("app", "interop", "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Write-Output OK"))
+	}
+}
+
+func TestPersonalProjects(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := personalRoot(root); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Workspace: root, Personal: true, PersonalProjects: map[string]string{"sample": "Sample"}, Auth: AuthConfig{Mode: "bearer", Tokens: map[string]string{"chatgpt-tunnel": newID() + newID(), "claude-local": newID() + newID()}}}
+	if err := cfg.validatePersonal(); err != nil {
+		t.Fatal(err)
+	}
+	m := Manager{config: cfg}
+	if m.projectPaths("sample").work != filepath.Join(root, "Sample") {
+		t.Fatal("wrong project")
+	}
+	cfg.PersonalProjects["sample"] = "../sample"
+	if cfg.validatePersonal() == nil {
+		t.Fatal("accepted traversal")
+	}
+	cfg.Personal = false
+	if cfg.validatePersonal() == nil {
+		t.Fatal("accepted public mapping")
 	}
 }
