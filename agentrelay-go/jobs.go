@@ -26,12 +26,12 @@ type Diagnostics struct {
 }
 
 var (
-	tapCount = regexp.MustCompile(`^# (tests|suites|pass|fail|cancelled|skipped|todo)\s+(\d+)$`)
-	location = regexp.MustCompile(`^([^[:space:]:]+):(\d+)(?::(\d+))?:\s*(.{1,400})$`)
-	goFailure = regexp.MustCompile(`^--- FAIL: \S+`)
-	cargoFailure = regexp.MustCompile(`^test .+ \.\.\. FAILED$`)
-	pytestFailure = regexp.MustCompile(`^FAILED \S+`)
-	gradleFailure = regexp.MustCompile(`^> Task \S+ FAILED$`)
+	tapCount        = regexp.MustCompile(`^# (tests|suites|pass|fail|cancelled|skipped|todo)\s+(\d+)$`)
+	location        = regexp.MustCompile(`^([^[:space:]:]+):(\d+)(?::(\d+))?:\s*(.{1,400})$`)
+	goFailure       = regexp.MustCompile(`^--- FAIL: \S+`)
+	cargoFailure    = regexp.MustCompile(`^test .+ \.\.\. FAILED$`)
+	pytestFailure   = regexp.MustCompile(`^FAILED \S+`)
+	gradleFailure   = regexp.MustCompile(`^> Task \S+ FAILED$`)
 	unittestFailure = regexp.MustCompile(`^(FAIL|ERROR): \S+`)
 )
 
@@ -173,6 +173,22 @@ func (m *Manager) run(ctx context.Context, p *Project, op *operation, opts Setti
 	}
 	if opts.Kind == "command" || opts.Kind == "terminal" {
 		settings.GoBuildToolchain = m.config.GoBuildToolchain
+		if policy, ok := m.config.Artifacts[p.name]; ok {
+			settings.Artifacts = policy
+			if opts.Kind == "command" && !opts.Internal && len(opts.Argv) > 0 && opts.Argv[0] == "agentrelay-export" {
+				code := 1
+				job.Status = "failed"
+				if err := policy.export(ctx, p, opts.Argv); err != nil {
+					fmt.Fprintln(output, "Export failed:", err)
+				} else {
+					code = 0
+					job.Status = "succeeded"
+					fmt.Fprintln(output, "Published", opts.Argv[1], opts.Argv[2])
+				}
+				job.ExitCode = &code
+				return
+			}
+		}
 	}
 	if m.config.Browser != "" {
 		settings.Browser = filepath.Dir(m.config.Browser)

@@ -38,6 +38,7 @@ func checkArgs(argv []string) error {
 }
 
 type sandboxRequest struct {
+	Artifacts                           ArtifactPolicy
 	Job, Workspace, Cwd, Cache, Browser string
 	IndexCache, GoToolchain, Gopls      string
 	GoBuildToolchain                    string
@@ -272,7 +273,19 @@ func launch(encoded string) error {
 	if request.Terminal {
 		argv = append([]string{"/relay", "__terminal"}, argv...)
 	}
-	command = append(command, "--", "/usr/bin/prlimit", "--fsize=268435456:268435456",
+	limit := "268435456"
+	if request.Artifacts.Directory != "" {
+		var files []*os.File
+		command, files, err = request.Artifacts.mounts(command)
+		for _, f := range files {
+			defer f.Close()
+		}
+		if err != nil {
+			return err
+		}
+		limit = strconv.Itoa(maxWorkspace)
+	}
+	command = append(command, "--", "/usr/bin/prlimit", "--fsize="+limit+":"+limit,
 		"--nofile=512:512", "--core=0:0", "--")
 	return unix.Exec(command[0], append(command, argv...), hostEnv())
 }

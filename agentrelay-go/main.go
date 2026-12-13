@@ -27,22 +27,23 @@ var (
 )
 
 type Config struct {
-	HostOperations     *HostOperationsConfig   `json:"host_operations,omitempty"`
-	ReleaseMaintenance bool                    `json:"release_maintenance,omitempty"`
-	ReleaseCandidates  []string                `json:"release_candidates,omitempty"`
-	Workspace          string                  `json:"workspace"`
-	State              string                  `json:"state"`
-	Sources            map[string]string       `json:"source_projects"`
-	ReadOnly           []string                `json:"read_only_projects"`
-	Registry           bool                    `json:"npm_registry"`
-	Browser            string                  `json:"browser_executable"`
-	Gopls              string                  `json:"go_lsp_executable,omitempty"`
-	GoToolchain        string                  `json:"go_lsp_toolchain,omitempty"`
-	GoBuildToolchain   string                  `json:"go_build_toolchain,omitempty"`
-	Workers            int                     `json:"workers"`
-	Auth               AuthConfig              `json:"auth"`
-	LocalDashboardPort int                     `json:"local_dashboard_port,omitempty"`
-	TailnetDashboard   *TailnetDashboardConfig `json:"tailnet_dashboard,omitempty"`
+	Artifacts          map[string]ArtifactPolicy `json:"project_artifacts,omitempty"`
+	HostOperations     *HostOperationsConfig     `json:"host_operations,omitempty"`
+	ReleaseMaintenance bool                      `json:"release_maintenance,omitempty"`
+	ReleaseCandidates  []string                  `json:"release_candidates,omitempty"`
+	Workspace          string                    `json:"workspace"`
+	State              string                    `json:"state"`
+	Sources            map[string]string         `json:"source_projects"`
+	ReadOnly           []string                  `json:"read_only_projects"`
+	Registry           bool                      `json:"npm_registry"`
+	Browser            string                    `json:"browser_executable"`
+	Gopls              string                    `json:"go_lsp_executable,omitempty"`
+	GoToolchain        string                    `json:"go_lsp_toolchain,omitempty"`
+	GoBuildToolchain   string                    `json:"go_build_toolchain,omitempty"`
+	Workers            int                       `json:"workers"`
+	Auth               AuthConfig                `json:"auth"`
+	LocalDashboardPort int                       `json:"local_dashboard_port,omitempty"`
+	TailnetDashboard   *TailnetDashboardConfig   `json:"tailnet_dashboard,omitempty"`
 }
 
 func absolute(value, fallback string) (string, error) {
@@ -88,6 +89,18 @@ func validateLayout(config Config) (Config, error) {
 	}
 	if within(config.Workspace, config.State) || within(config.State, config.Workspace) {
 		return config, errors.New("workspace and private state must be separate")
+	}
+	for name, a := range config.Artifacts {
+		real, err := filepath.EvalSymlinks(a.Directory)
+		_, patternErr := regexp.Compile("^(?:" + a.Pattern + ")$")
+		if !projectPattern.MatchString(name) || err != nil || real != a.Directory || !filepath.IsAbs(real) || patternErr != nil || a.Pattern == "" {
+			return config, errors.New("invalid artifact policy")
+		}
+		for _, root := range []string{config.State, config.Workspace} {
+			if within(real, root) || within(root, real) {
+				return config, errors.New("artifact directory overlaps private storage")
+			}
+		}
 	}
 	if config.Workers == 0 {
 		config.Workers = max(2, min(4, runtime.NumCPU()))
