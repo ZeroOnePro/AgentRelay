@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -44,11 +45,13 @@ func personalRoot(root string) error {
 
 func personalRequest(r *http.Request) bool {
 	if r.Method != http.MethodPost || r.URL.EscapedPath() != "/mcp" || r.URL.RawQuery != "" || r.URL.ForceQuery {
+		log.Print("Private endpoint rejected method or path")
 		return false
 	}
 	for key := range r.Header {
 		k := strings.ToLower(key)
 		if k == "origin" || k == "forwarded" || strings.HasPrefix(k, "x-forwarded-") || strings.HasPrefix(k, "sec-fetch-") {
+			log.Printf("Private endpoint rejected header %q", k)
 			return false
 		}
 	}
