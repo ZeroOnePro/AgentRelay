@@ -50,6 +50,10 @@ func personalRequest(r *http.Request) bool {
 	}
 	for key := range r.Header {
 		k := strings.ToLower(key)
+		// The private ChatGPT tunnel forwards client certificate metadata. It is never used for authentication.
+		if k == "x-forwarded-client-cert" {
+			continue
+		}
 		if k == "origin" || k == "forwarded" || strings.HasPrefix(k, "x-forwarded-") || strings.HasPrefix(k, "sec-fetch-") {
 			log.Printf("Private endpoint rejected header %q", k)
 			return false

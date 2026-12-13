@@ -38,6 +38,7 @@ func TestPersonalIsolation(t *testing.T) {
 		}
 	}
 	r := httptest.NewRequest("POST", "http://127.0.0.1:18900/mcp", nil)
+	r.Header.Set("X-Forwarded-Client-Cert", "unused")
 	if !personalRequest(r) {
 		t.Fatal("local request rejected")
 	}
