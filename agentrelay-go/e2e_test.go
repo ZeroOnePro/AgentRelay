@@ -380,7 +380,7 @@ test('numeric strings',()=>assert.equal(require('./value.cjs')('2'), true));`+"\
 		"bash", "-ec", `test -t 0; echo 'PTY READY'; IFS= read -r line; printf 'received=%s\n' "$line"; stty size < /dev/tty`,
 	}}, &tty, false)
 	parallel := peer.command("other", "parallel", "bash", "-ec", "echo PEER READY; sleep 4")
-	r.running("app", tty.ID, "PTY READY")
+	peer.running("app", tty.ID, "PTY READY")
 	r.running("other", parallel.ID, "PEER READY")
 	pointers := []jobPointer{{Project: "app", JobID: tty.ID}, {Project: "other", JobID: parallel.ID}}
 	var overlap batchPage
@@ -391,16 +391,21 @@ test('numeric strings',()=>assert.equal(require('./value.cjs')('2'), true));`+"\
 	peer.call("chat_run", map[string]any{"project": "app", "request_id": "overlap", "argv": []string{"true"}}, nil, true)
 	r.call("chat_terminal_resize", map[string]any{"project": "app", "job_id": tty.ID, "rows": 32, "columns": 120}, nil, false)
 	var sent map[string]any
-	r.call("chat_terminal_input", map[string]any{"project": "app", "job_id": tty.ID, "text": "hello\n"}, &sent, false)
+	peer.call("chat_terminal_input", map[string]any{"project": "app", "job_id": tty.ID, "request_id": "peer-pty-input", "text": "hello\n"}, &sent, false)
 	if sent["bytes_written"] != float64(6) {
 		t.Fatalf("incomplete PTY input: %+v", sent)
 	}
-	page := r.require("app", tty, "succeeded", "received=hello")
+	// An independently authenticated peer can resume the PTY. The job
+	// still belongs to the original caller, checked by require.
+	page := peer.require("app", tty, "succeeded", "received=hello")
+	if page.ExitCode == nil || *page.ExitCode != 0 {
+		t.Fatal("peer handoff exited unsuccessfully")
+	}
 	if !strings.Contains(page.Log, "32 120") {
 		t.Fatalf("PTY did not resize: %q", page.Log)
 	}
 	r.call("chat_jobs", map[string]any{"jobs": pointers, "wait_seconds": 10}, &overlap, false)
-	if len(overlap.Pending) != 0 || overlap.Jobs[1].Status != "succeeded" {
+	if len(overlap.Pending) != 0 || overlap.Jobs[1].Status != "succeeded" || overlap.Jobs[1].Client != "peer" {
 		t.Fatal("concurrent job did not complete")
 	}
 	child := r.command("app", "cancel", "bash", "-ec", "sleep 300 & echo CHILD READY; wait")
@@ -445,6 +450,12 @@ test('numeric strings',()=>assert.equal(require('./value.cjs')('2'), true));`+"\
 		t.Fatalf("second identity did not recover checkpoint: %+v", handoff.Context)
 	}
 	peer.call("chat_checkpoint", map[string]any{"project": "app", "text": "stale", "expected_revision": 0}, nil, true)
+	checkpoint += " (peer verified)"
+	peer.call("chat_checkpoint", map[string]any{"project": "app", "text": checkpoint, "expected_revision": 1}, nil, false)
+	r.call("chat_workspace", map[string]any{"project": "app"}, &handoff, false)
+	if handoff.Context.Text != checkpoint || handoff.Context.Revision != 2 {
+		t.Fatal("caller could not resume peer checkpoint")
+	}
 	peer.session.Close()
 	var crash Job
 	r.call("chat_terminal_open", map[string]any{"project": "app", "request_id": "crash",
@@ -466,7 +477,7 @@ test('numeric strings',()=>assert.equal(require('./value.cjs')('2'), true));`+"\
 	}
 	var workspace WorkspaceStatus
 	recovered.call("chat_workspace", map[string]any{"project": "app"}, &workspace, false)
-	if workspace.Context.Text != checkpoint || workspace.Context.Revision != 1 || !scopeGone(crash.ID) {
+	if workspace.Context.Text != checkpoint || workspace.Context.Revision != 2 || !scopeGone(crash.ID) {
 		t.Fatalf("restart did not recover state: %+v", workspace.Context)
 	}
 	recovered.require("app", recovered.command("app", "post-restart", "git", "rev-parse", "HEAD"), "succeeded", commit)
