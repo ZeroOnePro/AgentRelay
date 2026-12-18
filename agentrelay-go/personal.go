@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -13,53 +14,76 @@ import (
 )
 
 // A personal instance must never share authentication with the main
-// gateway, dashboards or other connectors. It serves exactly one bearer
-// identity. A public HTTPS URL is optional: without it only a local tunnel
-// client can reach the loopback listener; with it, the owner has chosen to
-// let one remote connector (for example Claude over Tailscale Funnel) run
-// commands as the desktop user.
+// gateway, dashboards or other connectors. Every bearer token it holds is one
+// of the owner's own clients (for example the private ChatGPT tunnel, the
+// local Claude Desktop adapter, or a remote Claude connector), and each runs
+// commands as the desktop user. A public HTTPS URL is optional: without it
+// only local clients can reach the loopback listener.
 func (c Config) validatePersonal() error {
 	if !c.Personal {
+		if len(c.PersonalProjects) > 0 {
+			return errors.New("direct projects require personal mode")
+		}
 		return nil
 	}
-	if c.Auth.Mode != "bearer" || len(c.Auth.Tokens) != 1 || c.Auth.Token != "" || c.personalIdentity() == "" ||
+	if c.Auth.Mode != "bearer" || len(c.Auth.Tokens) == 0 || len(c.Auth.Tokens) > maxPersonalClients || c.Auth.Token != "" ||
 		c.LocalDashboardPort != 0 || c.TailnetDashboard != nil || c.HostOperations != nil || len(c.ReadOnly) > 0 {
-		return errors.New("personal mode requires a dedicated single-identity instance without a dashboard")
+		return errors.New("personal mode requires a dedicated single-owner instance without a dashboard")
+	}
+	for label, value := range c.Auth.Tokens {
+		if value == "" || !projectPattern.MatchString(label) {
+			return errors.New("personal mode requires named bearer tokens")
+		}
 	}
 	if c.Auth.PublicURL != "" {
 		if _, err := httpsURL(c.Auth.PublicURL, true); err != nil {
 			return err
 		}
 	}
+	for id, leaf := range c.PersonalProjects {
+		if !projectPattern.MatchString(id) || strings.ToLower(leaf) != id {
+			return errors.New("invalid personal project basename")
+		}
+	}
 	return nil
 }
 
-// personalIdentity is the label of the one bearer token of a personal instance.
-func (c Config) personalIdentity() string {
-	if len(c.Auth.Tokens) != 1 {
-		return ""
-	}
-	for label, value := range c.Auth.Tokens {
-		if value != "" && projectPattern.MatchString(label) {
-			return label
-		}
-	}
-	return ""
+// maxPersonalClients bounds how many owner clients one personal instance serves.
+const maxPersonalClients = 4
+
+// personalClient reports whether a job's client is one of the personal
+// instance's own bearer identities.
+func (c Config) personalClient(label string) bool {
+	_, ok := c.Auth.Tokens[label]
+	return c.Personal && ok && label != ""
 }
 
-// personalRequest admits only plain MCP POSTs, never browser requests. A
-// public personal instance also accepts the X-Forwarded-* headers its
-// reverse proxy adds; the gateway still checks the exact Host.
+func personalRoot(root string) error {
+	st, err := os.Lstat(root)
+	real, e := filepath.EvalSymlinks(root)
+	if err != nil || e != nil || real != root || !st.IsDir() || st.Mode().Perm()&0022 != 0 || int(st.Sys().(*syscall.Stat_t).Uid) != os.Getuid() {
+		return errors.New("personal root must be canonical, owner-controlled and not group or world writable")
+	}
+	return nil
+}
+
+// personalRequest admits only plain MCP POSTs, never browser requests. The
+// private ChatGPT tunnel forwards client certificate metadata, which is never
+// used for authentication. A public personal instance also accepts the
+// X-Forwarded-* headers its reverse proxy adds; the gateway still checks the
+// exact Host. Rejections are logged by header name only.
 func personalRequest(r *http.Request, public bool) bool {
 	if r.Method != http.MethodPost || r.URL.EscapedPath() != "/mcp" || r.URL.RawQuery != "" || r.URL.ForceQuery {
+		log.Print("Private endpoint rejected method or path")
 		return false
 	}
 	for key := range r.Header {
 		k := strings.ToLower(key)
-		if public && (k == "x-forwarded-for" || k == "x-forwarded-proto" || k == "x-forwarded-host") {
+		if k == "x-forwarded-client-cert" || public && (k == "x-forwarded-for" || k == "x-forwarded-proto" || k == "x-forwarded-host") {
 			continue
 		}
 		if k == "origin" || k == "forwarded" || strings.HasPrefix(k, "x-forwarded-") || strings.HasPrefix(k, "sec-fetch-") {
+			log.Printf("Private endpoint rejected header %q", k)
 			return false
 		}
 	}
