@@ -117,6 +117,12 @@ func timestamp() float64 { return float64(time.Now().UnixNano()) / 1e9 }
 
 func openManager(config Config) (*Manager, error) {
 	for _, directory := range []string{config.Workspace, config.State} {
+		if config.Personal && directory == config.Workspace {
+			if err := personalRoot(directory); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if err := privateDir(directory); err != nil {
 			return nil, err
 		}
@@ -201,7 +207,11 @@ func (m *Manager) recover() error {
 }
 
 func (m *Manager) projectPaths(name string) *Project {
-	return &Project{name: name, work: filepath.Join(m.config.Workspace, name),
+	leaf := name
+	if alias, ok := m.config.PersonalProjects[name]; ok && m.config.Personal {
+		leaf = alias
+	}
+	return &Project{name: name, work: filepath.Join(m.config.Workspace, leaf),
 		state: filepath.Join(m.config.State, name), readOnly: slices.Contains(m.config.ReadOnly, name)}
 }
 
@@ -240,6 +250,9 @@ func (m *Manager) create(name, source, client string) (*Project, error) {
 	if m.lifetime.Err() != nil || len(m.projects) >= 128 || m.projects[name] != nil {
 		return nil, errors.New("workspace already exists or workspace limit reached")
 	}
+	if _, registered := m.config.PersonalProjects[name]; registered {
+		return nil, errors.New("reserved personal project")
+	}
 	p := m.projectPaths(name)
 	if err := os.Mkdir(p.work, 0700); err != nil {
 		return nil, err
@@ -248,7 +261,12 @@ func (m *Manager) create(name, source, client string) (*Project, error) {
 	ownState := false
 	defer func() {
 		if !installed {
-			_ = os.RemoveAll(p.work)
+			if m.config.Personal {
+				// A user may already have started editing a new host folder.
+				_ = os.Remove(p.work)
+			} else {
+				_ = os.RemoveAll(p.work)
+			}
 			if ownState {
 				_ = os.RemoveAll(p.state)
 			}

@@ -21,12 +21,15 @@ func TestPersonalIsolation(t *testing.T) {
 	if err := cfg.validatePersonal(); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.personalIdentity() != "chatgpt-tunnel" {
-		t.Fatal(cfg.personalIdentity())
+	if !cfg.personalClient("chatgpt-tunnel") || cfg.personalClient("claude-local") || cfg.personalClient("") {
+		t.Fatal("personal client check")
 	}
 	for _, good := range []func(*Config){
 		func(c *Config) { c.Auth.Tokens = map[string]string{"claude-personal": newID() + newID()} },
 		func(c *Config) { c.Auth.PublicURL = "https://pc.example.ts.net:8443/mcp" },
+		func(c *Config) {
+			c.Auth.Tokens = map[string]string{"chatgpt-tunnel": newID() + newID(), "claude-local": newID() + newID()}
+		},
 	} {
 		c := cfg
 		good(&c)
@@ -37,8 +40,10 @@ func TestPersonalIsolation(t *testing.T) {
 	for _, bad := range []func(*Config){
 		func(c *Config) { c.Auth.PublicURL = "http://example.invalid/mcp" },
 		func(c *Config) { c.Auth.Tokens = map[string]string{"Bad Label": newID() + newID()} },
+		func(c *Config) { c.Auth.Tokens = map[string]string{} },
+		func(c *Config) { c.Auth.Tokens = map[string]string{"chatgpt-tunnel": ""} },
 		func(c *Config) {
-			c.Auth.Tokens = map[string]string{"chatgpt-tunnel": newID() + newID(), "peer": newID() + newID()}
+			c.Auth.Tokens = map[string]string{"a": "1", "b": "2", "c": "3", "d": "4", "e": "5"}
 		},
 		func(c *Config) { c.Auth.Token = newID() + newID() },
 		func(c *Config) { c.LocalDashboardPort = 8772 },
@@ -53,6 +58,7 @@ func TestPersonalIsolation(t *testing.T) {
 		}
 	}
 	r := httptest.NewRequest("POST", "http://127.0.0.1:18900/mcp", nil)
+	r.Header.Set("X-Forwarded-Client-Cert", "unused")
 	if !personalRequest(r, false) || !personalRequest(r, true) {
 		t.Fatal("plain request rejected")
 	}
@@ -94,6 +100,9 @@ func TestPersonalWSL(t *testing.T) {
 		t.Skip("WSL integration")
 	}
 	base := t.TempDir()
+	if err := os.Mkdir(filepath.Join(base, "work"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	token := newID() + newID()
 	cfg := Config{Personal: true, Workspace: filepath.Join(base, "work"), State: filepath.Join(base, "state"), Auth: AuthConfig{Mode: "bearer", Tokens: map[string]string{"chatgpt-tunnel": token}}}
 	data, err := json.Marshal(cfg)
@@ -169,6 +178,9 @@ func TestPersonalWSL(t *testing.T) {
 // public Host and still requires the one bearer identity.
 func TestPersonalPublicGateway(t *testing.T) {
 	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "work"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	token := newID() + newID()
 	cfg := Config{Personal: true, Workspace: filepath.Join(dir, "work"), State: filepath.Join(dir, "state"), Workers: 1,
 		Auth: AuthConfig{Mode: "bearer", Tokens: map[string]string{"claude-personal": token}, PublicURL: "https://pc.example.ts.net:8443/mcp"}}
@@ -212,5 +224,31 @@ func TestPersonalPublicGateway(t *testing.T) {
 	proxy["Authorization"] = "Bearer " + token
 	if code := send("pc.example.ts.net:8443", proxy); code == http.StatusUnauthorized || code == http.StatusForbidden {
 		t.Fatalf("owner token refused: %d", code)
+	}
+}
+
+func TestPersonalProjects(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := personalRoot(root); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Workspace: root, Personal: true, PersonalProjects: map[string]string{"sample": "Sample"}, Auth: AuthConfig{Mode: "bearer", Tokens: map[string]string{"chatgpt-tunnel": newID() + newID(), "claude-local": newID() + newID()}}}
+	if err := cfg.validatePersonal(); err != nil {
+		t.Fatal(err)
+	}
+	m := Manager{config: cfg}
+	if m.projectPaths("sample").work != filepath.Join(root, "Sample") {
+		t.Fatal("wrong project")
+	}
+	cfg.PersonalProjects["sample"] = "../sample"
+	if cfg.validatePersonal() == nil {
+		t.Fatal("accepted traversal")
+	}
+	cfg.Personal = false
+	if cfg.validatePersonal() == nil {
+		t.Fatal("accepted public mapping")
 	}
 }
