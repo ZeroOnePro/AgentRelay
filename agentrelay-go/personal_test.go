@@ -21,13 +21,28 @@ func TestPersonalIsolation(t *testing.T) {
 	if err := cfg.validatePersonal(); err != nil {
 		t.Fatal(err)
 	}
+	if cfg.personalIdentity() != "chatgpt-tunnel" {
+		t.Fatal(cfg.personalIdentity())
+	}
+	for _, good := range []func(*Config){
+		func(c *Config) { c.Auth.Tokens = map[string]string{"claude-personal": newID() + newID()} },
+		func(c *Config) { c.Auth.PublicURL = "https://pc.example.ts.net:8443/mcp" },
+	} {
+		c := cfg
+		good(&c)
+		if err := c.validatePersonal(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, bad := range []func(*Config){
-		func(c *Config) { c.Auth.PublicURL = "https://example.invalid/mcp" },
-		func(c *Config) { c.Auth.Tokens = map[string]string{"other": newID() + newID()} },
+		func(c *Config) { c.Auth.PublicURL = "http://example.invalid/mcp" },
+		func(c *Config) { c.Auth.Tokens = map[string]string{"Bad Label": newID() + newID()} },
 		func(c *Config) {
 			c.Auth.Tokens = map[string]string{"chatgpt-tunnel": newID() + newID(), "peer": newID() + newID()}
 		},
+		func(c *Config) { c.Auth.Token = newID() + newID() },
 		func(c *Config) { c.LocalDashboardPort = 8772 },
+		func(c *Config) { c.TailnetDashboard = &TailnetDashboardConfig{} },
 		func(c *Config) { c.Auth.Mode = "oauth" },
 		func(c *Config) { c.ReadOnly = []string{"shared"} },
 	} {
@@ -38,15 +53,38 @@ func TestPersonalIsolation(t *testing.T) {
 		}
 	}
 	r := httptest.NewRequest("POST", "http://127.0.0.1:18900/mcp", nil)
-	if !personalRequest(r) {
-		t.Fatal("local request rejected")
+	if !personalRequest(r, false) || !personalRequest(r, true) {
+		t.Fatal("plain request rejected")
 	}
-	for _, h := range []string{"Origin", "Forwarded", "X-Forwarded-For", "Sec-Fetch-Site"} {
+	for _, h := range []string{"Origin", "Forwarded", "X-Forwarded-For", "X-Forwarded-Proto", "Sec-Fetch-Site"} {
 		r.Header.Set(h, "external")
-		if personalRequest(r) {
+		if personalRequest(r, false) {
 			t.Fatal(h)
 		}
 		r.Header.Del(h)
+	}
+	// Behind a public reverse proxy the proxy's own headers are expected;
+	// browser signals and other forwarding headers are still refused.
+	for _, h := range []string{"X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host"} {
+		r.Header.Set(h, "203.0.113.7")
+	}
+	if !personalRequest(r, true) {
+		t.Fatal("proxy headers rejected on public instance")
+	}
+	for _, h := range []string{"Origin", "Forwarded", "X-Forwarded-Port", "Sec-Fetch-Mode"} {
+		r.Header.Set(h, "external")
+		if personalRequest(r, true) {
+			t.Fatal(h)
+		}
+		r.Header.Del(h)
+	}
+	for _, m := range []string{"GET", "PUT"} {
+		if personalRequest(httptest.NewRequest(m, "http://127.0.0.1:18900/mcp", nil), true) {
+			t.Fatal(m)
+		}
+	}
+	if personalRequest(httptest.NewRequest("POST", "http://127.0.0.1:18900/dashboard", nil), true) {
+		t.Fatal("non-MCP path admitted")
 	}
 }
 
@@ -124,5 +162,55 @@ func TestPersonalWSL(t *testing.T) {
 	verify(j)
 	if os.Getenv("AGENTRELAY_INTEROP_TEST") == "1" {
 		verify(r.command("app", "interop", "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Write-Output OK"))
+	}
+}
+
+// A public personal instance accepts its proxy's requests for the exact
+// public Host and still requires the one bearer identity.
+func TestPersonalPublicGateway(t *testing.T) {
+	dir := t.TempDir()
+	token := newID() + newID()
+	cfg := Config{Personal: true, Workspace: filepath.Join(dir, "work"), State: filepath.Join(dir, "state"), Workers: 1,
+		Auth: AuthConfig{Mode: "bearer", Tokens: map[string]string{"claude-personal": token}, PublicURL: "https://pc.example.ts.net:8443/mcp"}}
+	if err := cfg.validatePersonal(); err != nil {
+		t.Fatal(err)
+	}
+	m, err := openManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	auth, err := newAuth(cfg.Auth, 18901)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := gateway(m, auth, true)
+	send := func(host string, headers map[string]string) int {
+		req := httptest.NewRequest(http.MethodPost, "http://"+host+"/mcp", strings.NewReader(`{}`))
+		req.Host = host
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	proxy := map[string]string{"X-Forwarded-For": "203.0.113.7", "X-Forwarded-Proto": "https"}
+	if code := send("pc.example.ts.net:8443", proxy); code != http.StatusUnauthorized {
+		t.Fatalf("public host without token: %d", code)
+	}
+	if code := send("other.example.ts.net", proxy); code != http.StatusForbidden {
+		t.Fatalf("foreign host: %d", code)
+	}
+	if code := send("pc.example.ts.net:8443", map[string]string{"Origin": "https://evil.example"}); code != http.StatusForbidden {
+		t.Fatalf("browser origin: %d", code)
+	}
+	proxy["Authorization"] = "Bearer " + newID() + newID()
+	if code := send("pc.example.ts.net:8443", proxy); code != http.StatusUnauthorized {
+		t.Fatalf("wrong token: %d", code)
+	}
+	proxy["Authorization"] = "Bearer " + token
+	if code := send("pc.example.ts.net:8443", proxy); code == http.StatusUnauthorized || code == http.StatusForbidden {
+		t.Fatalf("owner token refused: %d", code)
 	}
 }

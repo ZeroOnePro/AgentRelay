@@ -12,25 +12,53 @@ import (
 	"time"
 )
 
-// A personal instance must never share authentication with the public
-// gateway, dashboard or other connectors.
+// A personal instance must never share authentication with the main
+// gateway, dashboards or other connectors. It serves exactly one bearer
+// identity. A public HTTPS URL is optional: without it only a local tunnel
+// client can reach the loopback listener; with it, the owner has chosen to
+// let one remote connector (for example Claude over Tailscale Funnel) run
+// commands as the desktop user.
 func (c Config) validatePersonal() error {
 	if !c.Personal {
 		return nil
 	}
-	if c.Auth.Mode != "bearer" || len(c.Auth.Tokens) != 1 || c.Auth.Tokens["chatgpt-tunnel"] == "" || c.Auth.Token != "" ||
-		c.Auth.PublicURL != "" || c.LocalDashboardPort != 0 || c.TailnetDashboard != nil || c.HostOperations != nil || len(c.ReadOnly) > 0 {
-		return errors.New("personal mode requires a dedicated single-identity loopback instance without a public endpoint or dashboard")
+	if c.Auth.Mode != "bearer" || len(c.Auth.Tokens) != 1 || c.Auth.Token != "" || c.personalIdentity() == "" ||
+		c.LocalDashboardPort != 0 || c.TailnetDashboard != nil || c.HostOperations != nil || len(c.ReadOnly) > 0 {
+		return errors.New("personal mode requires a dedicated single-identity instance without a dashboard")
+	}
+	if c.Auth.PublicURL != "" {
+		if _, err := httpsURL(c.Auth.PublicURL, true); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func personalRequest(r *http.Request) bool {
+// personalIdentity is the label of the one bearer token of a personal instance.
+func (c Config) personalIdentity() string {
+	if len(c.Auth.Tokens) != 1 {
+		return ""
+	}
+	for label, value := range c.Auth.Tokens {
+		if value != "" && projectPattern.MatchString(label) {
+			return label
+		}
+	}
+	return ""
+}
+
+// personalRequest admits only plain MCP POSTs, never browser requests. A
+// public personal instance also accepts the X-Forwarded-* headers its
+// reverse proxy adds; the gateway still checks the exact Host.
+func personalRequest(r *http.Request, public bool) bool {
 	if r.Method != http.MethodPost || r.URL.EscapedPath() != "/mcp" || r.URL.RawQuery != "" || r.URL.ForceQuery {
 		return false
 	}
 	for key := range r.Header {
 		k := strings.ToLower(key)
+		if public && (k == "x-forwarded-for" || k == "x-forwarded-proto" || k == "x-forwarded-host") {
+			continue
+		}
 		if k == "origin" || k == "forwarded" || strings.HasPrefix(k, "x-forwarded-") || strings.HasPrefix(k, "sec-fetch-") {
 			return false
 		}
