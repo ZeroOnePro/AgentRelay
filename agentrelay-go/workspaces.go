@@ -172,7 +172,7 @@ func (m *Manager) recover() error {
 		if err := p.verify(); err != nil {
 			return err
 		}
-		records, err := p.records()
+		records, err := p.records(true)
 		if err != nil {
 			return err
 		}
@@ -299,7 +299,11 @@ func (p *Project) verify() error {
 	return nil
 }
 
-func (p *Project) records() ([]Job, error) {
+// records lists the project's jobs, newest first. At startup (strict) any
+// unreadable job file stops the load, because it may describe a process that
+// is still running. Afterwards a damaged record is renamed to .job.corrupt and
+// skipped, so one bad file cannot fail every later run in the project.
+func (p *Project) records(strict bool) ([]Job, error) {
 	files, err := os.ReadDir(p.state)
 	if err != nil {
 		return nil, err
@@ -311,16 +315,30 @@ func (p *Project) records() ([]Job, error) {
 			continue
 		}
 		var job Job
-		if err := readJSON(filepath.Join(p.state, file.Name()), &job); err != nil {
-			return nil, err
+		err := readJSON(filepath.Join(p.state, file.Name()), &job)
+		damaged := damagedJSON(err)
+		if err == nil && job.ID != id {
+			err, damaged = errors.New("invalid persisted job identity"), true
 		}
-		if job.ID != id {
-			return nil, errors.New("invalid persisted job identity")
+		if err != nil {
+			if strict || !damaged {
+				return nil, err
+			}
+			_ = os.Rename(filepath.Join(p.state, file.Name()), filepath.Join(p.state, file.Name()+".corrupt"))
+			continue
 		}
 		list = append(list, job)
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].CreatedAt > list[j].CreatedAt })
 	return list, nil
+}
+
+// damagedJSON reports a file whose bytes are not a valid job record, as
+// opposed to an I/O or safety error that may be transient.
+func damagedJSON(err error) bool {
+	var syntax *json.SyntaxError
+	var kind *json.UnmarshalTypeError
+	return errors.As(err, &syntax) || errors.As(err, &kind) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 func (p *Project) save(job Job) error { return writeJSON(filepath.Join(p.state, job.ID+".job"), job) }
@@ -352,7 +370,7 @@ func (m *Manager) status(p *Project) (WorkspaceStatus, error) {
 	if err := readJSON(filepath.Join(p.state, "note.json"), &value.Context); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return value, err
 	}
-	records, err := p.records()
+	records, err := p.records(false)
 	if err != nil {
 		return value, err
 	}
@@ -483,7 +501,7 @@ func (m *Manager) start(p *Project, request, client string, settings Settings) (
 	if err := p.verify(); err != nil {
 		return job, err
 	}
-	previous, err := p.records()
+	previous, err := p.records(false)
 	if err != nil {
 		return job, err
 	}
