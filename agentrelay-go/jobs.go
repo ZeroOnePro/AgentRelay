@@ -215,7 +215,7 @@ func (m *Manager) run(ctx context.Context, p *Project, op *operation, opts Setti
 		}
 		fmt.Fprintln(output, "Verified registry tarballs against package-lock.json")
 	}
-	personal := m.config.Personal && job.Client == "chatgpt-tunnel" && !p.readOnly && (opts.Kind == "command" || opts.Kind == "terminal")
+	personal := m.config.Personal && job.Client == m.config.personalIdentity() && !p.readOnly && (opts.Kind == "command" || opts.Kind == "terminal")
 	job.Status, job.ExitCode = runManagedJob(ctx, p, op, settings, opts, output, personal)
 }
 

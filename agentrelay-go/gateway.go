@@ -215,7 +215,7 @@ func gateway(manager *Manager, auth *verifier, mcpOnly bool) http.Handler {
 		})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		responseHeaders(w)
-		if manager.config.Personal && !personalRequest(r) {
+		if manager.config.Personal && !personalRequest(r, manager.config.Auth.PublicURL != "") {
 			http.Error(w, "Private endpoint", http.StatusForbidden)
 			return
 		}
