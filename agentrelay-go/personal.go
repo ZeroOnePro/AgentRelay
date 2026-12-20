@@ -2,11 +2,13 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -135,4 +137,38 @@ func personalCommand(r sandboxRequest, duration time.Duration) (*exec.Cmd, error
 	}
 	cmd.WaitDelay = time.Second
 	return cmd, nil
+}
+
+// statusRecorder remembers the status a personal gateway response sent.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// personalAccessLine describes one request to a personal instance for its
+// journal: method, path, Host, status and header names only. Header values,
+// bodies and query strings are never logged, so credentials stay out of logs.
+func personalAccessLine(r *http.Request, status int) string {
+	names := make([]string, 0, len(r.Header))
+	for key := range r.Header {
+		names = append(names, strings.ToLower(key))
+	}
+	slices.Sort(names)
+	return fmt.Sprintf("Personal request %s %s host=%q status=%d headers=%s",
+		r.Method, r.URL.EscapedPath(), r.Host, status, strings.Join(names, ","))
+}
+
+func logPersonalRequest(r *http.Request, status int) {
+	log.Print(personalAccessLine(r, status))
 }
