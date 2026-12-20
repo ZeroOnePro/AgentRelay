@@ -84,13 +84,27 @@ func TestPersonalIsolation(t *testing.T) {
 		}
 		r.Header.Del(h)
 	}
-	for _, m := range []string{"GET", "PUT"} {
+	for _, m := range []string{"PUT", "DELETE", "OPTIONS"} {
 		if personalRequest(httptest.NewRequest(m, "http://127.0.0.1:18900/mcp", nil), true) {
 			t.Fatal(m)
 		}
 	}
-	if personalRequest(httptest.NewRequest("POST", "http://127.0.0.1:18900/dashboard", nil), true) {
-		t.Fatal("non-MCP path admitted")
+	// Connector setup probes GET /mcp and OAuth discovery; the gateway answers
+	// them with 401 and 404 exactly as it does for the main instance.
+	for _, path := range []string{"/mcp", metadataPath, "/.well-known/oauth-protected-resource"} {
+		if !personalRequest(httptest.NewRequest("GET", "http://127.0.0.1:18900"+path, nil), true) {
+			t.Fatal("probe rejected", path)
+		}
+	}
+	for _, req := range []*http.Request{
+		httptest.NewRequest("POST", "http://127.0.0.1:18900/dashboard", nil),
+		httptest.NewRequest("POST", "http://127.0.0.1:18900"+metadataPath, nil),
+		httptest.NewRequest("GET", "http://127.0.0.1:18900/dashboard", nil),
+		httptest.NewRequest("GET", "http://127.0.0.1:18900/mcp?x=1", nil),
+	} {
+		if personalRequest(req, true) {
+			t.Fatal("admitted", req.Method, req.URL)
+		}
 	}
 }
 

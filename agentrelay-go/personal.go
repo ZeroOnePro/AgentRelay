@@ -67,13 +67,17 @@ func personalRoot(root string) error {
 	return nil
 }
 
-// personalRequest admits only plain MCP POSTs, never browser requests. The
+// personalRequest admits MCP POSTs and the GET probes a connector setup sends
+// (GET /mcp and OAuth protected-resource discovery), never browser requests. The
 // private ChatGPT tunnel forwards client certificate metadata, which is never
 // used for authentication. A public personal instance also accepts the
 // X-Forwarded-* headers its reverse proxy adds; the gateway still checks the
 // exact Host. Rejections are logged by header name only.
 func personalRequest(r *http.Request, public bool) bool {
-	if r.Method != http.MethodPost || r.URL.EscapedPath() != "/mcp" || r.URL.RawQuery != "" || r.URL.ForceQuery {
+	path := r.URL.EscapedPath()
+	discovery := r.Method == http.MethodGet && (path == metadataPath || path == "/.well-known/oauth-protected-resource")
+	if !discovery && (r.Method != http.MethodPost && r.Method != http.MethodGet || path != "/mcp") ||
+		r.URL.RawQuery != "" || r.URL.ForceQuery {
 		log.Print("Private endpoint rejected method or path")
 		return false
 	}
