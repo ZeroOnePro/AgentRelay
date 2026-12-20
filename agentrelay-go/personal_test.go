@@ -266,3 +266,18 @@ func TestPersonalProjects(t *testing.T) {
 		t.Fatal("accepted public mapping")
 	}
 }
+
+func TestPersonalAccessLineOmitsValues(t *testing.T) {
+	r := httptest.NewRequest("POST", "https://relay.example.com:10000/mcp?secret=x", nil)
+	r.Header.Set("Authorization", "Bearer do-not-log")
+	r.Header.Set("Content-Type", "application/json")
+	line := personalAccessLine(r, http.StatusUnauthorized)
+	if strings.Contains(line, "do-not-log") || strings.Contains(line, "secret") {
+		t.Fatal(line)
+	}
+	for _, want := range []string{"POST /mcp", `host="relay.example.com:10000"`, "status=401", "headers=authorization,content-type"} {
+		if !strings.Contains(line, want) {
+			t.Fatal(want, line)
+		}
+	}
+}
