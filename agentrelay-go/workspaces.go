@@ -175,8 +175,10 @@ func (m *Manager) recover() error {
 			}
 			return err
 		}
+		// Every later operation verifies the folder again, so an unavailable
+		// workspace stays refused without stopping the other projects.
 		if err := p.verify(); err != nil {
-			return err
+			log.Printf("AgentRelay project %q: %v", p.name, err)
 		}
 		records, err := p.records(true)
 		if err != nil {
@@ -309,10 +311,12 @@ func directoryIdentity(path string) (identity, error) {
 	return identity{Device: sys.Dev, Inode: sys.Ino}, nil
 }
 
+var errWorkspaceUnavailable = errors.New("workspace replaced or unavailable. Local review required")
+
 func (p *Project) verify() error {
 	id, err := directoryIdentity(p.work)
 	if err != nil || id != p.identity {
-		return errors.New("workspace replaced or unavailable. Local review required")
+		return errWorkspaceUnavailable
 	}
 	return nil
 }
