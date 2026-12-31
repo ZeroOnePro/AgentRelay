@@ -12,6 +12,9 @@ type TailnetDashboardConfig struct {
 	Port      int    `json:"backend_port"`
 	Host      string `json:"https_host"`
 	UserLogin string `json:"user_login"`
+	// EmbedOrigin optionally lets one private page frame the dashboard,
+	// for example a tailnet-only DevBoard at https://host.ts.net:12443.
+	EmbedOrigin string `json:"embed_origin,omitempty"`
 }
 
 func (cfg TailnetDashboardConfig) validate() error {
@@ -20,6 +23,15 @@ func (cfg TailnetDashboardConfig) validate() error {
 		origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" ||
 		!strings.HasSuffix(strings.ToLower(origin.Hostname()), ".ts.net") {
 		return errors.New("configure the HTTPS host for the private Tailscale dashboard")
+	}
+	if cfg.EmbedOrigin != "" {
+		embed, err := url.Parse(cfg.EmbedOrigin)
+		if err != nil || embed.Scheme != "https" || embed.User != nil || embed.Port() == "" ||
+			(embed.Path != "" && embed.Path != "/") || embed.RawQuery != "" || embed.Fragment != "" ||
+			!strings.HasSuffix(strings.ToLower(embed.Hostname()), ".ts.net") ||
+			cfg.EmbedOrigin != "https://"+embed.Host {
+			return errors.New("embed_origin must be a private https://<host>.ts.net:<port> origin")
+		}
 	}
 	if cfg.Port < 1024 || cfg.Port > 65535 || cfg.UserLogin == "" || strings.ContainsAny(cfg.UserLogin, " \t\r\n") {
 		return errors.New("configure a local dashboard backend port and a Tailscale login")
