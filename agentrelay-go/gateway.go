@@ -383,7 +383,11 @@ const (
 func serveDashboard(w http.ResponseWriter, r *http.Request, manager *Manager, access dashboardAccess) {
 	dashboardCSP(w)
 	if access == dashboardTailnet {
-		w.Header().Set("Content-Security-Policy", w.Header().Get("Content-Security-Policy")+"; manifest-src 'self'; img-src 'self'")
+		csp := w.Header().Get("Content-Security-Policy") + "; manifest-src 'self'; img-src 'self'"
+		if t := tailnetEmbed(manager); t != "" {
+			csp = strings.Replace(csp, "frame-ancestors 'none'", "frame-ancestors 'self' "+t, 1)
+		}
+		w.Header().Set("Content-Security-Policy", csp)
 	}
 	var file, content string
 	switch r.URL.EscapedPath() {
@@ -444,4 +448,12 @@ func serveDashboard(w http.ResponseWriter, r *http.Request, manager *Manager, ac
 	}
 	w.Header().Set("Content-Type", content)
 	_, _ = w.Write(data)
+}
+
+// tailnetEmbed returns the one private origin allowed to frame the tailnet dashboard, if any.
+func tailnetEmbed(manager *Manager) string {
+	if manager == nil || manager.config.TailnetDashboard == nil {
+		return ""
+	}
+	return manager.config.TailnetDashboard.EmbedOrigin
 }
